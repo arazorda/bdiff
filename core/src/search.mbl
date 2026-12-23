@@ -6,8 +6,8 @@ import std.text (ascii_lower)
 
 def is_searchable_kind(kind : DiffRowKind) -> bool =
   case kind of
-    .Context | .Added | .Deleted -> true
-    .HunkHeader | .Notice        -> false
+    .Context | .Added | .Deleted | .ConflictOurs | .ConflictTheirs -> true
+    .HunkHeader | .Notice | .ConflictMarker -> false
 
 def matches_at(text : str, pos : u64, q_lower : Vec u8) -> bool =
   let qlen = q_lower.len()

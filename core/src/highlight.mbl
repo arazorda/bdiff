@@ -440,6 +440,17 @@ pub def highlight_file_diff(mut loaded : LoadedFileDiff, theme : Theme) =
         push_styled(raw, theme, mut row.spans)
         if not row.intraline.is_empty() then
           row.spans = merge_intraline_spans(row.spans, row.intraline, row.text.len(), theme.add_word_bg, theme.plain)
+      .ConflictMarker ->
+        old_state.reset()
+        new_state.reset()
+        if row.text.len() > 0 then
+          row.spans.push(StyledSpan { start = 0, end = row.text.len(), style = hunk_style })
+      .ConflictOurs ->
+        lex_lang_line(lang, mut old_state, row.text, mut raw)
+        push_styled(raw, theme, mut row.spans)
+      .ConflictTheirs ->
+        lex_lang_line(lang, mut new_state, row.text, mut raw)
+        push_styled(raw, theme, mut row.spans)
 
 def first_code_line(loaded : LoadedFileDiff) -> str =
   if not loaded.new_lines.is_empty() and not loaded.new_lines[0].is_empty() then
@@ -448,9 +459,9 @@ def first_code_line(loaded : LoadedFileDiff) -> str =
     return loaded.old_lines[0].clone()
   for row in loaded.rows
     case row.kind of
-      .Context | .Added | .Deleted ->
+      .Context | .Added | .Deleted | .ConflictOurs | .ConflictTheirs ->
         if not row.text.is_empty() then return row.text.clone()
-      .HunkHeader | .Notice -> ()
+      .HunkHeader | .Notice | .ConflictMarker -> ()
   ""
 
 def push_styled(raw : Vec Span, theme : Theme, mut out : Vec StyledSpan) =

@@ -3,8 +3,8 @@ namespace pdiff_core.search
 
 priv fn is_searchable_kind(kind: pdiff_core.model.DiffRowKind) -> bool {
     match kind {
-        .Context | .Added | .Deleted => true,
-        .HunkHeader | .Notice => false,
+        .Context | .Added | .Deleted | .ConflictOurs | .ConflictTheirs => true,
+        .HunkHeader | .Notice | .ConflictMarker => false,
     }
 }
 

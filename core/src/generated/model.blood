@@ -77,6 +77,7 @@ pub struct FileSummary {
     pub new_oid: Option<git.Oid> = .None
     pub old_path: Option<str> = .None
     pub similarity: u8 = 0
+    pub viewed: bool = false
 }
 
 /// Abbreviated 7-char hex for `old_oid`, if present.
@@ -97,6 +98,9 @@ pub enum DiffRowKind {
     Added
     Deleted
     Notice
+    ConflictMarker
+    ConflictOurs
+    ConflictTheirs
 }
 
 /// Renderer-agnostic span styling. Colors are packed `0xRRGGBBAA` (`0` = inherit/unset).
@@ -238,6 +242,47 @@ pub fn DiffRow.deleted(old_line: u64, text: str) -> DiffRow {
     DiffRow { kind: .Deleted, old_line: .Some(old_line), text: text.clone() }
 }
 
+pub fn DiffRow.conflict_marker(text: str) -> DiffRow {
+    DiffRow { kind: .ConflictMarker, text: text.clone() }
+}
+
+pub fn DiffRow.conflict_ours(line: u64, text: str) -> DiffRow {
+    DiffRow { kind: .ConflictOurs, old_line: .Some(line), text: text.clone() }
+}
+
+pub fn DiffRow.conflict_theirs(line: u64, text: str) -> DiffRow {
+    DiffRow { kind: .ConflictTheirs, new_line: .Some(line), text: text.clone() }
+}
+
+/// Which side(s) to keep when resolving a 3-way merge conflict block.
+@derive(Copy, Eq, Show)
+pub enum ConflictChoice {
+    Ours
+    Theirs
+    Both
+}
+
+/// Row boundaries and labels for one merge conflict block inside `LoadedFileDiff.rows`.
+@derive(Eq, Show)
+pub struct ConflictBlock {
+    pub block_idx: u64
+    pub start_row: u64
+    pub sep_row: u64
+    pub end_row: u64
+    pub ours_label: str = "HEAD"
+    pub theirs_label: str = "incoming"
+}
+
+/// An inline review note attached to a file and diff row/line.
+@derive(Eq, Show)
+pub struct ReviewNote {
+    pub file_path: str
+    pub old_line: Option<u64> = .None
+    pub new_line: Option<u64> = .None
+    pub row_idx: u64 = 0
+    pub body: str
+}
+
 /// Index entry pointing to a hunk header row inside `LoadedFileDiff.rows` and `split_rows`.
 @derive(Eq, Show)
 pub struct HunkAnchor {
@@ -263,6 +308,7 @@ pub struct LoadedFileDiff {
     pub new_lines: Vec<str> = []
     pub gaps: Vec<ContextGap> = []
     pub raw_edits: Vec<LineEdit> = []
+    pub conflicts: Vec<ConflictBlock> = []
 }
 
 pub fn LoadedFileDiff.notice(path: str, message: str) -> LoadedFileDiff {
@@ -330,6 +376,7 @@ pub enum OverlayMode {
     FilePicker
     CommandPalette
     Search
+    NoteEditor
 }
 
 /// Executable command identifiers surfaced in the command palette.
@@ -345,6 +392,16 @@ pub enum CommandId {
     ThemePierreLight
     ThemeGithubDark
     ThemeCatppuccinMocha
+    ToggleViewed
+    NextUnviewedFile
+    ClearAllViewed
+    AddNote
+    ExportNotesMarkdown
+    StageHunk
+    UnstageHunk
+    AcceptOurs
+    AcceptTheirs
+    AcceptBoth
     ExpandAllContext
     CollapseAllDirs
     ExpandAllDirs
@@ -472,4 +529,24 @@ test "v0.0.5 theme command ids and loaded diff lang_name" {
     assert CommandId.CycleTheme != CommandId.ThemePierreDark
     assert CommandId.ThemePierreLight != CommandId.ThemeGithubDark
     assert CommandId.ThemeGithubDark != CommandId.ThemeCatppuccinMocha
+}
+
+test "v0.0.6 review notes, viewed state, staging, and conflict model types" {
+    let f = FileSummary { path: "src/a.mbl", status: .Conflicted, viewed: true }
+    assert f.viewed
+    let blk = ConflictBlock { block_idx: 0, start_row: 1, sep_row: 3, end_row: 5 }
+    assert blk.ours_label == "HEAD" && blk.theirs_label == "incoming"
+    let note = ReviewNote { file_path: "src/a.mbl", new_line: .Some(42), row_idx: 7, body: "check edge case" }
+    assert note.new_line == .Some(42) && note.body == "check edge case"
+    let d = LoadedFileDiff { path: "src/a.mbl", rows: [DiffRow.conflict_marker("<<<<<<< HEAD"), DiffRow.conflict_ours(2, "let a = 1"), DiffRow.conflict_theirs(2, "let a = 2")], conflicts: [blk] }
+    assert d.conflicts.len() == 1
+    assert d.rows[0].kind == .ConflictMarker
+    assert d.rows[1].kind == .ConflictOurs
+    assert d.rows[2].kind == .ConflictTheirs
+    assert ConflictChoice.Ours != ConflictChoice.Theirs
+    assert ConflictChoice.Theirs != ConflictChoice.Both
+    assert OverlayMode.NoteEditor != OverlayMode.Search
+    assert CommandId.ToggleViewed != CommandId.NextUnviewedFile
+    assert CommandId.StageHunk != CommandId.UnstageHunk
+    assert CommandId.AcceptOurs != CommandId.AcceptBoth
 }

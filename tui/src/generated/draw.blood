@@ -349,6 +349,7 @@ priv fn draw_overlay(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Them
         .FilePicker => draw_file_picker(s, th, term_cols, term_rows, mut v),
         .CommandPalette => draw_command_palette(s, th, term_cols, term_rows, mut v),
         .Search => draw_search_bar(s, th, term_cols, term_rows, mut v),
+        .NoteEditor => (),
     }
 }
 
@@ -684,6 +685,9 @@ priv fn row_colors(row: pdiff_core.model.DiffRow, th: pdiff_core.highlight.Theme
         .Added => rgba_to_tui(th.add_bg),
         .Deleted => rgba_to_tui(th.del_bg),
         .HunkHeader => rgba_to_tui(th.hunk_bg),
+        .ConflictMarker => rgba_to_tui(th.hunk_bg),
+        .ConflictOurs => rgba_to_tui(th.add_bg),
+        .ConflictTheirs => rgba_to_tui(th.del_bg),
         .Context => rgba_to_tui(th.bg),
         .Notice => rgba_to_tui(th.bg),
     }
@@ -759,7 +763,7 @@ priv fn draw_unified_row(row: pdiff_core.model.DiffRow, row_idx: u64, diff: pdif
                 v.span("- ", tui.Style { foreground: gutter_fg, bold: true })
                 emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
             }
-            .Context => {
+            .Context | .ConflictMarker | .ConflictOurs | .ConflictTheirs => {
                 v.span(" ${old_col} ${new_col} ", tui.Style { foreground: gutter_fg, dim: true })
                 v.span("  ", tui.Style { foreground: gutter_fg })
                 emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)

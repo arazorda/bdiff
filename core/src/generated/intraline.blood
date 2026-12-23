@@ -245,11 +245,11 @@ pub fn build_split_rows(rows: Vec<pdiff_core.model.DiffRow>, mut hunks: Vec<pdif
             hi += 1
         }
         match rows[i].kind {
-            .HunkHeader | .Notice => {
+            .HunkHeader | .Notice | .ConflictMarker => {
                 out.push(.Full { row_idx: i })
                 i += 1
             }
-            .Context => {
+            .Context | .ConflictOurs | .ConflictTheirs => {
                 out.push(.Pair { left: .Some(i), right: .Some(i) })
                 i += 1
             }

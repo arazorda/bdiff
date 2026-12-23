@@ -347,6 +347,7 @@ def draw_overlay(s : AppState, th : Theme, term_cols, term_rows : u64, mut v : V
     .FilePicker     -> draw_file_picker(s, th, term_cols, term_rows, mut v)
     .CommandPalette -> draw_command_palette(s, th, term_cols, term_rows, mut v)
     .Search         -> draw_search_bar(s, th, term_cols, term_rows, mut v)
+    .NoteEditor     -> ()
 
 def min_u64(a, b : u64) -> u64 =
   if a < b then a else b
@@ -734,11 +735,14 @@ def draw_split_diff(
 
 def row_colors(row : DiffRow, th : Theme) -> (Color, Color, Color) =
   let row_bg = case row.kind of
-    .Added      -> rgba_to_tui(th.add_bg)
-    .Deleted    -> rgba_to_tui(th.del_bg)
-    .HunkHeader -> rgba_to_tui(th.hunk_bg)
-    .Context    -> rgba_to_tui(th.bg)
-    .Notice     -> rgba_to_tui(th.bg)
+    .Added          -> rgba_to_tui(th.add_bg)
+    .Deleted        -> rgba_to_tui(th.del_bg)
+    .HunkHeader     -> rgba_to_tui(th.hunk_bg)
+    .ConflictMarker -> rgba_to_tui(th.hunk_bg)
+    .ConflictOurs   -> rgba_to_tui(th.add_bg)
+    .ConflictTheirs -> rgba_to_tui(th.del_bg)
+    .Context        -> rgba_to_tui(th.bg)
+    .Notice         -> rgba_to_tui(th.bg)
   let default_fg = case row.kind of
     .HunkHeader -> rgba_to_tui(th.hunk_fg)
     .Notice     -> rgba_to_tui(th.notice_fg)
@@ -806,7 +810,7 @@ def draw_unified_row(
         v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
         v.span("- ", Style { foreground = gutter_fg, bold = true })
         emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
-      .Context ->
+      .Context | .ConflictMarker | .ConflictOurs | .ConflictTheirs ->
         v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
         v.span("  ", Style { foreground = gutter_fg })
         emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)

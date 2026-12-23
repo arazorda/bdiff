@@ -234,6 +234,21 @@ pub fn highlight_file_diff(mut loaded: pdiff_core.model.LoadedFileDiff, theme: T
                     row.spans = merge_intraline_spans(row.spans, row.intraline, row.text.len(), theme.add_word_bg, theme.plain)
                 }
             }
+            .ConflictMarker => {
+                old_state.reset()
+                new_state.reset()
+                if row.text.len() > 0 {
+                    row.spans.push(pdiff_core.model.StyledSpan { start: 0, end: row.text.len(), style: hunk_style })
+                }
+            }
+            .ConflictOurs => {
+                pdiff_core.lex.lex_line(lang, mut old_state, row.text, mut raw)
+                push_styled(raw, theme, mut row.spans)
+            }
+            .ConflictTheirs => {
+                pdiff_core.lex.lex_line(lang, mut new_state, row.text, mut raw)
+                push_styled(raw, theme, mut row.spans)
+            }
         }
     }
 }
@@ -247,10 +262,10 @@ priv fn first_code_line(loaded: pdiff_core.model.LoadedFileDiff) -> str {
     }
     for row in loaded.rows {
         match row.kind {
-            .Context | .Added | .Deleted => {
+            .Context | .Added | .Deleted | .ConflictOurs | .ConflictTheirs => {
                 if !row.text.is_empty() { return row.text.clone() }
             }
-            .HunkHeader | .Notice => (),
+            .HunkHeader | .Notice | .ConflictMarker => (),
         }
     }
     ""

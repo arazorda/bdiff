@@ -209,10 +209,10 @@ pub def build_split_rows(rows : Vec DiffRow, mut hunks : Vec HunkAnchor) -> Vec 
       hunks[hi].split_row_idx = out.len()
       hi += 1
     case rows[i].kind of
-      .HunkHeader | .Notice ->
+      .HunkHeader | .Notice | .ConflictMarker ->
         out.push(.Full { row_idx = i })
         i += 1
-      .Context ->
+      .Context | .ConflictOurs | .ConflictTheirs ->
         out.push(.Pair { left = .Some(i), right = .Some(i) })
         i += 1
       .Deleted ->

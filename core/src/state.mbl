@@ -923,6 +923,7 @@ def refresh_overlay(mut s : AppState) =
     .Search ->
       s.search_query = s.overlay_query.clone()
       refresh_search(mut s, true)
+    .NoteEditor -> ()
 
 def refresh_search(mut s : AppState, jump_to_first : bool) =
   if s.search_query.is_empty() then
@@ -957,7 +958,7 @@ def overlay_backspace(mut s : AppState) =
 
 def overlay_move(mut s : AppState, down : bool) =
   case s.overlay of
-    .None   -> ()
+    .None | .NoteEditor -> ()
     .Search -> jump_match(mut s, down)
     .FilePicker | .CommandPalette ->
       let n = s.picker_hits.len()
@@ -970,7 +971,7 @@ def overlay_move(mut s : AppState, down : bool) =
 
 def overlay_confirm(mut s : AppState) -> Effect =
   case s.overlay of
-    .None -> .None
+    .None | .NoteEditor -> .None
     .Search ->
       s.overlay = .None
       s.overlay_query = ""
@@ -1031,6 +1032,16 @@ def run_command(mut s : AppState, id : CommandId) -> Effect =
     .ThemePierreLight -> update(mut s, .SetThemeByName { idx = 1 })
     .ThemeGithubDark -> update(mut s, .SetThemeByName { idx = 2 })
     .ThemeCatppuccinMocha -> update(mut s, .SetThemeByName { idx = 3 })
+    .ToggleViewed -> .None
+    .NextUnviewedFile -> .None
+    .ClearAllViewed -> .None
+    .AddNote -> .None
+    .ExportNotesMarkdown -> .None
+    .StageHunk -> .None
+    .UnstageHunk -> .None
+    .AcceptOurs -> .None
+    .AcceptTheirs -> .None
+    .AcceptBoth -> .None
     .ExpandAllContext -> update(mut s, .ExpandAllGaps)
     .CollapseAllDirs -> update(mut s, .CollapseAllDirs)
     .ExpandAllDirs -> update(mut s, .ExpandAllDirs)
@@ -1123,7 +1134,7 @@ def copy_current_hunk(mut s : AppState) -> Effect =
                     buf.push_byte('-')
                     buf.push_str(row.text)
                     buf.push_byte('\n')
-                  .Notice -> ()
+                  .Notice | .ConflictMarker | .ConflictOurs | .ConflictTheirs -> ()
                 r += 1
               .Some((std.text.from_utf8_lossy(buf.view_of()), hidx + 1, d.hunks.len()))
   case move result of
