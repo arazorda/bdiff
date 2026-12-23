@@ -18,7 +18,17 @@ import pdiff_core.model (
 
 import pdiff_core.patch (parse_patch)
 import pdiff_core.state (AppState, Effect, apply_loaded_diff, update)
-import pdiff_tui (CliOptions, VERSION, parse_args)
+
+import pdiff_tui (
+  CliOptions,
+  VERSION,
+  format_themes_list,
+  is_light_colorfgbg,
+  parse_args,
+  resolve_theme_spec,
+)
+
+import std.sys (MemFs, write_text)
 
 import pdiff_tui.draw (
   UiMsg,
@@ -167,7 +177,7 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" =
   let focus_issues = audit_focus(app.rt)
   assert focus_issues.is_empty()
   let screen = app.text()
-  assert screen.contains("pdiff v0.04")
+  assert screen.contains("pdiff v0.05")
   assert screen.contains("src/greet.mbl")
   assert screen.contains("+3")
   assert screen.contains("-1")
@@ -606,8 +616,8 @@ test "large 10000-row diff renders only visible window via VList" =
   assert app.contains("line_5000 = value")
   assert not app.contains("line_0 = value")
 
-test "cli argument parser handles v0.04 flags, patch/pipe, and merge-base targets" =
-  assert VERSION == "0.0.4"
+test "cli argument parser handles v0.05 theme flags, patch/pipe, and merge-base targets" =
+  assert VERSION == "0.0.5"
   let def_opts = CliOptions {}
   let split_wrap = CliOptions { view_mode = .Split, wrap_lines = true }
   let watch_ws_min = CliOptions {
@@ -616,21 +626,36 @@ test "cli argument parser handles v0.04 flags, patch/pipe, and merge-base target
     watch = true,
     diff_opts = DiffOpts { space = SpaceMode.IgnoreAll, algo = AlgoMode.Minimal },
   }
-  assert parse_args([]) == .Run { target = .WorkingTree, options = def_opts }
+  assert parse_args([]) == .Run { target = .WorkingTree, options = def_opts.clone() }
   assert parse_args(["--help"]) == .Help
   assert parse_args(["-h"]) == .Help
   assert parse_args(["--version"]) == .Version
   assert parse_args(["-V"]) == .Version
-  assert parse_args(["--staged"]) == .Run { target = .Staged, options = def_opts }
-  assert parse_args(["--cached"]) == .Run { target = .Staged, options = def_opts }
-  assert parse_args(["--split", "--wrap", "--staged"]) == .Run { target = .Staged, options = split_wrap }
-  assert parse_args(["-s", "-w", "HEAD~3..HEAD"]) == .Run { target = .Range { from = "HEAD~3", to = "HEAD" }, options = split_wrap }
-  assert parse_args(["main...feature"]) == .Run { target = .MergeBase { from = "main", to = "feature" }, options = def_opts }
-  assert parse_args(["--split", "--unified", "HEAD~1"]) == .Run { target = .Commit { rev = "HEAD~1" }, options = def_opts }
-  assert parse_args(["-"]) == .Run { target = .PatchStdin, options = def_opts }
-  assert parse_args(["changes.patch"]) == .Run { target = .PatchFile { path = "changes.patch" }, options = def_opts }
-  assert parse_args(["--watch", "--ignore-space", "--minimal"]) == .Run { target = .WorkingTree, options = watch_ws_min }
-  assert parse_args(["-W", "-b", "--minimal", "a.diff"]) == .Run { target = .PatchFile { path = "a.diff" }, options = watch_ws_min }
+  assert parse_args(["--list-themes"]) == .ListThemes
+  assert parse_args(["--theme", "pierre-light"]) == .Run {
+    target = .WorkingTree,
+    options = CliOptions { theme_arg = "pierre-light" },
+  }
+  assert parse_args(["-T", "github-dark", "--split"]) == .Run {
+    target = .WorkingTree,
+    options = CliOptions { view_mode = .Split, theme_arg = "github-dark" },
+  }
+  assert parse_args(["--theme=/tmp/custom.json", "HEAD"]) == .Run {
+    target = .Commit { rev = "HEAD" },
+    options = CliOptions { theme_arg = "/tmp/custom.json" },
+  }
+  assert parse_args(["--theme"]) is .BadArgs
+  assert parse_args(["--theme="]) is .BadArgs
+  assert parse_args(["--staged"]) == .Run { target = .Staged, options = def_opts.clone() }
+  assert parse_args(["--cached"]) == .Run { target = .Staged, options = def_opts.clone() }
+  assert parse_args(["--split", "--wrap", "--staged"]) == .Run { target = .Staged, options = split_wrap.clone() }
+  assert parse_args(["-s", "-w", "HEAD~3..HEAD"]) == .Run { target = .Range { from = "HEAD~3", to = "HEAD" }, options = split_wrap.clone() }
+  assert parse_args(["main...feature"]) == .Run { target = .MergeBase { from = "main", to = "feature" }, options = def_opts.clone() }
+  assert parse_args(["--split", "--unified", "HEAD~1"]) == .Run { target = .Commit { rev = "HEAD~1" }, options = def_opts.clone() }
+  assert parse_args(["-"]) == .Run { target = .PatchStdin, options = def_opts.clone() }
+  assert parse_args(["changes.patch"]) == .Run { target = .PatchFile { path = "changes.patch" }, options = def_opts.clone() }
+  assert parse_args(["--watch", "--ignore-space", "--minimal"]) == .Run { target = .WorkingTree, options = watch_ws_min.clone() }
+  assert parse_args(["-W", "-b", "--minimal", "a.diff"]) == .Run { target = .PatchFile { path = "a.diff" }, options = watch_ws_min.clone() }
   assert parse_args(["old.mbl", "new.mbl", "--split"]) == .Run {
     target = .FilePair { old_path = "old.mbl", new_path = "new.mbl" },
     options = CliOptions { view_mode = .Split, wrap_lines = false },
@@ -639,6 +664,95 @@ test "cli argument parser handles v0.04 flags, patch/pipe, and merge-base target
   case parse_args(["--staged", "foo"]) of
     .BadArgs { message } -> assert message.contains("unexpected argument after --staged: foo")
     _ -> assert false
+  let list_text = format_themes_list()
+  assert list_text.contains("pierre-dark")
+  assert list_text.contains("pierre-light")
+  assert list_text.contains("github-dark")
+  assert list_text.contains("catppuccin-mocha")
+  assert is_light_colorfgbg("0;15")
+  assert is_light_colorfgbg("0;7")
+  assert not is_light_colorfgbg("15;0")
+
+test "theme resolver loads built-ins, VS Code JSONC files, and rejects invalid themes" =
+  provide MemFs, std.sys.SystemEnv
+    let custom_json = """
+      {
+        // Custom VS Code theme with comments and trailing comma
+        "name": "Solar Custom",
+        "type": "dark",
+        "colors": {
+          "editor.background": "#102030",
+          "editor.foreground": "#d0e0f0",
+        },
+        "tokenColors": [
+          { "scope": "keyword", "settings": { "foreground": "#ff5588" } },
+        ]
+      }
+      """
+    let assert .Ok(_) = try write_text("solar.json", custom_json)
+    let assert .Ok(_) = try write_text("broken.json", "{ not valid json")
+    case resolve_theme_spec("pierre-light") of
+      .Ok((t, auto)) ->
+        assert t.name == "pierre-light"
+        assert t.is_light
+        assert not auto
+      .Err(_) -> assert false
+    case resolve_theme_spec("solar.json") of
+      .Ok((t, auto)) ->
+        assert t.name == "Solar Custom"
+        assert t.bg == 0x102030ff
+        assert t.keyword == 0xff5588ff
+        assert not auto
+      .Err(_) -> assert false
+    assert resolve_theme_spec("missing.json") is .Err
+    assert resolve_theme_spec("broken.json") is .Err
+
+test "live theme cycling switches dark to light RGB SGR and renders language badges cleanly" =
+  let s = sample_state()
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(120u16, 20u16)
+  -- Initial dark theme (`pierre-dark`: bg `#0d1117` -> `48;2;13;17;23`) + `[blood-ml]` badge.
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert audit_focus(app.rt).is_empty()
+  assert app.contains("[blood-ml]")
+  assert app.contains("[pierre-dark]")
+  assert app.ansi_str().contains("48;2;13;17;23")
+
+  -- Press `t` to cycle to `pierre-light` (`#ffffff` -> `48;2;255;255;255`).
+  assert map_event(mut kb, key_ev(116, 0), .Diff, .None, false) == .Some(.CycleTheme)
+  let _ = send_key(mut s, mut kb, 116, 0)
+  assert s.theme.name == "pierre-light"
+  let light_app = TestApp.new @UiMsg(120u16, 20u16)
+  let _ = light_app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert lint_layout(light_app.rt.view.decl, light_app.rt.laid).is_empty()
+  assert audit_frame(light_app.rt.view.decl, light_app.rt.laid, light_app.rt.grid).is_empty()
+  assert audit_focus(light_app.rt).is_empty()
+  assert light_app.contains("[pierre-light]")
+  assert light_app.ansi_str().contains("48;2;255;255;255")
+
+  -- Verify Go and YAML files show `[go]` and `[yaml]` badges cleanly.
+  let go_diff = build_file_diff("cmd/server.go", "package main\n", "package main\nfunc serve() {}\n", 3)
+  let yaml_diff = build_file_diff("config.yaml", "port: 8080\n", "port: 9090\n", 3)
+  let session = DiffSession {
+    title = "Polyglot",
+    repo_root = "/repo",
+    target = .WorkingTree,
+    files = [
+      FileSummary { path = "cmd/server.go", status = .Modified, added = 1, deleted = 0 },
+      FileSummary { path = "config.yaml", status = .Modified, added = 1, deleted = 0 },
+    ],
+  }
+  let poly = AppState.from_patch(move session, [move go_diff, move yaml_diff])
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut poly, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert app.contains("[go]")
+  let _ = update(mut poly, .NextFile)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut poly, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert app.contains("[yaml]")
 
 test "patch mode, rename display, and W/A diff option toggles render cleanly" =
   let raw_patch = """

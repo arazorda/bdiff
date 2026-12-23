@@ -29,7 +29,7 @@ pub fn sync_vlist(mut vl: tui.VList, row_count: u64) {
     }
 }
 
-/// Renders the full `pdiff` v0.03 interface using a retained `tui.VList` for virtualized scrolling.
+/// Renders the full `pdiff` v0.05 interface using a retained `tui.VList` for virtualized scrolling.
 pub fn draw_with_vlist(mut s: pdiff_core.state.AppState, mut vl: tui.VList, chord: pdiff_tui.keys.KeyBuffer, mut v: tui.View<UiMsg>) {
     let term_cols = v.width().to_u64()
     let term_rows = v.height().to_u64()
@@ -48,11 +48,11 @@ pub fn draw_with_vlist(mut s: pdiff_core.state.AppState, mut vl: tui.VList, chor
     }
     v.col_keyed("root", width: .Fill, height: .Fill, background: bg) { mut v =>
         draw_header(s, th, term_cols, mut v)
-        v.row_keyed("body", width: .Fill, height: .Fill) { mut v =>
+        v.row_keyed("body", width: .Fill, height: .Fill, background: bg) { mut v =>
             if show_sidebar {
                 draw_sidebar(s, th, sidebar_w, vp_rows, mut v)
                 let div_col = if s.focus == .Sidebar { rgba_to_tui(th.accent) } else { rgba_to_tui(th.border) }
-                v.divider(axis: .Vertical, foreground: div_col, border: .Single)
+                v.divider(axis: .Vertical, foreground: div_col, background: bg, border: .Single)
             }
             draw_diff_pane(s, th, mut vl, diff_pane_w, vp_rows, mut v)
         }
@@ -72,7 +72,7 @@ priv fn draw_header(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme
     v.row_keyed("header", width: .Fill, height: .fixed(1), background: header_bg, padding: tui.Insets.x(1), gap: 1) { mut v =>
         v.rich(tui.TextOptions { foreground: fg, background: header_bg }, { mut v =>
             v.span("pdiff", tui.Style { foreground: accent, bold: true })
-            v.span(" v0.04", tui.Style { foreground: muted })
+            v.span(" v0.05", tui.Style { foreground: muted })
         })
         if term_cols >= 60 && s.session.title.len() > 0 {
             let safe_title = sanitize_single_line(s.session.title)
@@ -136,7 +136,7 @@ priv fn draw_sidebar(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Them
             }
         }
         if vis_n == 0 {
-            v.row_keyed("sidebar_empty", width: .Fill, height: .fixed(1), padding: tui.Insets.x(1)) { mut v =>
+            v.row_keyed("sidebar_empty", width: .Fill, height: .fixed(1), background: surface, padding: tui.Insets.x(1)) { mut v =>
                 v.text("No changed files", foreground: muted, italic: true)
             }
         } else {
@@ -261,6 +261,17 @@ priv fn draw_sticky_bar(s: pdiff_core.state.AppState, th: pdiff_core.highlight.T
             if s.diff_opts.algo == .Minimal {
                 v.span("[minimal] ", tui.Style { foreground: accent })
             }
+            match s.active_diff {
+                .Some(diff) => {
+                    if diff.lang_name.len() > 0 && diff.lang_name != "plain" {
+                        v.span("[${sanitize_single_line(diff.lang_name)}] ", tui.Style { foreground: hunk_fg })
+                    }
+                }
+                .None => (),
+            }
+            if th.name.len() > 0 {
+                v.span("[${sanitize_single_line(th.name)}] ", tui.Style { foreground: muted })
+            }
             if !s.search_query.is_empty() {
                 let total_m = s.search_matches.len()
                 if total_m == 0 {
@@ -304,13 +315,13 @@ priv fn draw_diff_pane(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Th
                 } else {
                     "Loading diff…"
                 }
-                v.row_keyed("diff_empty", width: .Fill, height: .fixed(1), padding: tui.Insets.x(2)) { mut v =>
+                v.row_keyed("diff_empty", width: .Fill, height: .fixed(1), background: bg, padding: tui.Insets.x(2)) { mut v =>
                     v.text(msg, foreground: muted, italic: true)
                 }
             }
             .Some(diff) => {
                 if diff.rows.is_empty() {
-                    v.row_keyed("diff_zero", width: .Fill, height: .fixed(1), padding: tui.Insets.x(2)) { mut v =>
+                    v.row_keyed("diff_zero", width: .Fill, height: .fixed(1), background: bg, padding: tui.Insets.x(2)) { mut v =>
                         v.text("Empty diff.", foreground: muted, italic: true)
                     }
                 } else {
@@ -373,7 +384,7 @@ priv fn draw_file_picker(s: pdiff_core.state.AppState, th: pdiff_core.highlight.
             v.span(safe_q, tui.Style { foreground: fg })
             v.span("▏", tui.Style { foreground: accent, bold: true })
         })
-        v.divider(foreground: ov_border, border: .Single)
+        v.divider(foreground: ov_border, background: ov_bg, border: .Single)
         if hit_n == 0 {
             v.text("No matching files", width: .Fill, height: .fixed(1), foreground: muted, italic: true)
         } else {
@@ -443,7 +454,7 @@ priv fn draw_command_palette(s: pdiff_core.state.AppState, th: pdiff_core.highli
             v.span(safe_q, tui.Style { foreground: fg })
             v.span("▏", tui.Style { foreground: accent, bold: true })
         })
-        v.divider(foreground: ov_border, border: .Single)
+        v.divider(foreground: ov_border, background: ov_bg, border: .Single)
         if hit_n == 0 {
             v.text("No matching commands", width: .Fill, height: .fixed(1), foreground: muted, italic: true)
         } else {
@@ -1186,6 +1197,8 @@ priv fn draw_footer(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme
             v.span(" cmds  ", lbl_st)
             v.span("/", key_st)
             v.span(" search  ", lbl_st)
+            v.span("t", key_st)
+            v.span(" theme  ", lbl_st)
             v.span("y", key_st)
             v.span(" copy  ", lbl_st)
             v.span("s", key_st)

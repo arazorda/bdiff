@@ -79,7 +79,7 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" {
     let focus_issues = tui.audit_focus(app.rt)
     assert focus_issues.is_empty()
     let screen = app.text()
-    assert screen.contains("pdiff v0.04")
+    assert screen.contains("pdiff v0.05")
     assert screen.contains("src/greet.mbl")
     assert screen.contains("+3")
     assert screen.contains("-1")
@@ -476,32 +476,121 @@ test "large 10000-row diff renders only visible window via VList" {
     assert !app.contains("line_0 = value")
 }
 
-test "cli argument parser handles v0.04 flags, patch/pipe, and merge-base targets" {
-    assert pdiff_tui.VERSION == "0.0.4"
+test "cli argument parser handles v0.05 theme flags, patch/pipe, and merge-base targets" {
+    assert pdiff_tui.VERSION == "0.0.5"
     let def_opts = pdiff_tui.CliOptions {}
     let split_wrap = pdiff_tui.CliOptions { view_mode: .Split, wrap_lines: true }
     let watch_ws_min = pdiff_tui.CliOptions { view_mode: .Unified, wrap_lines: false, watch: true, diff_opts: pdiff_core.model.DiffOpts { space: pdiff_core.model.SpaceMode.IgnoreAll, algo: pdiff_core.model.AlgoMode.Minimal } }
-    assert (pdiff_tui.parse_args([]) == .Run { target: .WorkingTree, options: def_opts })
+    assert (pdiff_tui.parse_args([]) == .Run { target: .WorkingTree, options: def_opts.clone() })
     assert pdiff_tui.parse_args(["--help"]) == .Help
     assert pdiff_tui.parse_args(["-h"]) == .Help
     assert pdiff_tui.parse_args(["--version"]) == .Version
     assert pdiff_tui.parse_args(["-V"]) == .Version
-    assert (pdiff_tui.parse_args(["--staged"]) == .Run { target: .Staged, options: def_opts })
-    assert (pdiff_tui.parse_args(["--cached"]) == .Run { target: .Staged, options: def_opts })
-    assert (pdiff_tui.parse_args(["--split", "--wrap", "--staged"]) == .Run { target: .Staged, options: split_wrap })
-    assert (pdiff_tui.parse_args(["-s", "-w", "HEAD~3..HEAD"]) == .Run { target: .Range { from: "HEAD~3", to: "HEAD" }, options: split_wrap })
-    assert (pdiff_tui.parse_args(["main...feature"]) == .Run { target: .MergeBase { from: "main", to: "feature" }, options: def_opts })
-    assert (pdiff_tui.parse_args(["--split", "--unified", "HEAD~1"]) == .Run { target: .Commit { rev: "HEAD~1" }, options: def_opts })
-    assert (pdiff_tui.parse_args(["-"]) == .Run { target: .PatchStdin, options: def_opts })
-    assert (pdiff_tui.parse_args(["changes.patch"]) == .Run { target: .PatchFile { path: "changes.patch" }, options: def_opts })
-    assert (pdiff_tui.parse_args(["--watch", "--ignore-space", "--minimal"]) == .Run { target: .WorkingTree, options: watch_ws_min })
-    assert (pdiff_tui.parse_args(["-W", "-b", "--minimal", "a.diff"]) == .Run { target: .PatchFile { path: "a.diff" }, options: watch_ws_min })
+    assert pdiff_tui.parse_args(["--list-themes"]) == .ListThemes
+    assert (pdiff_tui.parse_args(["--theme", "pierre-light"]) == .Run { target: .WorkingTree, options: pdiff_tui.CliOptions { theme_arg: "pierre-light" } })
+    assert (pdiff_tui.parse_args(["-T", "github-dark", "--split"]) == .Run { target: .WorkingTree, options: pdiff_tui.CliOptions { view_mode: .Split, theme_arg: "github-dark" } })
+    assert (pdiff_tui.parse_args(["--theme=/tmp/custom.json", "HEAD"]) == .Run { target: .Commit { rev: "HEAD" }, options: pdiff_tui.CliOptions { theme_arg: "/tmp/custom.json" } })
+    assert pdiff_tui.parse_args(["--theme"]) is .BadArgs
+    assert pdiff_tui.parse_args(["--theme="]) is .BadArgs
+    assert (pdiff_tui.parse_args(["--staged"]) == .Run { target: .Staged, options: def_opts.clone() })
+    assert (pdiff_tui.parse_args(["--cached"]) == .Run { target: .Staged, options: def_opts.clone() })
+    assert (pdiff_tui.parse_args(["--split", "--wrap", "--staged"]) == .Run { target: .Staged, options: split_wrap.clone() })
+    assert (pdiff_tui.parse_args(["-s", "-w", "HEAD~3..HEAD"]) == .Run { target: .Range { from: "HEAD~3", to: "HEAD" }, options: split_wrap.clone() })
+    assert (pdiff_tui.parse_args(["main...feature"]) == .Run { target: .MergeBase { from: "main", to: "feature" }, options: def_opts.clone() })
+    assert (pdiff_tui.parse_args(["--split", "--unified", "HEAD~1"]) == .Run { target: .Commit { rev: "HEAD~1" }, options: def_opts.clone() })
+    assert (pdiff_tui.parse_args(["-"]) == .Run { target: .PatchStdin, options: def_opts.clone() })
+    assert (pdiff_tui.parse_args(["changes.patch"]) == .Run { target: .PatchFile { path: "changes.patch" }, options: def_opts.clone() })
+    assert (pdiff_tui.parse_args(["--watch", "--ignore-space", "--minimal"]) == .Run { target: .WorkingTree, options: watch_ws_min.clone() })
+    assert (pdiff_tui.parse_args(["-W", "-b", "--minimal", "a.diff"]) == .Run { target: .PatchFile { path: "a.diff" }, options: watch_ws_min.clone() })
     assert (pdiff_tui.parse_args(["old.mbl", "new.mbl", "--split"]) == .Run { target: .FilePair { old_path: "old.mbl", new_path: "new.mbl" }, options: pdiff_tui.CliOptions { view_mode: .Split, wrap_lines: false } })
     assert pdiff_tui.parse_args(["--bogus"]) is .BadArgs
     match pdiff_tui.parse_args(["--staged", "foo"]) {
         .BadArgs { message } => { assert message.contains("unexpected argument after --staged: foo") }
         _ => { assert false }
     }
+    let list_text = pdiff_tui.format_themes_list()
+    assert list_text.contains("pierre-dark")
+    assert list_text.contains("pierre-light")
+    assert list_text.contains("github-dark")
+    assert list_text.contains("catppuccin-mocha")
+    assert pdiff_tui.is_light_colorfgbg("0;15")
+    assert pdiff_tui.is_light_colorfgbg("0;7")
+    assert !pdiff_tui.is_light_colorfgbg("15;0")
+}
+
+test "theme resolver loads built-ins, VS Code JSONC files, and rejects invalid themes" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let custom_json = """
+      {
+        // Custom VS Code theme with comments and trailing comma
+        "name": "Solar Custom",
+        "type": "dark",
+        "colors": {
+          "editor.background": "#102030",
+          "editor.foreground": "#d0e0f0",
+        },
+        "tokenColors": [
+          { "scope": "keyword", "settings": { "foreground": "#ff5588" } },
+        ]
+      }
+      """
+        let assert .Ok(_) = try std.sys.write_text("solar.json", custom_json)
+        let assert .Ok(_) = try std.sys.write_text("broken.json", "{ not valid json")
+        match pdiff_tui.resolve_theme_spec("pierre-light") {
+            .Ok((t, auto)) => {
+                assert t.name == "pierre-light"
+                assert t.is_light
+                assert !auto
+            }
+            .Err(_) => { assert false }
+        }
+        match pdiff_tui.resolve_theme_spec("solar.json") {
+            .Ok((t, auto)) => {
+                assert t.name == "Solar Custom"
+                assert t.bg == 0x102030ff
+                assert t.keyword == 0xff5588ff
+                assert !auto
+            }
+            .Err(_) => { assert false }
+        }
+        assert pdiff_tui.resolve_theme_spec("missing.json") is .Err
+        assert pdiff_tui.resolve_theme_spec("broken.json") is .Err
+    }
+}
+
+test "live theme cycling switches dark to light RGB SGR and renders language badges cleanly" {
+    let s = sample_state()
+    let vl = tui.VList.new(64)
+    let kb = pdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(120u16, 20u16)
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert tui.audit_focus(app.rt).is_empty()
+    assert app.contains("[blood-ml]")
+    assert app.contains("[pierre-dark]")
+    assert app.ansi_str().contains("48;2;13;17;23")
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(116, 0), .Diff, .None, false) == .Some(.CycleTheme)
+    let _ = send_key(mut s, mut kb, 116, 0)
+    assert s.theme.name == "pierre-light"
+    let light_app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(120u16, 20u16)
+    let _ = light_app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(light_app.rt.r#view.decl, light_app.rt.laid).is_empty()
+    assert tui.audit_frame(light_app.rt.r#view.decl, light_app.rt.laid, light_app.rt.grid).is_empty()
+    assert tui.audit_focus(light_app.rt).is_empty()
+    assert light_app.contains("[pierre-light]")
+    assert light_app.ansi_str().contains("48;2;255;255;255")
+    let go_diff = pdiff_core.diff_view.build_file_diff("cmd/server.go", "package main\n", "package main\nfunc serve() {}\n", 3)
+    let yaml_diff = pdiff_core.diff_view.build_file_diff("config.yaml", "port: 8080\n", "port: 9090\n", 3)
+    let session = pdiff_core.model.DiffSession { title: "Polyglot", repo_root: "/repo", target: .WorkingTree, files: [pdiff_core.model.FileSummary { path: "cmd/server.go", status: .Modified, added: 1, deleted: 0 }, pdiff_core.model.FileSummary { path: "config.yaml", status: .Modified, added: 1, deleted: 0 }] }
+    let poly = pdiff_core.state.AppState.from_patch(move session, [move go_diff, move yaml_diff])
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut poly, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("[go]")
+    let _ = pdiff_core.state.update(mut poly, .NextFile)
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut poly, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("[yaml]")
 }
 
 test "patch mode, rename display, and W/A diff option toggles render cleanly" {

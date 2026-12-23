@@ -58,7 +58,7 @@ pub def sync_vlist(mut vl : VList, row_count : u64) =
     let _ = vl.push(1i64)
     i += 1
 
---- Renders the full `pdiff` v0.03 interface using a retained `tui.VList` for virtualized scrolling.
+--- Renders the full `pdiff` v0.05 interface using a retained `tui.VList` for virtualized scrolling.
 pub def draw_with_vlist(mut s : AppState, mut vl : VList, chord : KeyBuffer, mut v : View UiMsg) =
   let term_cols = v.width().to_u64()
   let term_rows = v.height().to_u64()
@@ -75,11 +75,11 @@ pub def draw_with_vlist(mut s : AppState, mut vl : VList, chord : KeyBuffer, mut
     term_cols
   v.col_keyed("root", width = .Fill, height = .Fill, background = bg) \(mut v) ->
     draw_header(s, th, term_cols, mut v)
-    v.row_keyed("body", width = .Fill, height = .Fill) \(mut v) ->
+    v.row_keyed("body", width = .Fill, height = .Fill, background = bg) \(mut v) ->
       if show_sidebar then
         draw_sidebar(s, th, sidebar_w, vp_rows, mut v)
         let div_col = if s.focus == .Sidebar then rgba_to_tui(th.accent) else rgba_to_tui(th.border)
-        v.divider(axis = .Vertical, foreground = div_col, border = .Single)
+        v.divider(axis = .Vertical, foreground = div_col, background = bg, border = .Single)
       draw_diff_pane(s, th, mut vl, diff_pane_w, vp_rows, mut v)
     draw_footer(s, th, chord, mut v)
     draw_overlay(s, th, term_cols, term_rows, mut v)
@@ -102,7 +102,7 @@ def draw_header(s : AppState, th : Theme, term_cols : u64, mut v : View UiMsg) =
   ) \(mut v) ->
     v.rich(TextOptions { foreground = fg, background = header_bg }) \(mut v) ->
       v.span("pdiff", Style { foreground = accent, bold = true })
-      v.span(" v0.04", Style { foreground = muted })
+      v.span(" v0.05", Style { foreground = muted })
     if term_cols >= 60 and s.session.title.len() > 0 then
       let safe_title = sanitize_single_line(s.session.title)
       let shown_title = fit(safe_title, 24, .Right)
@@ -166,7 +166,7 @@ def draw_sidebar(s : AppState, th : Theme, width : u16, vp_rows : u64, mut v : V
           v.span(" ", Style { foreground = muted })
           v.span("-${s.session.total_deleted()}", Style { foreground = del_fg })
     if vis_n == 0 then
-      v.row_keyed("sidebar_empty", width = .Fill, height = .fixed(1), padding = Insets.x(1)) \(mut v) ->
+      v.row_keyed("sidebar_empty", width = .Fill, height = .fixed(1), background = surface, padding = Insets.x(1)) \(mut v) ->
         v.text("No changed files", foreground = muted, italic = true)
     else
       let vrow = win_start
@@ -277,6 +277,13 @@ def draw_sticky_bar(s : AppState, th : Theme, narrow_fallback : bool, mut v : Vi
         v.span("[ignore-ws] ", Style { foreground = warn })
       if s.diff_opts.algo == .Minimal then
         v.span("[minimal] ", Style { foreground = accent })
+      case s.active_diff of
+        .Some(diff) ->
+          if diff.lang_name.len() > 0 and diff.lang_name != "plain" then
+            v.span("[${sanitize_single_line(diff.lang_name)}] ", Style { foreground = hunk_fg })
+        .None -> ()
+      if th.name.len() > 0 then
+        v.span("[${sanitize_single_line(th.name)}] ", Style { foreground = muted })
       if not s.search_query.is_empty() then
         let total_m = s.search_matches.len()
         if total_m == 0 then
@@ -316,11 +323,11 @@ def draw_diff_pane(s : AppState, th : Theme, mut vl : VList, diff_pane_w : u64, 
           "No changes to display."
         else
           "Loading diff…"
-        v.row_keyed("diff_empty", width = .Fill, height = .fixed(1), padding = Insets.x(2)) \(mut v) ->
+        v.row_keyed("diff_empty", width = .Fill, height = .fixed(1), background = bg, padding = Insets.x(2)) \(mut v) ->
           v.text(msg, foreground = muted, italic = true)
       .Some(diff) ->
         if diff.rows.is_empty() then
-          v.row_keyed("diff_zero", width = .Fill, height = .fixed(1), padding = Insets.x(2)) \(mut v) ->
+          v.row_keyed("diff_zero", width = .Fill, height = .fixed(1), background = bg, padding = Insets.x(2)) \(mut v) ->
             v.text("Empty diff.", foreground = muted, italic = true)
         else
           let num_w = gutter_num_width(diff)
@@ -383,7 +390,7 @@ def draw_file_picker(s : AppState, th : Theme, term_cols, term_rows : u64, mut v
       v.span("> ", Style { foreground = accent, bold = true })
       v.span(safe_q, Style { foreground = fg })
       v.span("▏", Style { foreground = accent, bold = true })
-    v.divider(foreground = ov_border, border = .Single)
+    v.divider(foreground = ov_border, background = ov_bg, border = .Single)
     if hit_n == 0 then
       v.text("No matching files", width = .Fill, height = .fixed(1), foreground = muted, italic = true)
     else
@@ -460,7 +467,7 @@ def draw_command_palette(s : AppState, th : Theme, term_cols, term_rows : u64, m
       v.span(": ", Style { foreground = accent, bold = true })
       v.span(safe_q, Style { foreground = fg })
       v.span("▏", Style { foreground = accent, bold = true })
-    v.divider(foreground = ov_border, border = .Single)
+    v.divider(foreground = ov_border, background = ov_bg, border = .Single)
     if hit_n == 0 then
       v.text("No matching commands", width = .Fill, height = .fixed(1), foreground = muted, italic = true)
     else
@@ -1283,6 +1290,8 @@ def draw_footer(s : AppState, th : Theme, chord : KeyBuffer, mut v : View UiMsg)
       v.span(" cmds  ", lbl_st)
       v.span("/", key_st)
       v.span(" search  ", lbl_st)
+      v.span("t", key_st)
+      v.span(" theme  ", lbl_st)
       v.span("y", key_st)
       v.span(" copy  ", lbl_st)
       v.span("s", key_st)
