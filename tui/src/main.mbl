@@ -1,0 +1,249 @@
+--- CLI entrypoint and `pkg/tui` event loop host for `pdiff`.
+module pdiff_tui
+
+import pdiff_core.model (DiffTarget, LoadedFileDiff, ViewMode)
+import pdiff_core.source (DEFAULT_CONTEXT, SourceError, load_file_diff, load_session)
+import pdiff_core.state (AppState, Effect, apply_loaded_diff, apply_session, update)
+import pdiff_tui.draw (UiMsg, draw_with_vlist, sanitize_single_line)
+import pdiff_tui.keys (KeyBuffer, map_event)
+import std.os (ExitCleanup, Libc)
+import std.sync (Channel)
+import std.sys (Env, Fs, IoError, Process, Stdio)
+import terminal (HostSys, TermWakeCtlSys, TermWakeSys, WakeChannel, caps_from_env)
+import tui (Action as TuiAction, RunConfig, Runtime, VList, run as tui_run)
+import ui.tokens (Theme as TokenTheme)
+
+pub const VERSION : str = "0.0.2"
+
+const USAGE : str = """
+  pdiff — terminal diff viewer (v0.02)
+
+  usage:
+    pdiff [OPTIONS]                   diff working tree against HEAD/index
+    pdiff [OPTIONS] --staged          diff staged changes against HEAD (alias: --cached)
+    pdiff [OPTIONS] <rev>             show diff introduced by commit <rev>
+    pdiff [OPTIONS] <from>..<to>      diff tree <from> to tree <to>
+    pdiff [OPTIONS] <fileA> <fileB>   diff two local files directly
+    pdiff -h | --help                 print this help
+    pdiff -V | --version              print version
+
+  options:
+    -s, --split             start in side-by-side split view
+    -u, --unified           start in unified diff view (default)
+    -w, --wrap              enable soft line wrapping
+
+  keys:
+    j / k, Down / Up        scroll diff (or move cursor in file sidebar)
+    h / l, Left / Right     horizontal scroll (when wrap is off); 0 resets
+    d / u, Ctrl-d / Ctrl-u  half-page down / up (also PageDown / PageUp)
+    gg / G, Home / End      jump to top / bottom
+    ]c / [c, n / N          next / previous hunk
+    ]f / [f, } / {          next / previous file
+    s                       toggle unified / side-by-side split view
+    w                       toggle soft line wrapping
+    e / E                   expand nearest hidden context gap / expand all
+    Tab                     toggle focus between sidebar and diff pane
+    Enter                   open highlighted file from sidebar
+    b                       toggle file sidebar
+    r                       reload diff
+    q / Ctrl-c              quit
+
+  """
+
+--- Display options parsed from CLI flags.
+pub record CliOptions
+  pub view_mode  : ViewMode = .Unified
+  pub wrap_lines : bool = false
+  deriving Copy, Eq, Show
+
+--- Parsed CLI command.
+pub data CliCmd
+  = Help
+  | Version
+  | Run { target : DiffTarget, options : CliOptions }
+  | BadArgs { message : str }
+  deriving Eq, Show
+
+--- Mutable state carried through the `tui.run` event loop.
+pub record ShellState
+  pub cwd   : str
+  pub app   : AppState
+  pub keys  : KeyBuffer = KeyBuffer {}
+  pub vlist : VList = VList.new(64)
+
+--- Parses command-line arguments (excluding `argv[0]`) into a `CliCmd`.
+pub def parse_args(args : Vec str) -> CliCmd =
+  let view_mode = ViewMode.Unified
+  let wrap_lines = false
+  let staged = false
+  let stop_flags = false
+  let positionals : Vec str = []
+  for a in args
+    if not stop_flags then
+      if a == "--" then
+        stop_flags = true
+        continue
+      if a == "-h" or a == "--help" then return .Help
+      if a == "-V" or a == "--version" then return .Version
+      if a == "--staged" or a == "--cached" then
+        staged = true
+        continue
+      if a == "--split" or a == "-s" then
+        view_mode = .Split
+        continue
+      if a == "--unified" or a == "-u" then
+        view_mode = .Unified
+        continue
+      if a == "--wrap" or a == "-w" then
+        wrap_lines = true
+        continue
+      if a.starts_with("-") then
+        return .BadArgs { message = "unknown option: ${a} (run `pdiff --help` for usage)" }
+    positionals.push(a.clone())
+  let options = CliOptions { view_mode, wrap_lines }
+  if staged then
+    if not positionals.is_empty() then
+      return .BadArgs { message = "unexpected argument after --staged: ${positionals[0]} (run `pdiff --help` for usage)" }
+    return .Run { target = .Staged, options }
+  if positionals.is_empty() then
+    .Run { target = .WorkingTree, options }
+  else if positionals.len() == 1 then
+    parse_rev_or_range(positionals[0], options)
+  else if positionals.len() == 2 then
+    .Run {
+      target = .FilePair { old_path = positionals[0].clone(), new_path = positionals[1].clone() },
+      options,
+    }
+  else
+    .BadArgs { message = "too many arguments (run `pdiff --help` for usage)" }
+
+def parse_rev_or_range(arg : str, options : CliOptions) -> CliCmd =
+  let split_pos : Option u64 =
+    try .Some(arg.find("..")?)
+    catch
+      NotFound { .. } -> .None
+  case split_pos of
+    .None -> .Run { target = .Commit { rev = arg.clone() }, options }
+    .Some(idx) ->
+      let raw_from = arg[0..idx]
+      let after = idx + 2
+      let raw_to = if after < arg.len() and arg.byte(after) == 46 then
+        arg[after + 1..arg.len()]
+      else
+        arg[after..arg.len()]
+      let from = if raw_from.is_empty() then "HEAD" else raw_from.clone()
+      let to = if raw_to.is_empty() then "HEAD" else raw_to.clone()
+      .Run { target = .Range { from, to }, options }
+
+def write_stdout(text : str) -> u8
+  needs Stdio =
+  try
+    Stdio.write_out(text)?
+    0
+  catch
+    IoError { kind, path } ->
+      Stdio.eprintln("pdiff: ${path}: ${kind.message()}")
+      1
+
+def load_file_into_state(mut sh : ShellState, idx : u64)
+  needs Fs =
+  case try load_file_diff(sh.app.session, idx, DEFAULT_CONTEXT) of
+    .Ok(loaded) ->
+      apply_loaded_diff(mut sh.app, idx, move loaded)
+    .Err(err) ->
+      let path = if idx < sh.app.session.files.len() then sh.app.session.files[idx].path.clone() else ""
+      let msg = err.describe()
+      apply_loaded_diff(mut sh.app, idx, LoadedFileDiff.notice(path, msg))
+      sh.app.status_msg = msg
+
+def run_effect(mut sh : ShellState, eff : Effect) -> TuiAction
+  needs Fs =
+  case eff of
+    .None -> TuiAction.Redraw
+    .Quit -> TuiAction.Quit
+    .LoadFile { idx } ->
+      load_file_into_state(mut sh, idx)
+      TuiAction.Redraw
+    .Reload ->
+      case try load_session(sh.cwd, sh.app.session.target) of
+        .Ok(new_session) ->
+          let next_eff = apply_session(mut sh.app, move new_session)
+          case next_eff of
+            .LoadFile { idx } -> load_file_into_state(mut sh, idx)
+            _ -> ()
+          sh.app.status_msg = "Reloaded"
+        .Err(err) ->
+          sh.app.status_msg = "Reload failed: ${err.describe()}"
+      TuiAction.Redraw
+
+def run_cli(args : Vec str) -> u8
+  needs Fs, Env, Stdio, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
+  case parse_args(args) of
+    .Help    -> write_stdout(USAGE)
+    .Version -> write_stdout("pdiff ${VERSION}\n")
+    .BadArgs { message } ->
+      Stdio.eprintln("pdiff: ${message}")
+      2
+    .Run { target, options } ->
+      if not Stdio.is_tty(0) or not Stdio.is_tty(1) then
+        Stdio.eprintln("pdiff: requires an interactive terminal (TTY) to launch the TUI.")
+        return 0
+      let cwd = Fs.resolve(".") ?? "."
+      let session =
+        try load_session(cwd, target)?
+        catch
+          SourceError.NotAGitRepo { path } ->
+            Stdio.eprintln("pdiff: not a git repository: ${path}")
+            return 1
+          SourceError.BadRevision { rev } ->
+            Stdio.eprintln("pdiff: invalid revision: ${rev}")
+            return 1
+          SourceError.Io { message } ->
+            Stdio.eprintln("pdiff: I/O error: ${message}")
+            return 1
+          SourceError.Git { message } ->
+            Stdio.eprintln("pdiff: git error: ${message}")
+            return 1
+      let title = "pdiff — ${sanitize_single_line(session.title)}"
+      let has_files = not session.files.is_empty()
+      let sh = ShellState { cwd, app = AppState.new(move session) }
+      let _ = update(mut sh.app, .SetViewMode { mode = options.view_mode })
+      let _ = update(mut sh.app, .SetWrap { wrap = options.wrap_lines })
+      if has_files then
+        load_file_into_state(mut sh, 0)
+      let caps = caps_from_env()
+      let cfg = RunConfig { title, alt_screen = true, mouse = true }
+      let rt = Runtime.new @UiMsg(80u16, 24u16, TokenTheme.Dark, caps, cfg)
+      let wch = WakeChannel.open()
+      defer WakeChannel.close(move wch)
+      let rx_ch = Channel.new @UiMsg(16)
+      defer Channel.release(move rx_ch)
+      let rc = tui_run(
+        mut rt,
+        mut sh,
+        cfg,
+        wch,
+        rx_ch,
+        \(mut st, mut v) -> draw_with_vlist(mut st.app, mut st.vlist, st.keys, mut v),
+        \(mut st, move msg) ->
+          case msg of
+            .Act { action } ->
+              let eff = update(mut st.app, action)
+              run_effect(mut st, eff),
+        \(mut st, ev, _rx) ->
+          let had_pending = st.keys.pending != 0
+          case map_event(mut st.keys, ev, st.app.focus) of
+            .Some(action) ->
+              let eff = update(mut st.app, action)
+              run_effect(mut st, eff)
+            .None ->
+              if had_pending or st.keys.pending != 0 then TuiAction.Redraw
+              else TuiAction.None,
+      )
+      if rc == 0 then 0 else 1
+
+pub def main() -> () =
+  provide std.sys.Host, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup
+    let args = std.os.args()
+    let code = run_cli(args)
+    Process.exit(code)

@@ -1,0 +1,490 @@
+--- Headless `tui.TestApp` tests for layout hygiene, key navigation, split view, wrap, horizontal scroll, context expansion, virtualization, and sanitization.
+module pdiff_tui.tui_tests
+
+import pdiff_core.diff_view (build_file_diff)
+
+import pdiff_core.model (
+  DiffRow,
+  DiffSession,
+  FileSummary,
+  HunkAnchor,
+  LoadedFileDiff,
+)
+
+import pdiff_core.state (AppState, apply_loaded_diff, update)
+import pdiff_tui (CliOptions, VERSION, parse_args)
+
+import pdiff_tui.draw (
+  UiMsg,
+  col_skip_byte,
+  draw_with_vlist,
+  expand_tabs,
+  rgba_to_tui,
+  sanitize_code_line,
+  wrapped_line_count,
+)
+
+import pdiff_tui.keys (KeyBuffer, map_event)
+
+import terminal (
+  Event,
+  KEY_DOWN,
+  KEY_END,
+  KEY_ENTER,
+  KEY_ESCAPE,
+  KEY_HOME,
+  KEY_LEFT,
+  KEY_PAGE_DOWN,
+  KEY_PAGE_UP,
+  KEY_PRESS,
+  KEY_RELEASE,
+  KEY_RIGHT,
+  KEY_TAB,
+  KEY_UP,
+  MOD_CTRL,
+  MOUSE_SCROLL_DOWN,
+  MOUSE_SCROLL_UP,
+)
+
+import tui (TestApp, VList, audit_focus, audit_frame, lint_layout)
+
+def key_ev(code : u32, mods : u8) -> Event =
+  Event.Key { code, mods, kind = KEY_PRESS }
+
+def sample_diff(path : str) -> LoadedFileDiff =
+  LoadedFileDiff {
+    path = path.clone(),
+    added = 3,
+    deleted = 1,
+    rows = [
+      DiffRow.hunk_header("@@ -1,4 +1,6 @@ def greet"),
+      DiffRow.context(1, 1, "def greet(name : str) -> str ="),
+      DiffRow.deleted(2, "  \"hi\""),
+      DiffRow.added(2, "  let greeting = \"hello\""),
+      DiffRow.added(3, "\t\"hello, world!\""),
+      DiffRow.context(3, 4, ""),
+      DiffRow.hunk_header("@@ -20,3 +22,4 @@ def main"),
+      DiffRow.context(20, 22, "def main() ="),
+      DiffRow.added(23, "  let out = greet(\"pdiff\")"),
+      DiffRow.context(21, 24, "  ()"),
+    ],
+    hunks = [
+      HunkAnchor { row_idx = 0, header = "@@ -1,4 +1,6 @@ def greet", old_start = 1, new_start = 1 },
+      HunkAnchor { row_idx = 6, header = "@@ -20,3 +22,4 @@ def main", old_start = 20, new_start = 22 },
+    ],
+  }
+
+def sample_state() -> AppState =
+  let session = DiffSession {
+    title = "Working tree",
+    repo_root = "/repo",
+    target = .WorkingTree,
+    files = [
+      FileSummary { path = "src/greet.mbl", status = .Modified, added = 3, deleted = 1 },
+      FileSummary { path = "src/new_mod.mbl", status = .Added, added = 12, deleted = 0 },
+      FileSummary { path = "src/old.mbl", status = .Deleted, added = 0, deleted = 8 },
+    ],
+  }
+  let s = AppState.new(move session)
+  apply_loaded_diff(mut s, 0, sample_diff("src/greet.mbl"))
+  s
+
+def real_multi_hunk_state() -> AppState =
+  let old_lines : Vec str = []
+  let new_lines : Vec str = []
+  let i : u64 = 1
+  while i <= 40
+    if i == 12 then
+      old_lines.push("let alpha_count = old_value + 1")
+      new_lines.push("let alpha_count = new_value + 1")
+    else if i == 35 then
+      old_lines.push("let tail_flag = false")
+      new_lines.push("let tail_flag = true")
+      new_lines.push("let extra_added_line = 42")
+    else
+      old_lines.push("let unchanged_line_${i} = ${i}")
+      new_lines.push("let unchanged_line_${i} = ${i}")
+    i += 1
+  let old_text = "${std.text.join(old_lines, "\n")}\n"
+  let new_text = "${std.text.join(new_lines, "\n")}\n"
+  let loaded = build_file_diff("src/app.mbl", old_text, new_text, 2)
+  let session = DiffSession {
+    title = "Real diff",
+    repo_root = "/repo",
+    target = .WorkingTree,
+    files = [FileSummary { path = "src/app.mbl", status = .Modified, added = loaded.added, deleted = loaded.deleted }],
+  }
+  let s = AppState.new(move session)
+  apply_loaded_diff(mut s, 0, move loaded)
+  s
+
+test "rgba_to_tui converts packed colors and preserves unset default" =
+  assert rgba_to_tui(0).is_default()
+  let c = rgba_to_tui(0x58a6ffff)
+  assert not c.is_default()
+  assert c == tui.Color.rgb(0x58, 0xa6, 0xff)
+
+test "clean render passes lint_layout, audit_frame, and audit_focus" =
+  let s = sample_state()
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(100u16, 20u16)
+  let bytes = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert bytes > 0
+  let layout_issues = lint_layout(app.rt.view.decl, app.rt.laid)
+  assert layout_issues.is_empty()
+  let frame_issues = audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+  assert frame_issues.is_empty()
+  let focus_issues = audit_focus(app.rt)
+  assert focus_issues.is_empty()
+  let screen = app.text()
+  assert screen.contains("pdiff v0.02")
+  assert screen.contains("src/greet.mbl")
+  assert screen.contains("+3")
+  assert screen.contains("-1")
+  assert screen.contains("hunk 1/2")
+  assert screen.contains("[unified]")
+  assert screen.contains("FILES (3)")
+  assert screen.contains("def greet")
+  assert screen.contains("    \"hello, world!\"")
+
+test "key navigation covers scrolling, chords, v0.02 controls, sidebar toggle, and focus switch" =
+  let s = sample_state()
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(90u16, 9u16)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+
+  -- Scroll down with `j` / `Down`, up with `k` / `Up`.
+  let a1 = map_event(mut kb, key_ev(106, 0), s.focus)
+  assert a1 == .Some(.ScrollBy { delta = 1 })
+  assert map_event(mut kb, key_ev(KEY_DOWN, 0), s.focus) == .Some(.ScrollBy { delta = 1 })
+  let _ = update(mut s, .ScrollBy { delta = 1 })
+  assert s.scroll_y == 1
+  let a2 = map_event(mut kb, key_ev(107, 0), s.focus)
+  assert a2 == .Some(.ScrollBy { delta = -1 })
+  assert map_event(mut kb, key_ev(KEY_UP, 0), s.focus) == .Some(.ScrollBy { delta = -1 })
+  let _ = update(mut s, .ScrollBy { delta = -1 })
+  assert s.scroll_y == 0
+
+  -- v0.02 key mappings: `s`, `w`, `h`/`l`/`Left`/`Right`/`0`, `e`/`E`.
+  assert map_event(mut kb, key_ev(115, 0), s.focus) == .Some(.ToggleViewMode)
+  assert map_event(mut kb, key_ev(119, 0), s.focus) == .Some(.ToggleWrap)
+  assert map_event(mut kb, key_ev(104, 0), s.focus) == .Some(.ScrollX { delta = -4 })
+  assert map_event(mut kb, key_ev(KEY_LEFT, 0), s.focus) == .Some(.ScrollX { delta = -4 })
+  assert map_event(mut kb, key_ev(108, 0), s.focus) == .Some(.ScrollX { delta = 4 })
+  assert map_event(mut kb, key_ev(KEY_RIGHT, 0), s.focus) == .Some(.ScrollX { delta = 4 })
+  assert map_event(mut kb, key_ev(48, 0), s.focus) == .Some(.ScrollXReset)
+  assert map_event(mut kb, key_ev(101, 0), s.focus) == .Some(.ExpandNearestGap)
+  assert map_event(mut kb, key_ev(69, 0), s.focus) == .Some(.ExpandAllGaps)
+
+  -- Next hunk with `]c`, prev hunk with `[c`.
+  assert map_event(mut kb, key_ev(93, 0), s.focus) is .None
+  assert kb.pending == 93
+  assert map_event(mut kb, key_ev(99, 0), s.focus) == .Some(.NextHunk)
+  assert kb.pending == 0
+  let _ = update(mut s, .NextHunk)
+  assert s.scroll_y == 6
+
+  assert map_event(mut kb, key_ev(91, 0), s.focus) is .None
+  assert map_event(mut kb, key_ev(99, 0), s.focus) == .Some(.PrevHunk)
+  let _ = update(mut s, .PrevHunk)
+  assert s.scroll_y == 0
+
+  -- `G` jumps bottom, `gg` jumps top.
+  assert map_event(mut kb, key_ev(71, 0), s.focus) == .Some(.JumpBottom)
+  assert map_event(mut kb, key_ev(103, 0), s.focus) is .None
+  assert map_event(mut kb, key_ev(103, 0), s.focus) == .Some(.JumpTop)
+
+  -- Next/prev file with `]f` / `[f` and `}` / `{`.
+  assert map_event(mut kb, key_ev(93, 0), s.focus) is .None
+  assert map_event(mut kb, key_ev(102, 0), s.focus) == .Some(.NextFile)
+  assert map_event(mut kb, key_ev(91, 0), s.focus) is .None
+  assert map_event(mut kb, key_ev(102, 0), s.focus) == .Some(.PrevFile)
+  assert map_event(mut kb, key_ev(125, 0), s.focus) == .Some(.NextFile)
+  assert map_event(mut kb, key_ev(123, 0), s.focus) == .Some(.PrevFile)
+  let eff_next = update(mut s, .NextFile)
+  assert eff_next == .LoadFile { idx = 1 }
+  assert s.selected_file == 1
+  let _ = update(mut s, .PrevFile)
+  assert s.selected_file == 0
+
+  -- `Tab` switches focus to Sidebar; `j`/`k`/`Enter` navigate sidebar.
+  assert map_event(mut kb, key_ev(KEY_TAB, 0), s.focus) == .Some(.ToggleFocus)
+  let _ = update(mut s, .ToggleFocus)
+  assert s.focus == .Sidebar
+  assert map_event(mut kb, key_ev(106, 0), s.focus) == .Some(.SidebarDown)
+  let _ = update(mut s, .SidebarDown)
+  assert s.sidebar_cursor == 1
+  assert map_event(mut kb, key_ev(107, 0), s.focus) == .Some(.SidebarUp)
+  assert map_event(mut kb, key_ev(KEY_ENTER, 0), s.focus) == .Some(.SidebarOpen)
+  let eff_open = update(mut s, .SidebarOpen)
+  assert eff_open == .LoadFile { idx = 1 }
+  assert s.focus == .Diff
+
+  -- `b` toggles sidebar visibility and re-renders cleanly without sidebar.
+  assert map_event(mut kb, key_ev(98, 0), s.focus) == .Some(.ToggleSidebar)
+  let _ = update(mut s, .ToggleSidebar)
+  assert not s.sidebar_open
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert not app.contains("FILES (3)")
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+  -- Paging, mouse wheel, quit, reload, and release-ignore.
+  assert map_event(mut kb, key_ev(100, 0), .Diff) == .Some(.PageDown)
+  assert map_event(mut kb, key_ev(100, MOD_CTRL), .Diff) == .Some(.PageDown)
+  assert map_event(mut kb, key_ev(KEY_PAGE_DOWN, 0), .Diff) == .Some(.PageDown)
+  assert map_event(mut kb, key_ev(117, 0), .Diff) == .Some(.PageUp)
+  assert map_event(mut kb, key_ev(117, MOD_CTRL), .Diff) == .Some(.PageUp)
+  assert map_event(mut kb, key_ev(KEY_PAGE_UP, 0), .Diff) == .Some(.PageUp)
+  assert map_event(mut kb, key_ev(KEY_HOME, 0), .Diff) == .Some(.JumpTop)
+  assert map_event(mut kb, key_ev(KEY_END, 0), .Diff) == .Some(.JumpBottom)
+  assert map_event(mut kb, key_ev(114, 0), .Diff) == .Some(.Reload)
+  assert map_event(mut kb, key_ev(113, 0), .Diff) == .Some(.Quit)
+  assert map_event(mut kb, key_ev(99, MOD_CTRL), .Diff) == .Some(.Quit)
+  assert map_event(mut kb, Event.Key { code = 113, mods = 0, kind = KEY_RELEASE }, .Diff) is .None
+  assert map_event(mut kb, Event.Mouse { kind = MOUSE_SCROLL_DOWN, button = 0, col = 5, row = 5, mods = 0 }, .Diff) == .Some(.ScrollBy { delta = 3 })
+  assert map_event(mut kb, Event.Mouse { kind = MOUSE_SCROLL_UP, button = 0, col = 5, row = 5, mods = 0 }, .Diff) == .Some(.ScrollBy { delta = -3 })
+  assert map_event(mut kb, Event.Resize { cols = 120, rows = 40, width = 0, height = 0, inband = false }, .Diff) == .Some(.SetViewport { rows = 37, cols = 120 })
+
+test "split view renders side-by-side with intraline highlights and falls back on narrow terminals" =
+  let s = real_multi_hunk_state()
+  let _ = update(mut s, .ToggleViewMode)
+  let _ = update(mut s, .ToggleSidebar)
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+
+  -- Wide terminal (>= 80 diff cols): side-by-side split view with `[split]` badge and intraline word bg.
+  let wide = TestApp.new @UiMsg(120u16, 22u16)
+  let _ = wide.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert lint_layout(wide.rt.view.decl, wide.rt.laid).is_empty()
+  assert audit_frame(wide.rt.view.decl, wide.rt.laid, wide.rt.grid).is_empty()
+  assert wide.contains("[split]")
+  assert wide.contains("old_value")
+  assert wide.contains("new_value")
+  assert wide.contains("│")
+  -- Verify intraline word background (`add_word_bg` / `del_word_bg`) is actually emitted in ANSI SGR.
+  let ansi = wide.ansi_str()
+  assert ansi.contains("48;2;31;82;54") or ansi.contains("48;2;90;35;43")
+
+  -- Narrow terminal (< 80 diff cols): auto-fallback to unified with `[narrow→unified]` badge.
+  let narrow = TestApp.new @UiMsg(70u16, 20u16)
+  let _ = narrow.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert lint_layout(narrow.rt.view.decl, narrow.rt.laid).is_empty()
+  assert audit_frame(narrow.rt.view.decl, narrow.rt.laid, narrow.rt.grid).is_empty()
+  assert narrow.contains("[narrow→unified]")
+  assert narrow.contains("old_value")
+
+test "interactive context gap expansion works via click and keyboard" =
+  let s = real_multi_hunk_state()
+  let _ = update(mut s, .ToggleSidebar)
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(100u16, 24u16)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert app.contains("hidden · e/click]")
+  assert not app.contains("unchanged_line_1 = 1")
+  -- Row 0 = header, Row 1 = sticky hunk bar, Row 2 = first hunk header (with gap_idx = .Some(0)).
+  case app.click(20u16, 2u16) of
+    .Some(ix) ->
+      case app.rt.msg_at(ix) of
+        .Some(.Act { action }) ->
+          assert action == .ExpandGap { gap_idx = 0 }
+          let _ = update(mut s, action)
+        .None -> assert false
+    .None -> assert false
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert app.contains("unchanged_line_1 = 1")
+
+  -- Pressing `E` expands all remaining hidden gaps cleanly.
+  let _ = update(mut s, .ExpandAllGaps)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert not app.contains("hidden · e/click]")
+
+test "horizontal scroll and soft wrap render cleanly with variable-height VList" =
+  let long_line = "let very_long_identifier_name = \"0123456789 abcdefghijklmnopqrstuvwxyz END_MARKER\""
+  let session = DiffSession {
+    title = "Long lines",
+    repo_root = "/repo",
+    target = .WorkingTree,
+    files = [FileSummary { path = "long.mbl", status = .Added, added = 2, deleted = 0 }],
+  }
+  let s = AppState.new(move session)
+  let _ = update(mut s, .ToggleSidebar)
+  let loaded = build_file_diff("long.mbl", "", "${long_line}\nlet short = 1\n", 3)
+  apply_loaded_diff(mut s, 0, move loaded)
+
+  let vl = VList.new(32)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(56u16, 12u16)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert not app.contains("END_MARKER")
+
+  -- Horizontal scroll right (`l`) reveals the tail and shows `[col +N]` badge.
+  let _ = update(mut s, .ScrollX { delta = 48 })
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert app.contains("[col +48]")
+  assert app.contains("END_MARKER")
+
+  -- Reset horizontal scroll with `0`, then toggle soft wrap (`w`).
+  let _ = update(mut s, .ScrollXReset)
+  assert s.scroll_x == 0
+  let _ = update(mut s, .ToggleWrap)
+  assert s.wrap_lines
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert app.contains("[wrap]")
+  assert app.contains("END_MARKER")
+  assert vl.total_rows() > vl.len().to_i64()
+  assert wrapped_line_count(long_line, 20) >= 4
+  assert col_skip_byte("abcdef", 3) == (3, 0)
+
+  -- Also verify wrapped split view passes layout & frame audits cleanly.
+  let _ = update(mut s, .ToggleViewMode)
+  let wide_wrap = TestApp.new @UiMsg(92u16, 14u16)
+  let _ = wide_wrap.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert lint_layout(wide_wrap.rt.view.decl, wide_wrap.rt.laid).is_empty()
+  assert audit_frame(wide_wrap.rt.view.decl, wide_wrap.rt.laid, wide_wrap.rt.grid).is_empty()
+  assert wide_wrap.contains("[split]")
+  assert wide_wrap.contains("[wrap]")
+  assert wide_wrap.contains("END_MARKER")
+
+test "clicking a sidebar file row dispatches SelectFile" =
+  let s = sample_state()
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(100u16, 20u16)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  -- Row 0 = header, Row 1 = sidebar header ("FILES (3)"), Row 2 = file 0, Row 3 = file 1.
+  case app.click(4u16, 3u16) of
+    .Some(ix) ->
+      assert app.rt.msg_at(ix) == .Some(.Act { action = .SelectFile { idx = 1 } })
+    .None -> assert false
+
+test "terminal hazard escapes are sanitized across unified, split, scrolled, and wrapped paths" =
+  let hazard_path = "evil\u{1b}]2;TITLE\u{07}.rs"
+  let hazard_line = "let x = \"\u{1b}[31mINJECT\u{1b}[0m\u{1b}]2;PWNED\u{07}\u{202e}safe_tail_text_here\";"
+  let session = DiffSession {
+    title = "Hazard\u{1b}[2J test",
+    repo_root = "/repo",
+    target = .WorkingTree,
+    files = [
+      FileSummary { path = hazard_path.clone(), status = .Modified, added = 1, deleted = 0 },
+    ],
+  }
+  let s = AppState.new(move session)
+  let loaded = build_file_diff(hazard_path, "", "${hazard_line}\n", 3)
+  apply_loaded_diff(mut s, 0, move loaded)
+  let app = TestApp.new @UiMsg(120u16, 16u16)
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  let rendered = app.text()
+  assert not rendered.contains("\u{1b}")
+  assert not rendered.contains("\u{07}")
+  assert not rendered.contains("\u{202e}")
+  assert not rendered.contains("PWNED")
+  assert not rendered.contains("[31m")
+  assert rendered.contains("INJECT")
+  assert rendered.contains("safe_tail")
+
+  -- Also verify split + wrap on hazard content leaks nothing.
+  let _ = update(mut s, .ToggleViewMode)
+  let _ = update(mut s, .ToggleWrap)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  let rendered2 = app.text()
+  assert not rendered2.contains("\u{1b}")
+  assert not rendered2.contains("\u{07}")
+  assert not rendered2.contains("PWNED")
+  assert expand_tabs("\tfoo") == "    foo"
+  assert sanitize_code_line("\t\u{1b}[31mhi\u{1b}[0m") == "    hi"
+
+test "large 10000-row diff renders only visible window via VList" =
+  let rows : Vec DiffRow = Vec.with_capacity @DiffRow(10000)
+  let i : u64 = 0
+  while i < 10000
+    rows.push(DiffRow.added(i + 1, "line_${i} = value"))
+    i += 1
+  let session = DiffSession {
+    title = "Huge diff",
+    repo_root = "/repo",
+    target = .WorkingTree,
+    files = [FileSummary { path = "big.mbl", status = .Added, added = 10000, deleted = 0 }],
+  }
+  let s = AppState.new(move session)
+  let loaded = LoadedFileDiff { path = "big.mbl", added = 10000, deleted = 0, rows }
+  s.active_diff = .Some(move loaded)
+  s.scroll_y = 5000
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(100u16, 24u16)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert app.rt.node_count() < 120
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert app.contains("line_5000 = value")
+  assert not app.contains("line_0 = value")
+
+test "cli argument parser handles v0.02 flags and all target forms" =
+  assert VERSION == "0.0.2"
+  let def_opts = CliOptions {}
+  let split_wrap = CliOptions { view_mode = .Split, wrap_lines = true }
+  assert parse_args([]) == .Run { target = .WorkingTree, options = def_opts }
+  assert parse_args(["--help"]) == .Help
+  assert parse_args(["-h"]) == .Help
+  assert parse_args(["--version"]) == .Version
+  assert parse_args(["-V"]) == .Version
+  assert parse_args(["--staged"]) == .Run { target = .Staged, options = def_opts }
+  assert parse_args(["--cached"]) == .Run { target = .Staged, options = def_opts }
+  assert parse_args(["--split", "--wrap", "--staged"]) == .Run { target = .Staged, options = split_wrap }
+  assert parse_args(["-s", "-w", "HEAD~3..HEAD"]) == .Run { target = .Range { from = "HEAD~3", to = "HEAD" }, options = split_wrap }
+  assert parse_args(["--split", "--unified", "HEAD~1"]) == .Run { target = .Commit { rev = "HEAD~1" }, options = def_opts }
+  assert parse_args(["old.mbl", "new.mbl", "--split"]) == .Run {
+    target = .FilePair { old_path = "old.mbl", new_path = "new.mbl" },
+    options = CliOptions { view_mode = .Split, wrap_lines = false },
+  }
+  assert parse_args(["--bogus"]) is .BadArgs
+  case parse_args(["--staged", "foo"]) of
+    .BadArgs { message } -> assert message.contains("unexpected argument after --staged: foo")
+    _ -> assert false
+
+test "chord cancel clears pending buffer and asymmetric gutter aligns wide line numbers" =
+  let kb = KeyBuffer {}
+  assert map_event(mut kb, key_ev(93, 0), .Diff) is .None
+  assert kb.pending == 93
+  assert kb.hint() == "]…"
+  assert map_event(mut kb, key_ev(KEY_ESCAPE, 0), .Diff) is .None
+  assert kb.pending == 0
+  assert kb.hint() == ""
+
+  let session = DiffSession {
+    title = "Wide lines",
+    repo_root = "/repo",
+    target = .WorkingTree,
+    files = [FileSummary { path = "wide.mbl", status = .Modified, added = 1, deleted = 1 }],
+  }
+  let s = AppState.new(move session)
+  let loaded = LoadedFileDiff {
+    path = "wide.mbl",
+    added = 1,
+    deleted = 1,
+    rows = [
+      DiffRow.added(10050, "new_line"),
+      DiffRow.deleted(999, "old_line"),
+    ],
+  }
+  apply_loaded_diff(mut s, 0, move loaded)
+  let vl = VList.new(16)
+  let app = TestApp.new @UiMsg(80u16, 10u16)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  -- Both rows should use 5-digit gutter columns (so `999` is padded to 5 chars: "  999").
+  assert app.contains("       10050 + new_line")
+  assert app.contains("   999       - old_line")

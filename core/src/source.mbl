@@ -1,0 +1,568 @@
+--- Git and filesystem diff ingestion engine for `pdiff_core`.
+--- Lazily loads file contents on demand so session startup stays fast even on large repositories.
+module pdiff_core.source
+
+import git as grepo
+import git.diff as gdiff
+import git.index as gindex
+import git.object as gobj
+import git.refs as grefs
+import git.rev as grev
+import git.status as gstatus
+import pdiff_core.diff_view (build_file_diff)
+import pdiff_core.model (DiffSession, DiffTarget, FileStatus, FileSummary, LoadedFileDiff)
+import std.bytes (Bytes)
+import std.path (host_flavor, is_abs_in, join_in)
+import std.sys (FileKind, Fs, IoError, IoKind, Stat)
+
+--- Default unified diff context lines.
+pub const DEFAULT_CONTEXT : u64 = 3
+
+--- Maximum worktree or standalone file size read into memory (64 MiB).
+pub const MAX_FILE_BYTES : u64 = 67_108_864
+
+--- Git mode mask for submodule / gitlink entries (`S_IFGITLINK`).
+const MODE_KIND_MASK : u32 = 0xF000
+const MODE_GITLINK : u32 = 0xE000
+
+--- Errors returned when opening a diff session or lazily loading a file diff.
+pub data SourceError
+  = NotAGitRepo { path : str }
+  | BadRevision { rev : str }
+  | Io { message : str }
+  | Git { message : str }
+  deriving Eq, Show
+
+--- Human-readable description of a `SourceError`.
+pub def SourceError.describe(err : SourceError) -> str =
+  case err of
+    .NotAGitRepo { path } -> "not a git repository: ${path}"
+    .BadRevision { rev }  -> "invalid revision: ${rev}"
+    .Io { message }       -> "I/O error: ${message}"
+    .Git { message }      -> "git error: ${message}"
+
+def io_kind_label(kind : IoKind) -> str =
+  case kind of
+    IoKind.NotFound       -> "not found"
+    IoKind.Denied         -> "permission denied"
+    IoKind.Exists         -> "already exists"
+    IoKind.NotDir         -> "not a directory"
+    IoKind.IsDir          -> "is a directory"
+    IoKind.Invalid        -> "invalid path or size limit exceeded"
+    IoKind.NotEmpty       -> "directory not empty"
+    IoKind.TimedOut       -> "timed out"
+    IoKind.BrokenPipe     -> "broken pipe"
+    IoKind.UnexpectedEof  -> "unexpected EOF"
+    IoKind.WouldBlock     -> "would block"
+    IoKind.Other { code } -> "os error ${code}"
+
+def io_err(err : IoError) -> SourceError =
+  let label = io_kind_label(err.kind)
+  if err.path.len() > 0 then
+    SourceError.Io { message = "${err.path}: ${label}" }
+  else
+    SourceError.Io { message = label }
+
+def git_err(err : grepo.Error) -> SourceError =
+  SourceError.Git { message = "${err}" }
+
+def index_err(err : gindex.Error) -> SourceError =
+  SourceError.Git { message = "index error: ${err}" }
+
+def resolve_local_path(base, raw_path : str) -> str =
+  let flavor = host_flavor()
+  if raw_path.len() == 0 or is_abs_in(flavor, raw_path) then
+    raw_path.clone()
+  else if base.len() == 0 or base == "." then
+    raw_path.clone()
+  else
+    join_in(flavor, base, raw_path)
+
+def status_from_delta(kind : gdiff.DeltaKind) -> FileStatus =
+  case kind of
+    gdiff.DeltaKind.Added       -> .Added
+    gdiff.DeltaKind.Deleted     -> .Deleted
+    gdiff.DeltaKind.Modified    -> .Modified
+    gdiff.DeltaKind.TypeChanged -> .TypeChanged
+
+def status_from_worktree(wt : gstatus.WorktreeState) -> FileStatus =
+  case wt of
+    gstatus.WorktreeState.Added       -> .Added
+    gstatus.WorktreeState.Deleted     -> .Deleted
+    gstatus.WorktreeState.Modified    -> .Modified
+    gstatus.WorktreeState.TypeChanged -> .TypeChanged
+    gstatus.WorktreeState.Untracked   -> .Untracked
+    gstatus.WorktreeState.Ignored     -> .Untracked
+    gstatus.WorktreeState.Unchanged   -> .Modified
+
+def summary_from_delta(fd : gdiff.FileDiff, staged : bool) -> FileSummary =
+  FileSummary {
+    path = fd.path.clone(),
+    status = status_from_delta(fd.kind),
+    staged,
+    old_mode = fd.old_mode,
+    new_mode = fd.new_mode,
+    old_oid = fd.old_oid,
+    new_oid = fd.new_oid,
+  }
+
+def open_repo(cwd : str) -> grepo.Repo
+  needs Fs
+  fails SourceError =
+  try
+    grepo.open(cwd)?
+  catch
+    grepo.Error.NotARepo -> fail SourceError.NotAGitRepo { path = cwd.clone() }
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail git_err(e)
+
+def open_store(repo : grepo.Repo) -> gobj.Store
+  needs Fs
+  fails SourceError =
+  try
+    gobj.Store.open(repo)?
+  catch
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail git_err(e)
+
+def read_index(repo : grepo.Repo) -> gindex.Index
+  needs Fs
+  fails SourceError =
+  try
+    gindex.read_with(repo.git_dir, gindex.Options.with_oids())?
+  catch
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    gindex.Error.NotARepo -> fail SourceError.NotAGitRepo { path = repo.git_dir.clone() }
+    e -> fail index_err(e)
+
+def resolve_head_tree(repo : grepo.Repo, mut store : gobj.Store) -> Option grepo.Oid
+  needs Fs
+  fails SourceError =
+  let head_oid = try
+    grefs.resolve_head_fmt(repo, store.format)?
+  catch
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail git_err(e)
+  case head_oid of
+    .None -> .None
+    .Some(hid) ->
+      let tid = try
+        store.peel_to_tree(hid)?
+      catch
+        IoError { kind, path } -> fail io_err(IoError { kind, path })
+        e -> fail git_err(e)
+      .Some(tid)
+
+def resolve_rev(repo : grepo.Repo, mut store : gobj.Store, rev : str) -> grepo.Oid
+  needs Fs
+  fails SourceError =
+  try
+    grev.rev_parse(repo, mut store, rev)?
+  catch
+    grepo.Error.BadRevSpec | grepo.Error.RefNotFound | grepo.Error.ObjectNotFound | grepo.Error.AmbiguousPrefix | grepo.Error.InvalidOid ->
+      fail SourceError.BadRevision { rev = rev.clone() }
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail git_err(e)
+
+def peel_rev_commit(mut store : gobj.Store, oid : grepo.Oid, rev : str) -> (grepo.Oid, gobj.Commit)
+  needs Fs
+  fails SourceError =
+  try
+    store.peel_to_commit(oid)?
+  catch
+    grepo.Error.BadRevSpec | grepo.Error.ObjectNotFound ->
+      fail SourceError.BadRevision { rev = rev.clone() }
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail git_err(e)
+
+def peel_rev_tree(mut store : gobj.Store, oid : grepo.Oid, rev : str) -> grepo.Oid
+  needs Fs
+  fails SourceError =
+  try
+    store.peel_to_tree(oid)?
+  catch
+    grepo.Error.BadRevSpec | grepo.Error.ObjectNotFound ->
+      fail SourceError.BadRevision { rev = rev.clone() }
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail git_err(e)
+
+def read_commit_tree(mut store : gobj.Store, oid : grepo.Oid) -> grepo.Oid
+  needs Fs
+  fails SourceError =
+  let c = try
+    store.read_commit(oid)?
+  catch
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail git_err(e)
+  c.tree
+
+def diff_trees_checked(mut store : gobj.Store, old_tree, new_tree : Option grepo.Oid) -> Vec gdiff.FileDiff
+  needs Fs
+  fails SourceError =
+  try
+    gdiff.diff_trees(mut store, old_tree, new_tree, gdiff.TreeDiffOptions.default())?
+  catch
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail git_err(e)
+
+def diff_tree_to_index_checked(mut store : gobj.Store, tree : Option grepo.Oid, ix : gindex.Index) -> Vec gdiff.FileDiff
+  needs Fs
+  fails SourceError =
+  try
+    gdiff.diff_tree_to_index(mut store, tree, ix, gdiff.TreeDiffOptions.default())?
+  catch
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail git_err(e)
+
+def status_checked(repo : grepo.Repo) -> Vec gstatus.Entry
+  needs Fs
+  fails SourceError =
+  try
+    gstatus.status(repo, gstatus.Options.default())?
+  catch
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail git_err(e)
+
+def head_branch_opt(repo : grepo.Repo) -> Option str
+  needs Fs
+  fails SourceError =
+  try
+    grefs.head_branch(repo)?
+  catch
+    grepo.Error.RefNotFound | grepo.Error.BadRef -> .None
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail git_err(e)
+
+def lookup_tree_entry(mut store : gobj.Store, tree_opt : Option grepo.Oid, rel_path : str) -> Option gobj.TreeEntry
+  needs Fs
+  fails SourceError =
+  case tree_opt of
+    .None -> .None
+    .Some(tid) ->
+      try
+        .Some(store.read_tree_path(tid, rel_path)?)
+      catch
+        grepo.Error.PathNotFound -> .None
+        IoError { kind, path } -> fail io_err(IoError { kind, path })
+        e -> fail git_err(e)
+
+def stat_optional(path : str) -> Option Stat
+  needs Fs
+  fails SourceError =
+  try
+    .Some(Fs.lstat(path)?)
+  catch
+    IoError { kind = IoKind.NotFound, .. } | IoError { kind = IoKind.NotDir, .. } -> .None
+    IoError { kind, path = p } -> fail io_err(IoError { kind, path = p })
+
+def load_file_pair_session(cwd, old_path, new_path : str) -> DiffSession
+  needs Fs
+  fails SourceError =
+  let old_abs = resolve_local_path(cwd, old_path)
+  let new_abs = resolve_local_path(cwd, new_path)
+  let old_st = stat_optional(old_abs)?
+  let new_st = stat_optional(new_abs)?
+  let status : FileStatus =
+    case (old_st, new_st) of
+      (.None, .None) ->
+        fail SourceError.Io { message = "neither file exists: ${old_path}, ${new_path}" }
+      (.None, .Some(nst)) ->
+        if nst.kind is FileKind.Dir then
+          fail SourceError.Io { message = "${new_path}: is a directory" }
+        .Added
+      (.Some(ost), .None) ->
+        if ost.kind is FileKind.Dir then
+          fail SourceError.Io { message = "${old_path}: is a directory" }
+        .Deleted
+      (.Some(ost), .Some(nst)) ->
+        if ost.kind is FileKind.Dir then
+          fail SourceError.Io { message = "${old_path}: is a directory" }
+        if nst.kind is FileKind.Dir then
+          fail SourceError.Io { message = "${new_path}: is a directory" }
+        .Modified
+  let display_path = if new_path.len() > 0 then new_path.clone() else old_path.clone()
+  let summary = FileSummary { path = display_path, status }
+  DiffSession {
+    title = "${old_path} .. ${new_path}",
+    repo_root = cwd.clone(),
+    target = .FilePair { old_path = old_path.clone(), new_path = new_path.clone() },
+    files = [summary],
+  }
+
+def load_working_tree_session(cwd : str) -> DiffSession
+  needs Fs
+  fails SourceError =
+  let repo = open_repo(cwd)?
+  let root = if repo.bare then repo.git_dir.clone() else repo.root.clone()
+  if repo.bare then
+    return DiffSession {
+      title = "Working tree (bare)",
+      repo_root = root,
+      target = .WorkingTree,
+      files = [],
+    }
+  let store = open_store(repo)?
+  let head_tree = resolve_head_tree(repo, mut store)?
+  let ix = read_index(repo)?
+  let staged_deltas = diff_tree_to_index_checked(mut store, head_tree, ix)?
+  let staged_map : std.Map str gdiff.FileDiff = std.Map.new()
+  for fd in staged_deltas
+    staged_map.insert(fd.path.clone(), fd.clone())
+  let status_entries = status_checked(repo)?
+  let files : Vec FileSummary = Vec.with_capacity @FileSummary(status_entries.len())
+  for se in status_entries
+    if not (se.conflict is gstatus.ConflictState.None) then
+      let head_ent = lookup_tree_entry(mut store, head_tree, se.path)?
+      let old_oid : Option grepo.Oid = case head_ent of
+        .Some(ent) -> .Some(ent.oid)
+        .None      -> .None
+      let old_mode = case head_ent of
+        .Some(ent) -> ent.mode
+        .None      -> 0u32
+      files.push(FileSummary {
+        path = se.path.clone(),
+        status = .Conflicted,
+        staged = false,
+        old_mode,
+        old_oid,
+      })
+    else if se.worktree is gstatus.WorktreeState.Untracked and se.index is gstatus.IndexState.Unchanged then
+      files.push(FileSummary {
+        path = se.path.clone(),
+        status = .Untracked,
+        staged = false,
+      })
+    else
+      let is_staged = not (se.index is gstatus.IndexState.Unchanged)
+      case staged_map.get_view(se.path) of
+        .Some(sfd) ->
+          let status =
+            case se.worktree of
+              gstatus.WorktreeState.Deleted -> FileStatus.Deleted
+              gstatus.WorktreeState.TypeChanged -> FileStatus.TypeChanged
+              _ -> status_from_delta(sfd.kind)
+          let new_oid =
+            if se.worktree is gstatus.WorktreeState.Deleted then
+              Option.None @grepo.Oid
+            else
+              sfd.new_oid
+          files.push(FileSummary {
+            path = se.path.clone(),
+            status,
+            staged = is_staged,
+            old_mode = sfd.old_mode,
+            new_mode = sfd.new_mode,
+            old_oid = sfd.old_oid,
+            new_oid,
+          })
+        .None ->
+          let old_oid : Option grepo.Oid = .None
+          let old_mode : u32 = 0
+          if ix.find(se.path) is .Some(idx) then
+            old_oid = ix.entry_oid(idx)
+            if ix.entry(idx) is .Some(ent) then
+              old_mode = ent.mode
+          files.push(FileSummary {
+            path = se.path.clone(),
+            status = status_from_worktree(se.worktree),
+            staged = false,
+            old_mode,
+            old_oid,
+          })
+  files.sort_by \(a, b : FileSummary) : std.Ordering -> a.path.cmp(b.path)
+  let title = case head_branch_opt(repo)? of
+    .Some(branch) -> "Working tree (${branch})"
+    .None         -> "Working tree"
+  DiffSession {
+    title,
+    repo_root = root,
+    target = .WorkingTree,
+    files,
+  }
+
+def load_staged_session(cwd : str) -> DiffSession
+  needs Fs
+  fails SourceError =
+  let repo = open_repo(cwd)?
+  let root = if repo.bare then repo.git_dir.clone() else repo.root.clone()
+  let store = open_store(repo)?
+  let head_tree = resolve_head_tree(repo, mut store)?
+  let ix = read_index(repo)?
+  let deltas = diff_tree_to_index_checked(mut store, head_tree, ix)?
+  let files : Vec FileSummary = Vec.with_capacity @FileSummary(deltas.len())
+  for fd in deltas
+    files.push(summary_from_delta(fd, true))
+  let title = case head_branch_opt(repo)? of
+    .Some(branch) -> "Staged (${branch})"
+    .None         -> "Staged changes"
+  DiffSession {
+    title,
+    repo_root = root,
+    target = .Staged,
+    files,
+  }
+
+def load_commit_session(cwd, rev : str) -> DiffSession
+  needs Fs
+  fails SourceError =
+  let repo = open_repo(cwd)?
+  let root = if repo.bare then repo.git_dir.clone() else repo.root.clone()
+  let store = open_store(repo)?
+  let raw_oid = resolve_rev(repo, mut store, rev)?
+  let (commit_oid, commit) = peel_rev_commit(mut store, raw_oid, rev)?
+  let parent_tree : Option grepo.Oid =
+    if commit.parents.len() > 0 then
+      .Some(read_commit_tree(mut store, commit.parents[0])?)
+    else
+      .None
+  let deltas = diff_trees_checked(mut store, parent_tree, .Some(commit.tree))?
+  let files : Vec FileSummary = Vec.with_capacity @FileSummary(deltas.len())
+  for fd in deltas
+    files.push(summary_from_delta(fd, false))
+  let short_id = commit_oid.short_hex(7)
+  let title =
+    if commit.summary.len() > 0 then
+      "${short_id} ${commit.summary}"
+    else
+      "Commit ${short_id}"
+  DiffSession {
+    title,
+    repo_root = root,
+    target = .Commit { rev = rev.clone() },
+    files,
+  }
+
+def load_range_session(cwd, from_rev, to_rev : str) -> DiffSession
+  needs Fs
+  fails SourceError =
+  let repo = open_repo(cwd)?
+  let root = if repo.bare then repo.git_dir.clone() else repo.root.clone()
+  let store = open_store(repo)?
+  let from_oid = resolve_rev(repo, mut store, from_rev)?
+  let from_tree = peel_rev_tree(mut store, from_oid, from_rev)?
+  let to_oid = resolve_rev(repo, mut store, to_rev)?
+  let to_tree = peel_rev_tree(mut store, to_oid, to_rev)?
+  let deltas = diff_trees_checked(mut store, .Some(from_tree), .Some(to_tree))?
+  let files : Vec FileSummary = Vec.with_capacity @FileSummary(deltas.len())
+  for fd in deltas
+    files.push(summary_from_delta(fd, false))
+  DiffSession {
+    title = "${from_rev}..${to_rev}",
+    repo_root = root,
+    target = .Range { from = from_rev.clone(), to = to_rev.clone() },
+    files,
+  }
+
+--- Loads session metadata and changed file list for `target` without eagerly diffing file bodies.
+pub def load_session(cwd : str, target : DiffTarget) -> DiffSession
+  needs Fs
+  fails SourceError =
+  case target of
+    .FilePair { old_path, new_path } -> load_file_pair_session(cwd, old_path, new_path)?
+    .WorkingTree -> load_working_tree_session(cwd)?
+    .Staged -> load_staged_session(cwd)?
+    .Commit { rev } -> load_commit_session(cwd, rev)?
+    .Range { from, to } -> load_range_session(cwd, from, to)?
+
+def read_object_bytes(mut store : gobj.Store, oid_opt : Option grepo.Oid, mode : u32) -> Vec u8
+  needs Fs
+  fails SourceError =
+  case oid_opt of
+    .None -> []
+    .Some(oid) ->
+      if (mode & MODE_KIND_MASK) == MODE_GITLINK then
+        let msg = "Subproject commit ${oid.to_hex()}\n"
+        let buf = Bytes.new()
+        buf.push_str(msg)
+        return buf.into_vec()
+      try
+        store.read_blob(oid)?
+      catch
+        IoError { kind, path } -> fail io_err(IoError { kind, path })
+        e -> fail git_err(e)
+
+data DiskRead
+  = Content { bytes : Vec u8 }
+  | Notice { message : str }
+
+def read_disk_file(path : str) -> DiskRead
+  needs Fs
+  fails SourceError =
+  let st_opt = stat_optional(path)?
+  case st_opt of
+    .None -> .Content { bytes = [] }
+    .Some(st) ->
+      case st.kind of
+        FileKind.Dir   -> .Notice { message = "Directory or submodule: ${path}" }
+        FileKind.Other -> .Notice { message = "Special file: ${path}" }
+        FileKind.Symlink ->
+          let link_target = try
+            Fs.read_link(path)?
+          catch
+            IoError { kind, path = p } -> fail io_err(IoError { kind, path = p })
+          let buf = Bytes.new()
+          buf.push_str(link_target)
+          .Content { bytes = buf.into_vec() }
+        FileKind.File ->
+          let raw = try
+            Fs.read_regular_bounded(path, MAX_FILE_BYTES)?
+          catch
+            IoError { kind = IoKind.NotFound, .. } -> Bytes.new()
+            IoError { kind, path = p } -> fail io_err(IoError { kind, path = p })
+          .Content { bytes = raw.into_vec() }
+
+def load_file_pair_diff(session : DiffSession, summary : FileSummary, old_path, new_path : str, context : u64) -> LoadedFileDiff
+  needs Fs
+  fails SourceError =
+  let old_abs = resolve_local_path(session.repo_root, old_path)
+  let new_abs = resolve_local_path(session.repo_root, new_path)
+  let old_bytes = case read_disk_file(old_abs)? of
+    .Notice { message } -> return LoadedFileDiff.notice(summary.path, message)
+    .Content { bytes }  -> bytes
+  let new_bytes = case read_disk_file(new_abs)? of
+    .Notice { message } -> return LoadedFileDiff.notice(summary.path, message)
+    .Content { bytes }  -> bytes
+  build_file_diff(summary.path, old_bytes.view_of(), new_bytes.view_of(), context)
+
+def load_working_tree_file_diff(session : DiffSession, summary : FileSummary, context : u64) -> LoadedFileDiff
+  needs Fs
+  fails SourceError =
+  if summary.path.len() > 0 and summary.path.byte(summary.path.len() - 1) == '/' then
+    return LoadedFileDiff.notice(summary.path, "Nested repository or directory: ${summary.path}")
+  let repo = open_repo(session.repo_root)?
+  let store = open_store(repo)?
+  let old_bytes = read_object_bytes(mut store, summary.old_oid, summary.old_mode)?
+  let new_bytes : Vec u8 =
+    if summary.status is .Deleted then
+      []
+    else if repo.bare then
+      read_object_bytes(mut store, summary.new_oid, summary.new_mode)?
+    else
+      let abs = join_in(host_flavor(), repo.root, summary.path)
+      case read_disk_file(abs)? of
+        .Notice { message } -> return LoadedFileDiff.notice(summary.path, message)
+        .Content { bytes }  -> bytes
+  build_file_diff(summary.path, old_bytes.view_of(), new_bytes.view_of(), context)
+
+def load_object_pair_diff(session : DiffSession, summary : FileSummary, context : u64) -> LoadedFileDiff
+  needs Fs
+  fails SourceError =
+  let repo = open_repo(session.repo_root)?
+  let store = open_store(repo)?
+  let old_bytes = read_object_bytes(mut store, summary.old_oid, summary.old_mode)?
+  let new_bytes = read_object_bytes(mut store, summary.new_oid, summary.new_mode)?
+  build_file_diff(summary.path, old_bytes.view_of(), new_bytes.view_of(), context)
+
+--- Lazily fetches old/new bytes for `session.files[file_idx]` and builds its `LoadedFileDiff`.
+pub def load_file_diff(session : DiffSession, file_idx, context : u64) -> LoadedFileDiff
+  needs Fs
+  fails SourceError =
+  if file_idx >= session.files.len() then
+    fail SourceError.Io { message = "file index ${file_idx} out of range (files: ${session.files.len()})" }
+  let summary = session.files[file_idx]
+  case session.target of
+    .FilePair { old_path, new_path } -> load_file_pair_diff(session, summary, old_path, new_path, context)?
+    .WorkingTree -> load_working_tree_file_diff(session, summary, context)?
+    .Staged -> load_object_pair_diff(session, summary, context)?
+    .Commit { .. } -> load_object_pair_diff(session, summary, context)?
+    .Range { .. } -> load_object_pair_diff(session, summary, context)?

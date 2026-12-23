@@ -1,0 +1,280 @@
+--- Renderer-agnostic domain model shared across `pdiff_core` and every UI frontend (`pdiff_tui`, future `pdiff_gui`).
+module pdiff_core.model
+
+import git (Oid)
+
+--- Diff layout mode (`Unified` single column or `Split` side-by-side).
+pub data ViewMode = Unified | Split deriving Copy, Eq, Show
+
+--- What diff source a session inspects.
+pub data DiffTarget
+  = WorkingTree
+  | Staged
+  | Commit { rev : str }
+  | Range { from : str, to : str }
+  | FilePair { old_path : str, new_path : str }
+  deriving Eq, Show
+
+--- Per-file change kind shown in the sidebar and file header.
+pub data FileStatus
+  = Added
+  | Deleted
+  | Modified
+  | TypeChanged
+  | Untracked
+  | Conflicted
+  deriving Copy, Eq, Show
+
+--- Single-letter status badge (`A`, `D`, `M`, `T`, `?`, `U`).
+pub def FileStatus.badge(status : FileStatus) -> str =
+  case status of
+    .Added       -> "A"
+    .Deleted     -> "D"
+    .Modified    -> "M"
+    .TypeChanged -> "T"
+    .Untracked   -> "?"
+    .Conflicted  -> "U"
+
+--- Human-readable label for `status`.
+pub def FileStatus.label(status : FileStatus) -> str =
+  case status of
+    .Added       -> "added"
+    .Deleted     -> "deleted"
+    .Modified    -> "modified"
+    .TypeChanged -> "typechanged"
+    .Untracked   -> "untracked"
+    .Conflicted  -> "conflicted"
+
+--- Metadata for one changed file in a session. Heavy blob diffing happens lazily per file.
+pub record FileSummary
+  pub path      : str
+  pub status    : FileStatus
+  pub staged    : bool = false
+  pub added     : u64 = 0
+  pub deleted   : u64 = 0
+  pub is_binary : bool = false
+  pub old_mode  : u32 = 0
+  pub new_mode  : u32 = 0
+  pub old_oid   : Option Oid = .None
+  pub new_oid   : Option Oid = .None
+  deriving Eq, Show
+
+--- Abbreviated 7-char hex for `old_oid`, if present.
+pub def FileSummary.old_oid_short(f : FileSummary) -> Option str =
+  f.old_oid.map \(move id) -> id.short_hex(7)
+
+--- Abbreviated 7-char hex for `new_oid`, if present.
+pub def FileSummary.new_oid_short(f : FileSummary) -> Option str =
+  f.new_oid.map \(move id) -> id.short_hex(7)
+
+--- Visual role of one rendered row inside a loaded file diff.
+pub data DiffRowKind
+  = HunkHeader
+  | Context
+  | Added
+  | Deleted
+  | Notice
+  deriving Copy, Eq, Show
+
+--- Renderer-agnostic span styling. Colors are packed `0xRRGGBBAA` (`0` = inherit/unset).
+pub record SpanStyle
+  pub fg     : u32 = 0
+  pub bg     : u32 = 0
+  pub bold   : bool = false
+  pub dim    : bool = false
+  pub italic : bool = false
+  deriving Copy, Eq, Show
+
+--- Packs `r, g, b, a` channels into `0xRRGGBBAA`.
+pub def rgba(r, g, b, a : u8) -> u32 =
+  (r.to_u32() << 24) | (g.to_u32() << 16) | (b.to_u32() << 8) | a.to_u32()
+
+--- Packs opaque `r, g, b` into `0xRRGGBBFF`.
+pub def rgb(r, g, b : u8) -> u32 = rgba(r, g, b, 255)
+
+pub def rgba_r(c : u32) -> u8 = ((c >> 24) & 0xff).to_u8()
+pub def rgba_g(c : u32) -> u8 = ((c >> 16) & 0xff).to_u8()
+pub def rgba_b(c : u32) -> u8 = ((c >> 8) & 0xff).to_u8()
+pub def rgba_a(c : u32) -> u8 = (c & 0xff).to_u8()
+
+pub def SpanStyle.plain() -> SpanStyle = SpanStyle {}
+
+pub def SpanStyle.with_fg(fg : u32) -> SpanStyle = SpanStyle { fg }
+
+pub def SpanStyle.is_plain(s : SpanStyle) -> bool =
+  s.fg == 0 and s.bg == 0 and not s.bold and not s.dim and not s.italic
+
+--- A styled byte range `[start, end)` within a `DiffRow.text`.
+pub record StyledSpan
+  pub start : u64
+  pub end   : u64
+  pub style : SpanStyle
+  deriving Copy, Eq, Show
+
+--- Changed word/token byte range `[start, end)` within a `DiffRow.text`.
+pub record IntralineSpan
+  pub start : u64
+  pub end   : u64
+  deriving Copy, Eq, Show
+
+--- One row in side-by-side split view, indexing into `LoadedFileDiff.rows`.
+pub data SplitRow
+  = Full { row_idx : u64 }
+  | Pair { left : Option u64, right : Option u64 }
+  deriving Copy, Eq, Show
+
+--- Hidden unchanged line range (0-based half-open indices into `old_lines` / `new_lines`).
+pub record ContextGap
+  pub old_start : u64
+  pub old_end   : u64
+  pub new_start : u64
+  pub new_end   : u64
+  pub header    : str = ""
+  deriving Eq, Show
+
+--- Number of hidden lines covered by `g`.
+pub def ContextGap.hidden_lines(g : ContextGap) -> u64 =
+  if g.old_end > g.old_start then g.old_end - g.old_start else 0
+
+--- Line-level edit operation stored on `LoadedFileDiff.raw_edits` for interactive context expansion.
+pub data EditKind = Equal | Delete | Insert deriving Copy, Eq, Show
+
+--- Maximal line edit run referencing 0-based slices of `old_lines` (`a`) and `new_lines` (`b`).
+pub record LineEdit
+  pub kind    : EditKind
+  pub a_start : u64
+  pub a_len   : u64
+  pub b_start : u64
+  pub b_len   : u64
+  deriving Copy, Eq, Show
+
+--- One display line in a file diff (unified view; side-by-side indexes into these via `SplitRow`).
+pub record DiffRow
+  pub kind      : DiffRowKind
+  pub old_line  : Option u64 = .None
+  pub new_line  : Option u64 = .None
+  pub text      : str
+  pub spans     : Vec StyledSpan = []
+  pub intraline : Vec IntralineSpan = []
+  pub gap_idx   : Option u64 = .None
+  deriving Eq, Show
+
+pub def DiffRow.hunk_header(text : str) -> DiffRow =
+  DiffRow { kind = .HunkHeader, text = text.clone() }
+
+pub def DiffRow.gap_header(text : str, gap_idx : u64) -> DiffRow =
+  DiffRow { kind = .HunkHeader, text = text.clone(), gap_idx = .Some(gap_idx) }
+
+pub def DiffRow.notice(text : str) -> DiffRow =
+  DiffRow { kind = .Notice, text = text.clone() }
+
+pub def DiffRow.context(old_line, new_line : u64, text : str) -> DiffRow =
+  DiffRow { kind = .Context, old_line = .Some(old_line), new_line = .Some(new_line), text = text.clone() }
+
+pub def DiffRow.added(new_line : u64, text : str) -> DiffRow =
+  DiffRow { kind = .Added, new_line = .Some(new_line), text = text.clone() }
+
+pub def DiffRow.deleted(old_line : u64, text : str) -> DiffRow =
+  DiffRow { kind = .Deleted, old_line = .Some(old_line), text = text.clone() }
+
+--- Index entry pointing to a hunk header row inside `LoadedFileDiff.rows` and `split_rows`.
+pub record HunkAnchor
+  pub row_idx       : u64
+  pub split_row_idx : u64 = 0
+  pub header        : str
+  pub old_start     : u64
+  pub new_start     : u64
+  deriving Eq, Show
+
+--- Materialized diff rows, split-view layout, hunk anchors, and expandable context gaps for one file.
+pub record LoadedFileDiff
+  pub path       : str
+  pub is_binary  : bool = false
+  pub added      : u64 = 0
+  pub deleted    : u64 = 0
+  pub rows       : Vec DiffRow = []
+  pub split_rows : Vec SplitRow = []
+  pub hunks      : Vec HunkAnchor = []
+  pub old_lines  : Vec str = []
+  pub new_lines  : Vec str = []
+  pub gaps       : Vec ContextGap = []
+  pub raw_edits  : Vec LineEdit = []
+  deriving Eq, Show
+
+pub def LoadedFileDiff.notice(path, message : str) -> LoadedFileDiff =
+  LoadedFileDiff {
+    path = path.clone(),
+    rows = [DiffRow.notice(message)],
+    split_rows = [.Full { row_idx = 0 }],
+  }
+
+pub def LoadedFileDiff.binary(path : str) -> LoadedFileDiff =
+  LoadedFileDiff {
+    path = path.clone(),
+    is_binary = true,
+    rows = [DiffRow.notice("Binary files differ")],
+    split_rows = [.Full { row_idx = 0 }],
+  }
+
+pub def LoadedFileDiff.is_empty(d : LoadedFileDiff) -> bool = d.rows.is_empty()
+
+--- Top-level diff session opened by `pdiff` for a target.
+pub record DiffSession
+  pub title     : str
+  pub repo_root : str
+  pub target    : DiffTarget
+  pub files     : Vec FileSummary = []
+  deriving Eq, Show
+
+pub def DiffSession.file_count(s : DiffSession) -> u64 = s.files.len()
+
+pub def DiffSession.total_added(s : DiffSession) -> u64 =
+  s.files.fold(0) \(acc, f) -> acc + f.added
+
+pub def DiffSession.total_deleted(s : DiffSession) -> u64 =
+  s.files.fold(0) \(acc, f) -> acc + f.deleted
+
+test "rgba round-trips channels" =
+  let c = rgba(0x12, 0x34, 0x56, 0xff)
+  assert c == 0x123456ff
+  assert rgba_r(c) == 0x12
+  assert rgba_g(c) == 0x34
+  assert rgba_b(c) == 0x56
+  assert rgba_a(c) == 0xff
+  assert rgb(0x12, 0x34, 0x56) == c
+  assert SpanStyle.plain().is_plain()
+  assert not SpanStyle.with_fg(c).is_plain()
+
+test "session totals and status badges" =
+  assert FileStatus.Added.badge() == "A"
+  assert FileStatus.Untracked.badge() == "?"
+  assert FileStatus.Conflicted.badge() == "U"
+  let s = DiffSession {
+    title = "Working tree",
+    repo_root = ".",
+    target = .WorkingTree,
+    files = [
+      FileSummary { path = "a.mbl", status = .Modified, added = 10, deleted = 3 },
+      FileSummary { path = "b.mbl", status = .Added, added = 5, deleted = 0 },
+    ],
+  }
+  assert s.file_count() == 2
+  assert s.total_added() == 15
+  assert s.total_deleted() == 3
+
+test "v0.02 split, gap, and intraline helpers" =
+  let g = ContextGap { old_start = 5, old_end = 19, new_start = 5, new_end = 19 }
+  assert g.hidden_lines() == 14
+  let empty_g = ContextGap { old_start = 10, old_end = 10, new_start = 10, new_end = 10 }
+  assert empty_g.hidden_lines() == 0
+  let row = DiffRow.gap_header("@@ -20,4 +20,5 @@", 0)
+  assert row.kind == .HunkHeader
+  assert row.gap_idx == .Some(0)
+  let notice = LoadedFileDiff.notice("a.mbl", "No text differences")
+  assert notice.split_rows == [.Full { row_idx = 0 }]
+  let bin = LoadedFileDiff.binary("a.bin")
+  assert bin.is_binary
+  assert bin.split_rows == [.Full { row_idx = 0 }]
+  let edit = LineEdit { kind = .Equal, a_start = 0, a_len = 3, b_start = 0, b_len = 3 }
+  assert edit.kind == .Equal
+  assert ViewMode.Unified != ViewMode.Split

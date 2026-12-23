@@ -1,0 +1,363 @@
+--- Tests for `pdiff_core.diff_view` and `pdiff_core.source`.
+module pdiff_core.source_tests
+
+import pdiff_core.diff_view (EXPAND_STEP, build_file_diff, expand_all_gaps, expand_gap, format_hunk_header)
+import pdiff_core.intraline (build_split_rows, compute_intraline)
+import pdiff_core.model (DiffRow, DiffRowKind, DiffTarget, FileStatus, HunkAnchor, IntralineSpan, SplitRow)
+import pdiff_core.source (DEFAULT_CONTEXT, SourceError, load_file_diff, load_session)
+import std.sys (Fs, MemFs, write_text)
+
+test "build_file_diff detects additions deletions and line numbers" =
+  let old_txt = "alpha\nbeta\ngamma\ndelta\n"
+  let new_txt = "alpha\nBETA\ngamma\ndelta\nepsilon\n"
+  let d = build_file_diff("sample.txt", old_txt, new_txt, 3)
+  assert d.path == "sample.txt"
+  assert not d.is_binary
+  assert d.added == 2
+  assert d.deleted == 1
+  assert d.hunks.len() == 1
+  assert d.hunks[0].row_idx == 0
+  assert d.hunks[0].header == "@@ -1,4 +1,5 @@"
+  assert d.hunks[0].old_start == 1
+  assert d.hunks[0].new_start == 1
+  assert d.rows.len() == 7
+  assert d.rows[0].kind == DiffRowKind.HunkHeader
+  assert d.rows[0].text == "@@ -1,4 +1,5 @@"
+  assert d.rows[1].kind == DiffRowKind.Context
+  assert d.rows[1].old_line == .Some(1)
+  assert d.rows[1].new_line == .Some(1)
+  assert d.rows[1].text == "alpha"
+  assert d.rows[1].spans.is_empty()
+  assert d.rows[2].kind == DiffRowKind.Deleted
+  assert d.rows[2].old_line == .Some(2)
+  assert d.rows[2].new_line == .None
+  assert d.rows[2].text == "beta"
+  assert d.rows[3].kind == DiffRowKind.Added
+  assert d.rows[3].old_line == .None
+  assert d.rows[3].new_line == .Some(2)
+  assert d.rows[3].text == "BETA"
+  assert d.rows[4].kind == DiffRowKind.Context
+  assert d.rows[4].old_line == .Some(3)
+  assert d.rows[4].new_line == .Some(3)
+  assert d.rows[4].text == "gamma"
+  assert d.rows[5].kind == DiffRowKind.Context
+  assert d.rows[5].old_line == .Some(4)
+  assert d.rows[5].new_line == .Some(4)
+  assert d.rows[5].text == "delta"
+  assert d.rows[6].kind == DiffRowKind.Added
+  assert d.rows[6].old_line == .None
+  assert d.rows[6].new_line == .Some(5)
+  assert d.rows[6].text == "epsilon"
+
+test "build_file_diff groups distant changes into separate hunks with accurate anchors" =
+  let old_txt = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n"
+  let new_txt = "L1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nL12\n"
+  let d = build_file_diff("multi.txt", old_txt, new_txt, 1)
+  assert d.added == 2
+  assert d.deleted == 2
+  assert d.hunks.len() == 2
+  -- Hunk 1: header (0), -l1 (1), +L1 (2), context l2 (3) => 4 rows
+  assert d.hunks[0].row_idx == 0
+  assert d.hunks[0].header == "@@ -1,2 +1,2 @@"
+  assert d.rows[0].kind == DiffRowKind.HunkHeader
+  assert d.rows[1].text == "l1"
+  assert d.rows[2].text == "L1"
+  assert d.rows[3].text == "l2"
+  -- Hunk 2 starts at row_idx == 4: header (4), context l11 (5), -l12 (6), +L12 (7)
+  assert d.hunks[1].row_idx == 4
+  assert d.hunks[1].header == "@@ -11,2 +11,2 @@"
+  assert d.hunks[1].old_start == 11
+  assert d.hunks[1].new_start == 11
+  assert d.rows[4].kind == DiffRowKind.HunkHeader
+  assert d.rows[5].kind == DiffRowKind.Context
+  assert d.rows[5].old_line == .Some(11)
+  assert d.rows[5].new_line == .Some(11)
+  assert d.rows[6].kind == DiffRowKind.Deleted
+  assert d.rows[6].old_line == .Some(12)
+  assert d.rows[7].kind == DiffRowKind.Added
+  assert d.rows[7].new_line == .Some(12)
+
+test "build_file_diff strips CRLF and handles missing trailing newline" =
+  let old_txt = "one\r\ntwo\r\nthree"
+  let new_txt = "one\r\nTWO\r\nthree"
+  let d = build_file_diff("crlf.txt", old_txt, new_txt, 3)
+  assert d.added == 1
+  assert d.deleted == 1
+  assert d.rows.len() == 5
+  assert d.rows[1].text == "one"
+  assert d.rows[2].text == "two"
+  assert d.rows[3].text == "TWO"
+  assert d.rows[4].text == "three"
+
+test "build_file_diff detects binary inputs cleanly" =
+  let bin_bytes : Vec u8 = [0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02]
+  let txt_bytes : Vec u8 = [0x61, 0x0A]
+  let d = build_file_diff("img.png", bin_bytes.view_of(), txt_bytes.view_of(), 3)
+  assert d.is_binary
+  assert d.added == 0
+  assert d.deleted == 0
+  assert d.hunks.is_empty()
+  assert d.rows.len() == 1
+  assert d.rows[0].kind == DiffRowKind.Notice
+  assert d.rows[0].text == "Binary files differ"
+
+test "build_file_diff handles empty and identical files" =
+  let empty_d = build_file_diff("empty.txt", "", "", 3)
+  assert not empty_d.is_binary
+  assert empty_d.rows.len() == 1
+  assert empty_d.rows[0].kind == DiffRowKind.Notice
+  assert empty_d.rows[0].text == "No text differences"
+  let same_d = build_file_diff("same.txt", "hello\nworld\n", "hello\nworld\n", 3)
+  assert not same_d.is_binary
+  assert same_d.hunks.is_empty()
+  assert same_d.rows.len() == 1
+  assert same_d.rows[0].text == "No text differences"
+
+test "build_file_diff handles non-UTF-8 bytes safely without trapping" =
+  let old_raw : Vec u8 = [0x61, 0xFF, 0xFE, 0x0A]
+  let new_raw : Vec u8 = [0x62, 0x80, 0x0A]
+  let d = build_file_diff("latin1.txt", old_raw.view_of(), new_raw.view_of(), 3)
+  assert not d.is_binary
+  assert d.added == 1
+  assert d.deleted == 1
+  assert d.rows.len() == 3
+  assert d.rows[1].kind == DiffRowKind.Deleted
+  assert d.rows[2].kind == DiffRowKind.Added
+
+test "format_hunk_header formats counts" =
+  assert format_hunk_header(0, 0, 1, 3) == "@@ -0,0 +1,3 @@"
+  assert format_hunk_header(10, 5, 12, 7) == "@@ -10,5 +12,7 @@"
+
+test "load_session and load_file_diff work for FilePair under MemFs" =
+  provide MemFs
+    Fs.make_dir_all("/work")?
+    write_text("/work/old.mbl", "def a() = 1\ndef b() = 2\n")?
+    write_text("/work/new.mbl", "def a() = 1\ndef b() = 3\ndef c() = 4\n")?
+    let target = DiffTarget.FilePair { old_path = "old.mbl", new_path = "new.mbl" }
+    let session = load_session("/work", target)?
+    assert session.files.len() == 1
+    assert session.files[0].status == FileStatus.Modified
+    assert session.files[0].path == "new.mbl"
+    let loaded = load_file_diff(session, 0, DEFAULT_CONTEXT)?
+    assert loaded.added == 2
+    assert loaded.deleted == 1
+    assert loaded.hunks.len() == 1
+    assert loaded.rows.len() == 5
+
+test "load_session FilePair handles missing old or new file and both missing" =
+  provide MemFs
+    Fs.make_dir_all("/work")?
+    write_text("/work/created.txt", "first line\nsecond line\n")?
+    let created = load_session("/work", .FilePair { old_path = "absent.txt", new_path = "created.txt" })?
+    assert created.files.len() == 1
+    assert created.files[0].status == FileStatus.Added
+    let loaded = load_file_diff(created, 0, DEFAULT_CONTEXT)?
+    assert loaded.added == 2
+    assert loaded.deleted == 0
+    let removed = load_session("/work", .FilePair { old_path = "created.txt", new_path = "gone.txt" })?
+    assert removed.files.len() == 1
+    assert removed.files[0].status == FileStatus.Deleted
+    let removed_diff = load_file_diff(removed, 0, DEFAULT_CONTEXT)?
+    assert removed_diff.added == 0
+    assert removed_diff.deleted == 2
+    let missing_err = case try load_session("/work", .FilePair { old_path = "nope1", new_path = "nope2" }) of
+      .Ok(_) -> false
+      .Err(SourceError.Io { .. }) -> true
+      .Err(_) -> false
+    assert missing_err
+
+test "load_session reports NotAGitRepo outside a git repository" =
+  provide MemFs
+    Fs.make_dir_all("/nowhere")?
+    let is_not_repo = case try load_session("/nowhere", .WorkingTree) of
+      .Ok(_) -> false
+      .Err(SourceError.NotAGitRepo { .. }) -> true
+      .Err(_) -> false
+    assert is_not_repo
+
+test "load_session handles unborn git repository with untracked file under MemFs" =
+  provide MemFs
+    Fs.make_dir_all("/repo/.git/objects")?
+    Fs.make_dir_all("/repo/.git/refs/heads")?
+    write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+    write_text("/repo/hello.txt", "hi\nthere\n")?
+    let wt = load_session("/repo", .WorkingTree)?
+    assert wt.title == "Working tree (main)"
+    assert wt.files.len() == 1
+    assert wt.files[0].path == "hello.txt"
+    assert wt.files[0].status == FileStatus.Untracked
+    let loaded = load_file_diff(wt, 0, DEFAULT_CONTEXT)?
+    assert loaded.added == 2
+    assert loaded.deleted == 0
+    assert loaded.rows.len() == 3
+    let staged = load_session("/repo", .Staged)?
+    assert staged.title == "Staged (main)"
+    assert staged.files.is_empty()
+
+test "load_file_diff rejects out of range index" =
+  provide MemFs
+    Fs.make_dir_all("/work")?
+    write_text("/work/a.txt", "a\n")?
+    write_text("/work/b.txt", "b\n")?
+    let session = load_session("/work", .FilePair { old_path = "a.txt", new_path = "b.txt" })?
+    let oob = case try load_file_diff(session, 5, DEFAULT_CONTEXT) of
+      .Ok(_) -> false
+      .Err(SourceError.Io { .. }) -> true
+      .Err(_) -> false
+    assert oob
+
+test "load_session and load_file_diff inspect real mlblood git repository" =
+  provide std.sys.SystemFs
+    let head_session = load_session("/Users/givigelashvili/Development/mlblood", .Commit { rev = "HEAD" })?
+    assert head_session.repo_root.len() > 0
+    assert head_session.title.len() > 0
+    if head_session.files.len() > 0 then
+      let loaded = load_file_diff(head_session, 0, DEFAULT_CONTEXT)?
+      assert loaded.path == head_session.files[0].path
+      assert loaded.rows.len() > 0
+    let wt_session = load_session("/Users/givigelashvili/Development/mlblood", .WorkingTree)?
+    assert wt_session.repo_root.len() > 0
+    let staged_session = load_session("/Users/givigelashvili/Development/mlblood", .Staged)?
+    assert staged_session.repo_root.len() > 0
+    let range_session = load_session("/Users/givigelashvili/Development/mlblood", .Range { from = "HEAD~1", to = "HEAD" })?
+    assert range_session.title == "HEAD~1..HEAD"
+    assert range_session.files.len() == head_session.files.len()
+    let bad_rev = case try load_session("/Users/givigelashvili/Development/mlblood", .Commit { rev = "definitely-not-a-real-rev-xyz999" }) of
+      .Ok(_) -> false
+      .Err(SourceError.BadRevision { .. }) -> true
+      .Err(_) -> false
+    assert bad_rev
+
+test "SourceError describe produces readable messages" =
+  let e1 = SourceError.NotAGitRepo { path = "/tmp/x" }
+  assert e1.describe() == "not a git repository: /tmp/x"
+  let e2 = SourceError.BadRevision { rev = "bogus" }
+  assert e2.describe() == "invalid revision: bogus"
+  let e3 = SourceError.Io { message = "disk full" }
+  assert e3.describe() == "I/O error: disk full"
+  let e4 = SourceError.Git { message = "corrupt" }
+  assert e4.describe() == "git error: corrupt"
+
+test "compute_intraline highlights changed identifiers and multi-token edits" =
+  let (old_sp, new_sp) = compute_intraline("let count = old_val + 1", "let count = new_val + 1")
+  assert old_sp == [IntralineSpan { start = 12, end = 19 }]
+  assert new_sp == [IntralineSpan { start = 12, end = 19 }]
+  let (o2, n2) = compute_intraline("call(alpha, beta)", "call(alpha, gamma, delta)")
+  assert o2 == [IntralineSpan { start = 12, end = 16 }]
+  assert n2 == [IntralineSpan { start = 12, end = 24 }]
+
+test "compute_intraline skips low similarity, indent-only matches, and identical lines" =
+  let (o1, n1) = compute_intraline("completely different first sentence", "99999 zzzzz")
+  assert o1.is_empty()
+  assert n1.is_empty()
+  let (o2, n2) = compute_intraline("        alpha", "        beta")
+  assert o2.is_empty()
+  assert n2.is_empty()
+  let (o3, n3) = compute_intraline("same line", "same line")
+  assert o3.is_empty()
+  assert n3.is_empty()
+
+test "compute_intraline preserves UTF-8 boundaries on multibyte text" =
+  let old_s = "let greeting = \"héllo café\""
+  let new_s = "let greeting = \"héllo thé\""
+  let (old_sp, new_sp) = compute_intraline(old_s, new_s)
+  assert old_sp.len() == 1
+  assert new_sp.len() == 1
+  assert old_s[old_sp[0].start..old_sp[0].end] == "café"
+  assert new_s[new_sp[0].start..new_sp[0].end] == "thé"
+  let cjk_old = "你好世界"
+  let cjk_new = "你好宇宙"
+  let (co, cn) = compute_intraline(cjk_old, cjk_new)
+  assert co.len() == 1
+  assert cn.len() == 1
+  assert cjk_old[co[0].start..co[0].end] == "世界"
+  assert cjk_new[cn[0].start..cn[0].end] == "宇宙"
+
+test "build_split_rows pairs uneven delete/add blocks and updates hunk split_row_idx" =
+  let rows : Vec DiffRow = [
+    DiffRow.hunk_header("@@ -1,2 +1,4 @@"),
+    DiffRow.deleted(1, "old1"),
+    DiffRow.added(1, "new1"),
+    DiffRow.added(2, "new2"),
+    DiffRow.added(3, "new3"),
+    DiffRow.context(2, 4, "ctx"),
+    DiffRow.hunk_header("@@ -10,3 +12,1 @@"),
+    DiffRow.deleted(10, "d1"),
+    DiffRow.deleted(11, "d2"),
+    DiffRow.added(12, "a1"),
+    DiffRow.context(12, 13, "end"),
+  ]
+  let hunks : Vec HunkAnchor = [
+    HunkAnchor { row_idx = 0, header = "@@ -1,2 +1,4 @@", old_start = 1, new_start = 1 },
+    HunkAnchor { row_idx = 6, header = "@@ -10,3 +12,1 @@", old_start = 10, new_start = 12 },
+  ]
+  let split = build_split_rows(rows, mut hunks)
+  assert hunks[0].split_row_idx == 0
+  assert hunks[1].split_row_idx == 5
+  assert split.len() == 9
+  assert split[0] == SplitRow.Full { row_idx = 0 }
+  assert split[1] == SplitRow.Pair { left = .Some(1), right = .Some(2) }
+  assert split[2] == SplitRow.Pair { left = .None, right = .Some(3) }
+  assert split[3] == SplitRow.Pair { left = .None, right = .Some(4) }
+  assert split[4] == SplitRow.Pair { left = .Some(5), right = .Some(5) }
+  assert split[5] == SplitRow.Full { row_idx = 6 }
+  assert split[6] == SplitRow.Pair { left = .Some(7), right = .Some(9) }
+  assert split[7] == SplitRow.Pair { left = .Some(8), right = .None }
+  assert split[8] == SplitRow.Pair { left = .Some(10), right = .Some(10) }
+
+test "expand_gap expands top, middle, and bottom gaps cleanly" =
+  let old_txt = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\n"
+  let new_txt = "l1\nl2\nl3\nl4\nl5\nL6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nL15\nl16\nl17\nl18\nl19\nl20\n"
+  let d = build_file_diff("gaps.txt", old_txt, new_txt, 1)
+  -- Gaps: top [0..4) (4 hidden), middle [7..13) (6 hidden), bottom [16..20) (4 hidden)
+  assert d.hunks.len() == 2
+  assert d.gaps.len() == 3
+  assert d.gaps[0].hidden_lines() == 4
+  assert d.gaps[1].hidden_lines() == 6
+  assert d.gaps[2].hidden_lines() == 4
+  assert d.rows[0].gap_idx == .Some(0)
+  assert d.rows[d.rows.len() - 1].gap_idx == .Some(2)
+  assert d.hunks[1].split_row_idx > 0
+  assert d.split_rows[d.hunks[1].split_row_idx] == SplitRow.Full { row_idx = d.hunks[1].row_idx }
+  -- Partial expand of middle gap (6 -> 2 hidden)
+  assert expand_gap(mut d, 1, 4)
+  assert d.gaps.len() == 3
+  assert d.gaps[1].hidden_lines() == 2
+  assert d.hunks.len() == 2
+  -- Finish expanding middle gap -> merges the 2 hunks into 1
+  assert expand_gap(mut d, 1, EXPAND_STEP)
+  assert d.gaps.len() == 2
+  assert d.hunks.len() == 1
+  -- Partial expand top gap upward (4 -> 2 hidden)
+  assert expand_gap(mut d, 0, 2)
+  assert d.gaps[0].hidden_lines() == 2
+  assert d.hunks[0].old_start == 3
+  -- Finish top gap
+  assert expand_gap(mut d, 0, 2)
+  assert d.gaps.len() == 1
+  assert d.hunks[0].old_start == 1
+  assert d.rows[0].gap_idx == .None
+  -- Partial expand bottom gap downward (4 -> 2 hidden)
+  assert expand_gap(mut d, 0, 2)
+  assert d.gaps.len() == 1
+  assert d.gaps[0].hidden_lines() == 2
+  -- Finish bottom gap
+  assert expand_gap(mut d, 0, 5)
+  assert d.gaps.is_empty()
+  assert d.hunks.len() == 1
+  assert not expand_gap(mut d, 0, 5)
+
+test "expand_all_gaps reveals every hidden line and updates split_rows" =
+  let old_txt = "a1\na2\na3\na4\na5\na6\na7\na8\na9\na10\n"
+  let new_txt = "a1\na2\na3\na4\nA5\na6\na7\na8\na9\na10\n"
+  let d = build_file_diff("all.txt", old_txt, new_txt, 1)
+  assert d.gaps.len() == 2
+  assert expand_all_gaps(mut d)
+  assert d.gaps.is_empty()
+  assert d.hunks.len() == 1
+  assert d.hunks[0].old_start == 1
+  -- 1 hunk header + 9 context + 1 deleted + 1 added = 12 unified rows; 11 split rows
+  assert d.rows.len() == 12
+  assert d.split_rows.len() == 11
+  assert not expand_all_gaps(mut d)
+  assert not expand_gap(mut d, 0, 0)

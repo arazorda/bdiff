@@ -1,0 +1,1010 @@
+--- Pierre-inspired dark TUI layout and virtualized unified/split diff renderer for `pdiff_tui`.
+module pdiff_tui.draw
+
+import pdiff_core.diff_view (EXPAND_STEP)
+import pdiff_core.highlight (Theme, status_color)
+
+import pdiff_core.model (
+  DiffRow,
+  LoadedFileDiff,
+  SpanStyle,
+  StyledSpan,
+  rgba_b,
+  rgba_g,
+  rgba_r,
+)
+
+import pdiff_core.state (
+  Action,
+  AppState,
+  active_hunk_header,
+  current_hunk_index,
+  hunk_count,
+  selected_summary,
+  total_rows,
+  update,
+)
+
+import pdiff_tui.keys (KeyBuffer, diff_viewport_rows)
+import terminal (has_term_hazard, is_term_hazard, push_sanitized)
+import tui (Color, Insets, Style, TextOptions, VList, View)
+import ui.tokens (WidthMethod, cluster_width_with, fit, wrap_break_with)
+
+--- Minimum diff pane width (in cells) required to render side-by-side split view.
+pub const SPLIT_MIN_COLS : u64 = 80
+
+--- Message emitted by interactive TUI widgets (sidebar clicks, context gap expanders).
+pub data UiMsg
+  = Act { action : Action }
+  deriving Copy, Eq, Show
+
+--- Converts packed `0xRRGGBBAA` (`0` = inherit/unset) to `tui.Color`.
+pub def rgba_to_tui(c : u32) -> Color =
+  if c == 0 then Color {}
+  else Color.rgb(rgba_r(c), rgba_g(c), rgba_b(c))
+
+--- Synchronizes a retained `tui.VList` to hold `row_count` unit-height rows (O(1) when unchanged).
+pub def sync_vlist(mut vl : VList, row_count : u64) =
+  let cur = vl.len()
+  if cur == row_count and vl.total_rows() == row_count.to_i64() then return
+  vl.clear()
+  let i : u64 = 0
+  while i < row_count
+    let _ = vl.push(1i64)
+    i += 1
+
+--- Renders the full `pdiff` v0.02 interface using a retained `tui.VList` for virtualized scrolling.
+pub def draw_with_vlist(mut s : AppState, mut vl : VList, chord : KeyBuffer, mut v : View UiMsg) =
+  let term_cols = v.width().to_u64()
+  let term_rows = v.height().to_u64()
+  let vp_rows = diff_viewport_rows(term_rows)
+  if s.viewport_rows != vp_rows or s.viewport_cols != term_cols then
+    let _ = update(mut s, .SetViewport { rows = vp_rows, cols = term_cols })
+  let th = s.theme.clone()
+  let bg = rgba_to_tui(th.bg)
+  let show_sidebar = s.sidebar_open and term_cols >= 40
+  let sidebar_w : u16 = if term_cols >= 100 then 32 else if term_cols >= 64 then 28 else 22
+  let diff_pane_w : u64 = if show_sidebar and term_cols > sidebar_w.to_u64() + 1 then
+    term_cols - sidebar_w.to_u64() - 1
+  else
+    term_cols
+  v.col_keyed("root", width = .Fill, height = .Fill, background = bg) \(mut v) ->
+    draw_header(s, th, term_cols, mut v)
+    v.row_keyed("body", width = .Fill, height = .Fill) \(mut v) ->
+      if show_sidebar then
+        draw_sidebar(s, th, sidebar_w, vp_rows, mut v)
+        let div_col = if s.focus == .Sidebar then rgba_to_tui(th.accent) else rgba_to_tui(th.border)
+        v.divider(axis = .Vertical, foreground = div_col, border = .Single)
+      draw_diff_pane(s, th, mut vl, diff_pane_w, vp_rows, mut v)
+    draw_footer(s, th, chord, mut v)
+
+def draw_header(s : AppState, th : Theme, term_cols : u64, mut v : View UiMsg) =
+  let header_bg = rgba_to_tui(th.header_bg)
+  let fg = rgba_to_tui(th.fg)
+  let muted = rgba_to_tui(th.fg_muted)
+  let accent = rgba_to_tui(th.accent)
+  let add_fg = rgba_to_tui(th.status_added)
+  let del_fg = rgba_to_tui(th.status_deleted)
+  let hunk_fg = rgba_to_tui(th.hunk_fg)
+  v.row_keyed(
+    "header",
+    width = .Fill,
+    height = .fixed(1),
+    background = header_bg,
+    padding = Insets.x(1),
+    gap = 1,
+  ) \(mut v) ->
+    v.rich(TextOptions { foreground = fg, background = header_bg }) \(mut v) ->
+      v.span("pdiff", Style { foreground = accent, bold = true })
+      v.span(" v0.02", Style { foreground = muted })
+    if term_cols >= 60 and s.session.title.len() > 0 then
+      let safe_title = sanitize_single_line(s.session.title)
+      let shown_title = fit(safe_title, 24, .Right)
+      v.text("·", foreground = muted)
+      v.text(shown_title, foreground = muted)
+    case selected_summary(s) of
+      .Some(summary) ->
+        let safe_path = sanitize_single_line(summary.path)
+        v.text("·", foreground = muted)
+        v.text(safe_path, width = .Fill, foreground = fg, bold = true, cut = .Left)
+        let h_total = hunk_count(s)
+        v.rich(TextOptions { foreground = muted, background = header_bg }) \(mut v) ->
+          v.span("+${summary.added}", Style { foreground = add_fg, bold = true })
+          v.span(" ", Style { foreground = muted })
+          v.span("-${summary.deleted}", Style { foreground = del_fg, bold = true })
+          if h_total > 0 then
+            let h_num = case current_hunk_index(s) of
+              .Some(i) -> i + 1
+              .None    -> 1
+            v.span("  hunk ${h_num}/${h_total}", Style { foreground = hunk_fg })
+      .None ->
+        v.spacer(.Fill, .fixed(1))
+        v.text("0 files", foreground = muted)
+
+def draw_sidebar(s : AppState, th : Theme, width : u16, vp_rows : u64, mut v : View UiMsg) =
+  let surface = rgba_to_tui(th.surface)
+  let surface_alt = rgba_to_tui(th.surface_alt)
+  let sel_bg = rgba_to_tui(th.selection_bg)
+  let fg = rgba_to_tui(th.fg)
+  let muted = rgba_to_tui(th.fg_muted)
+  let accent = rgba_to_tui(th.accent)
+  let n = s.session.files.len()
+  -- Sidebar occupies `body` (`vp_rows + 1` total rows): 1 header row + `vp_rows` list rows.
+  let list_rows : u64 = if vp_rows > 0 then vp_rows else 1
+  let (win_start, win_end) = sidebar_window(n, s.sidebar_cursor, list_rows)
+  let w_u64 = width.to_u64()
+  -- Reserve 2 padding + 2 marker/space + 2 badge/space = 6 cols for chrome.
+  let name_cols : u64 = if w_u64 > 7 then w_u64 - 6 else 4
+  v.col_keyed(
+    "sidebar",
+    width = .fixed(width),
+    height = .Fill,
+    background = surface,
+    clip = true,
+  ) \(mut v) ->
+    let title_fg = if s.focus == .Sidebar then accent else muted
+    v.row_keyed(
+      "sidebar_hdr",
+      width = .Fill,
+      height = .fixed(1),
+      background = surface_alt,
+      padding = Insets.x(1),
+    ) \(mut v) ->
+      v.text("FILES (${n})", foreground = title_fg, bold = true)
+      v.spacer(.Fill, .fixed(1))
+      if w_u64 >= 26 and n > 0 then
+        v.rich(TextOptions { foreground = muted, background = surface_alt }) \(mut v) ->
+          v.span("+${s.session.total_added()}", Style { foreground = rgba_to_tui(th.status_added) })
+          v.span(" ", Style { foreground = muted })
+          v.span("-${s.session.total_deleted()}", Style { foreground = rgba_to_tui(th.status_deleted) })
+    if n == 0 then
+      v.row_keyed("sidebar_empty", width = .Fill, height = .fixed(1), padding = Insets.x(1)) \(mut v) ->
+        v.text("No changed files", foreground = muted, italic = true)
+    else
+      let idx = win_start
+      while idx < win_end
+        let f = s.session.files[idx].clone()
+        let is_cursor = idx == s.sidebar_cursor and s.focus == .Sidebar
+        let is_selected = idx == s.selected_file
+        let row_bg = if is_cursor then sel_bg else if is_selected then surface_alt else surface
+        let row_fg = if is_cursor or is_selected then fg else muted
+        let badge_fg = rgba_to_tui(status_color(f.status, th))
+        let marker = if is_cursor then "▸" else if is_selected then "│" else " "
+        let marker_fg = if is_cursor or is_selected then accent else muted
+        let safe_path = sanitize_single_line(f.path)
+        let label = fit(safe_path, name_cols, .Left)
+        v.indexed(idx) \(mut v) ->
+          v.row_keyed(
+            "file",
+            width = .Fill,
+            height = .fixed(1),
+            background = row_bg,
+            hover_background = sel_bg,
+            padding = Insets.x(1),
+          ) \(mut v) ->
+            v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = row_fg, background = row_bg }) \(mut v) ->
+              v.span("${marker} ", Style { foreground = marker_fg, bold = is_cursor })
+              v.span("${f.status.badge()} ", Style { foreground = badge_fg, bold = true })
+              v.span(label, Style { foreground = row_fg, bold = is_cursor or is_selected })
+          v.on_click(.Act { action = .SelectFile { idx } })
+        idx += 1
+
+def draw_sticky_bar(s : AppState, th : Theme, narrow_fallback : bool, mut v : View UiMsg) =
+  let sticky_bg = rgba_to_tui(th.sticky_bg)
+  let fg = rgba_to_tui(th.fg)
+  let muted = rgba_to_tui(th.fg_muted)
+  let accent = rgba_to_tui(th.accent)
+  let hunk_fg = rgba_to_tui(th.hunk_fg)
+  let warn = rgba_to_tui(th.status_modified)
+  v.row_keyed(
+    "sticky_hunk",
+    width = .Fill,
+    height = .fixed(1),
+    background = sticky_bg,
+    padding = Insets.x(1),
+    gap = 1,
+  ) \(mut v) ->
+    v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = muted, background = sticky_bg }) \(mut v) ->
+      case selected_summary(s) of
+        .Some(summary) ->
+          let safe_path = sanitize_single_line(summary.path)
+          v.span(safe_path, Style { foreground = fg, bold = true })
+        .None ->
+          v.span("No file selected", Style { foreground = muted, italic = true })
+      case active_hunk_header(s) of
+        .Some(hdr) ->
+          let safe_hdr = sanitize_single_line(hdr)
+          v.span("  ", Style { foreground = muted })
+          v.span(safe_hdr, Style { foreground = hunk_fg })
+        .None -> ()
+    v.rich(TextOptions { foreground = muted, background = sticky_bg }) \(mut v) ->
+      if narrow_fallback then
+        v.span("[narrow→unified]", Style { foreground = warn })
+      else
+        case s.view_mode of
+          .Split   -> v.span("[split]", Style { foreground = accent, bold = true })
+          .Unified -> v.span("[unified]", Style { foreground = muted })
+      if s.wrap_lines then
+        v.span(" [wrap]", Style { foreground = accent, bold = true })
+      else if s.scroll_x > 0 then
+        v.span(" [col +${s.scroll_x}]", Style { foreground = warn, bold = true })
+
+def draw_diff_pane(s : AppState, th : Theme, mut vl : VList, diff_pane_w : u64, vp_rows : u64, mut v : View UiMsg) =
+  let bg = rgba_to_tui(th.bg)
+  let muted = rgba_to_tui(th.fg_muted)
+  let want_split = s.view_mode == .Split
+  let narrow_fallback = want_split and diff_pane_w < SPLIT_MIN_COLS
+  v.col_keyed(
+    "diff_pane",
+    width = .Fill,
+    height = .Fill,
+    background = bg,
+    clip = true,
+  ) \(mut v) ->
+    draw_sticky_bar(s, th, narrow_fallback, mut v)
+    case s.active_diff of
+      .None ->
+        let msg = if s.session.files.is_empty() then
+          "No changes to display."
+        else
+          "Loading diff…"
+        v.row_keyed("diff_empty", width = .Fill, height = .fixed(1), padding = Insets.x(2)) \(mut v) ->
+          v.text(msg, foreground = muted, italic = true)
+      .Some(diff) ->
+        if diff.rows.is_empty() then
+          v.row_keyed("diff_zero", width = .Fill, height = .fixed(1), padding = Insets.x(2)) \(mut v) ->
+            v.text("Empty diff.", foreground = muted, italic = true)
+        else
+          let num_w = gutter_num_width(diff)
+          let effective_split = want_split and not narrow_fallback and not diff.split_rows.is_empty()
+          if effective_split then
+            draw_split_diff(s, diff, th, mut vl, diff_pane_w, vp_rows, num_w, mut v)
+          else
+            let start_row = if want_split and not diff.split_rows.is_empty() then
+              split_scroll_to_unified(diff, s.scroll_y)
+            else
+              s.scroll_y
+            draw_unified_diff(s, diff, th, mut vl, diff_pane_w, vp_rows, num_w, start_row, mut v)
+
+def split_scroll_to_unified(d : LoadedFileDiff, split_y : u64) -> u64 =
+  if split_y >= d.split_rows.len() then
+    if d.rows.is_empty() then 0 else d.rows.len() - 1
+  else
+    case d.split_rows[split_y] of
+      .Full { row_idx } -> row_idx
+      .Pair { left, right } ->
+        case left of
+          .Some(li) -> li
+          .None ->
+            case right of
+              .Some(ri) -> ri
+              .None     -> 0
+
+def unified_code_cols(diff_pane_w, num_w : u64) -> u64 =
+  -- Gutter is `" ${old} ${new} + "` => `2 * num_w + 5` cells.
+  let gutter = num_w * 2 + 5
+  if diff_pane_w > gutter + 4 then diff_pane_w - gutter else 4
+
+def split_col_widths(diff_pane_w : u64) -> (u16, u16) =
+  let avail = if diff_pane_w > 1 then diff_pane_w - 1 else 2
+  let lw = avail / 2
+  let rw = avail - lw
+  (lw.to_u16(), rw.to_u16())
+
+def split_side_code_cols(col_w, num_w : u64) -> u64 =
+  -- Side gutter is `" ${num} + "` => `num_w + 4` cells.
+  let gutter = num_w + 4
+  if col_w > gutter + 4 then col_w - gutter else 4
+
+def sync_vlist_unified(mut vl : VList, diff : LoadedFileDiff, wrap : bool, code_cols : u64) =
+  let n = diff.rows.len()
+  if not wrap then
+    sync_vlist(mut vl, n)
+    return
+  vl.clear()
+  let i : u64 = 0
+  while i < n
+    let r = diff.rows[i]
+    let h : i64 = case r.kind of
+      .HunkHeader -> 1
+      .Notice     -> 1
+      _           -> wrapped_line_count(r.text, code_cols).to_i64()
+    let _ = vl.push(h)
+    i += 1
+
+def sync_vlist_split(mut vl : VList, diff : LoadedFileDiff, wrap : bool, left_code_cols, right_code_cols : u64) =
+  let n = diff.split_rows.len()
+  if not wrap then
+    sync_vlist(mut vl, n)
+    return
+  vl.clear()
+  let i : u64 = 0
+  while i < n
+    let h : i64 = case diff.split_rows[i] of
+      .Full { .. } -> 1
+      .Pair { left, right } ->
+        let lh = case left of
+          .Some(li) ->
+            if li < diff.rows.len() then wrapped_line_count(diff.rows[li].text, left_code_cols) else 1
+          .None -> 1
+        let rh = case right of
+          .Some(ri) ->
+            if ri < diff.rows.len() then wrapped_line_count(diff.rows[ri].text, right_code_cols) else 1
+          .None -> 1
+        if lh >= rh then lh.to_i64() else rh.to_i64()
+    let _ = vl.push(h)
+    i += 1
+
+def draw_unified_diff(
+  s : AppState,
+  diff : LoadedFileDiff,
+  th : Theme,
+  mut vl : VList,
+  diff_pane_w,
+  vp_rows,
+  num_w,
+  start_row : u64,
+  mut v : View UiMsg,
+) =
+  let code_cols = unified_code_cols(diff_pane_w, num_w)
+  sync_vlist_unified(mut vl, diff, s.wrap_lines, code_cols)
+  let vh = vp_rows.to_i64()
+  let target_y = if s.wrap_lines then vl.top(start_row) else start_row.to_i64()
+  vl.scroll_to(target_y, vh)
+  let vr = vl.visible_range(vh, 0)
+  let emitted : u64 = 0
+  let idx = vr.first
+  while idx < vr.end and emitted < vp_rows
+    let row = diff.rows[idx]
+    if s.wrap_lines and not (row.kind is .HunkHeader) and not (row.kind is .Notice) then
+      let skip_sub : u64 = if idx == vr.first and vr.offset_y > vr.first_y then
+        (vr.offset_y - vr.first_y).to_u64()
+      else
+        0
+      emitted += draw_unified_wrapped_row(row, th, num_w, code_cols, skip_sub, vp_rows - emitted, mut v)
+    else
+      draw_unified_row(row, diff, th, num_w, s.scroll_x, mut v)
+      emitted += 1
+    idx += 1
+
+def draw_split_diff(
+  s : AppState,
+  diff : LoadedFileDiff,
+  th : Theme,
+  mut vl : VList,
+  diff_pane_w,
+  vp_rows,
+  num_w : u64,
+  mut v : View UiMsg,
+) =
+  let (left_w, right_w) = split_col_widths(diff_pane_w)
+  let left_code_cols = split_side_code_cols(left_w.to_u64(), num_w)
+  let right_code_cols = split_side_code_cols(right_w.to_u64(), num_w)
+  sync_vlist_split(mut vl, diff, s.wrap_lines, left_code_cols, right_code_cols)
+  let vh = vp_rows.to_i64()
+  let target_y = if s.wrap_lines then vl.top(s.scroll_y) else s.scroll_y.to_i64()
+  vl.scroll_to(target_y, vh)
+  let vr = vl.visible_range(vh, 0)
+  let emitted : u64 = 0
+  let si = vr.first
+  while si < vr.end and emitted < vp_rows
+    case diff.split_rows[si] of
+      .Full { row_idx } ->
+        if row_idx < diff.rows.len() then
+          draw_unified_row(diff.rows[row_idx], diff, th, num_w, 0, mut v)
+          emitted += 1
+      .Pair { left, right } ->
+        if s.wrap_lines then
+          let skip_sub : u64 = if si == vr.first and vr.offset_y > vr.first_y then
+            (vr.offset_y - vr.first_y).to_u64()
+          else
+            0
+          emitted += draw_split_wrapped_pair(
+            diff,
+            left,
+            right,
+            th,
+            left_w,
+            right_w,
+            num_w,
+            left_code_cols,
+            right_code_cols,
+            skip_sub,
+            vp_rows - emitted,
+            mut v,
+          )
+        else
+          draw_split_pair(diff, left, right, th, left_w, right_w, num_w, s.scroll_x, mut v)
+          emitted += 1
+    si += 1
+
+def row_colors(row : DiffRow, th : Theme) -> (Color, Color, Color) =
+  let row_bg = case row.kind of
+    .Added      -> rgba_to_tui(th.add_bg)
+    .Deleted    -> rgba_to_tui(th.del_bg)
+    .HunkHeader -> rgba_to_tui(th.hunk_bg)
+    .Context    -> rgba_to_tui(th.bg)
+    .Notice     -> rgba_to_tui(th.bg)
+  let default_fg = case row.kind of
+    .HunkHeader -> rgba_to_tui(th.hunk_fg)
+    .Notice     -> rgba_to_tui(th.notice_fg)
+    _           -> rgba_to_tui(th.fg)
+  let gutter_fg = case row.kind of
+    .Added      -> rgba_to_tui(th.add_gutter_fg)
+    .Deleted    -> rgba_to_tui(th.del_gutter_fg)
+    .HunkHeader -> rgba_to_tui(th.hunk_fg)
+    _           -> rgba_to_tui(th.fg_muted)
+  (row_bg, default_fg, gutter_fg)
+
+def gap_expand_prompt(diff : LoadedFileDiff, gap_idx : Option u64) -> Option (u64, str) =
+  case gap_idx of
+    .None -> .None
+    .Some(g) ->
+      if g < diff.gaps.len() then
+        let hidden = diff.gaps[g].hidden_lines()
+        if hidden > 0 then
+          let label = if hidden <= EXPAND_STEP then
+            "[+${hidden} hidden · e/click]"
+          else
+            "[+${EXPAND_STEP} of ${hidden} hidden · e/click]"
+          .Some((g, label))
+        else
+          .None
+      else
+        .None
+
+def draw_unified_row(row : DiffRow, diff : LoadedFileDiff, th : Theme, num_w, scroll_x : u64, mut v : View UiMsg) =
+  let (row_bg, default_fg, gutter_fg) = row_colors(row, th)
+  let old_col = fmt_line_num(row.old_line, num_w)
+  let new_col = fmt_line_num(row.new_line, num_w)
+  let expand_info = gap_expand_prompt(diff, row.gap_idx)
+  let expand_fg = rgba_to_tui(th.expand_fg)
+  v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = default_fg, background = row_bg }) \(mut v) ->
+    case row.kind of
+      .HunkHeader ->
+        let pad = repeat_spaces(num_w * 2 + 1)
+        v.span(" ${pad} ⋮ ", Style { foreground = gutter_fg, dim = true })
+        emit_code_line_scrolled(row, default_fg, 0, mut v)
+        case expand_info of
+          .Some((_, prompt)) ->
+            v.span("  ", Style { foreground = gutter_fg })
+            v.span(prompt, Style { foreground = expand_fg, bold = true })
+          .None -> ()
+      .Notice ->
+        let pad = repeat_spaces(num_w * 2 + 1)
+        v.span(" ${pad}   ", Style { foreground = gutter_fg, dim = true })
+        emit_code_line_scrolled(row, default_fg, 0, mut v)
+      .Added ->
+        v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
+        v.span("+ ", Style { foreground = gutter_fg, bold = true })
+        emit_code_line_scrolled(row, default_fg, scroll_x, mut v)
+      .Deleted ->
+        v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
+        v.span("- ", Style { foreground = gutter_fg, bold = true })
+        emit_code_line_scrolled(row, default_fg, scroll_x, mut v)
+      .Context ->
+        v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
+        v.span("  ", Style { foreground = gutter_fg })
+        emit_code_line_scrolled(row, default_fg, scroll_x, mut v)
+  case expand_info of
+    .Some((g, _)) -> v.on_click(.Act { action = .ExpandGap { gap_idx = g } })
+    .None         -> ()
+
+def draw_unified_wrapped_row(
+  row : DiffRow,
+  th : Theme,
+  num_w,
+  code_cols,
+  skip_sub,
+  max_emit : u64,
+  mut v : View UiMsg,
+) -> u64 =
+  let (row_bg, default_fg, gutter_fg) = row_colors(row, th)
+  let (disp_text, disp_spans) = prepare_display_line(row)
+  let segs = compute_wrap_segments(disp_text, code_cols)
+  let old_col = fmt_line_num(row.old_line, num_w)
+  let new_col = fmt_line_num(row.new_line, num_w)
+  let cont_pad = repeat_spaces(num_w * 2 + 1)
+  let sign = case row.kind of
+    .Added   -> "+ "
+    .Deleted -> "- "
+    _        -> "  "
+  let emitted : u64 = 0
+  let k = skip_sub
+  while k < segs.len() and emitted < max_emit
+    let (seg_start, seg_end) = segs[k]
+    v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = default_fg, background = row_bg }) \(mut v) ->
+      if k == 0 then
+        v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
+        v.span(sign, Style { foreground = gutter_fg, bold = (row.kind is .Added) or (row.kind is .Deleted) })
+      else
+        v.span(" ${cont_pad} · ", Style { foreground = gutter_fg, dim = true })
+      emit_spans_range(disp_text, disp_spans, seg_start, seg_end, 0, default_fg, mut v)
+    emitted += 1
+    k += 1
+  emitted
+
+def draw_split_pair(
+  diff : LoadedFileDiff,
+  left : Option u64,
+  right : Option u64,
+  th : Theme,
+  left_w,
+  right_w : u16,
+  num_w,
+  scroll_x : u64,
+  mut v : View UiMsg,
+) =
+  let div_fg = rgba_to_tui(th.border)
+  let bg = rgba_to_tui(th.bg)
+  v.row(width = .Fill, height = .fixed(1)) \(mut v) ->
+    draw_split_side(diff, left, true, left_w, num_w, scroll_x, th, mut v)
+    v.text("│", width = .fixed(1), height = .fixed(1), foreground = div_fg, background = bg)
+    draw_split_side(diff, right, false, right_w, num_w, scroll_x, th, mut v)
+
+def draw_split_side(
+  diff : LoadedFileDiff,
+  row_opt : Option u64,
+  is_left : bool,
+  col_w : u16,
+  num_w,
+  scroll_x : u64,
+  th : Theme,
+  mut v : View UiMsg,
+) =
+  case row_opt of
+    .None ->
+      let filler_bg = rgba_to_tui(th.filler_bg)
+      let muted = rgba_to_tui(th.fg_muted)
+      v.rich(TextOptions { width = .fixed(col_w), height = .fixed(1), foreground = muted, background = filler_bg }) \(mut v) ->
+        v.span(" ", Style { foreground = muted })
+    .Some(ri) ->
+      if ri >= diff.rows.len() then
+        let filler_bg = rgba_to_tui(th.filler_bg)
+        v.text(" ", width = .fixed(col_w), height = .fixed(1), background = filler_bg)
+      else
+        let row = diff.rows[ri]
+        let (row_bg, default_fg, gutter_fg) = row_colors(row, th)
+        let line_opt = if is_left then row.old_line else row.new_line
+        let num_str = fmt_line_num(line_opt, num_w)
+        let sign = case row.kind of
+          .Added   -> "+ "
+          .Deleted -> "- "
+          _        -> "  "
+        v.rich(TextOptions { width = .fixed(col_w), height = .fixed(1), foreground = default_fg, background = row_bg }) \(mut v) ->
+          v.span(" ${num_str} ", Style { foreground = gutter_fg, dim = true })
+          v.span(sign, Style { foreground = gutter_fg, bold = (row.kind is .Added) or (row.kind is .Deleted) })
+          emit_code_line_scrolled(row, default_fg, scroll_x, mut v)
+
+def draw_split_wrapped_pair(
+  diff : LoadedFileDiff,
+  left : Option u64,
+  right : Option u64,
+  th : Theme,
+  left_w,
+  right_w : u16,
+  num_w,
+  left_code_cols,
+  right_code_cols,
+  skip_sub,
+  max_emit : u64,
+  mut v : View UiMsg,
+) -> u64 =
+  let div_fg = rgba_to_tui(th.border)
+  let bg = rgba_to_tui(th.bg)
+  let (l_text, l_spans, l_segs) = prepare_side_wrapped(diff, left, left_code_cols)
+  let (r_text, r_spans, r_segs) = prepare_side_wrapped(diff, right, right_code_cols)
+  let total_sub = if l_segs.len() >= r_segs.len() then l_segs.len() else r_segs.len()
+  let total_clamped : u64 = if total_sub > 0 then total_sub else 1
+  let emitted : u64 = 0
+  let k = skip_sub
+  while k < total_clamped and emitted < max_emit
+    v.row(width = .Fill, height = .fixed(1)) \(mut v) ->
+      draw_split_wrapped_cell(diff, left, true, left_w, num_w, k, l_text, l_spans, l_segs, th, mut v)
+      v.text("│", width = .fixed(1), height = .fixed(1), foreground = div_fg, background = bg)
+      draw_split_wrapped_cell(diff, right, false, right_w, num_w, k, r_text, r_spans, r_segs, th, mut v)
+    emitted += 1
+    k += 1
+  emitted
+
+def prepare_side_wrapped(
+  diff : LoadedFileDiff,
+  row_opt : Option u64,
+  code_cols : u64,
+) -> (str, Vec StyledSpan, Vec (u64, u64)) =
+  case row_opt of
+    .None -> ("", [], [])
+    .Some(ri) ->
+      if ri >= diff.rows.len() then ("", [], [])
+      else
+        let (t, sp) = prepare_display_line(diff.rows[ri])
+        let segs = compute_wrap_segments(t, code_cols)
+        (move t, move sp, move segs)
+
+def draw_split_wrapped_cell(
+  diff : LoadedFileDiff,
+  row_opt : Option u64,
+  is_left : bool,
+  col_w : u16,
+  num_w,
+  sub_idx : u64,
+  disp_text : str,
+  disp_spans : Vec StyledSpan,
+  segs : Vec (u64, u64),
+  th : Theme,
+  mut v : View UiMsg,
+) =
+  let filler_bg = rgba_to_tui(th.filler_bg)
+  let muted = rgba_to_tui(th.fg_muted)
+  case row_opt of
+    .None ->
+      v.rich(TextOptions { width = .fixed(col_w), height = .fixed(1), foreground = muted, background = filler_bg }) \(mut v) ->
+        v.span(" ", Style { foreground = muted })
+    .Some(ri) ->
+      if ri >= diff.rows.len() then
+        v.text(" ", width = .fixed(col_w), height = .fixed(1), background = filler_bg)
+      else
+        let row = diff.rows[ri]
+        let (row_bg, default_fg, gutter_fg) = row_colors(row, th)
+        let line_opt = if is_left then row.old_line else row.new_line
+        let num_str = fmt_line_num(line_opt, num_w)
+        let cont_pad = repeat_spaces(num_w)
+        let sign = case row.kind of
+          .Added   -> "+ "
+          .Deleted -> "- "
+          _        -> "  "
+        v.rich(TextOptions { width = .fixed(col_w), height = .fixed(1), foreground = default_fg, background = row_bg }) \(mut v) ->
+          if sub_idx < segs.len() then
+            if sub_idx == 0 then
+              v.span(" ${num_str} ", Style { foreground = gutter_fg, dim = true })
+              v.span(sign, Style { foreground = gutter_fg, bold = (row.kind is .Added) or (row.kind is .Deleted) })
+            else
+              v.span(" ${cont_pad} · ", Style { foreground = gutter_fg, dim = true })
+            let (seg_start, seg_end) = segs[sub_idx]
+            emit_spans_range(disp_text, disp_spans, seg_start, seg_end, 0, default_fg, mut v)
+          else
+            v.span(" ${cont_pad}   ", Style { foreground = gutter_fg, dim = true })
+
+--- Emits code spans for a row with optional horizontal column scroll (`scroll_x`),
+--- keeping zero-alloc fast path on clean unwrapped/unscrolled lines.
+def emit_code_line_scrolled(row : DiffRow, default_fg : Color, scroll_x : u64, mut v : View UiMsg) =
+  let text = row.text
+  if text.is_empty() then return
+  -- Zero-alloc fast path when clean (no tabs or hazards) and unscrolled.
+  if not has_term_hazard(text) then
+    let (vis_start, lead_pad) = col_skip_byte(text, scroll_x)
+    emit_spans_range(text, row.spans, vis_start, text.len(), lead_pad, default_fg, mut v)
+    return
+  -- Whole-line sanitization for untrusted terminal hazards (CSI/OSC/BiDi/C0/C1/invalid UTF-8).
+  if has_non_tab_hazard(text) then
+    let safe = sanitize_code_line(text)
+    let (vis_start, lead_pad) = col_skip_byte(safe, scroll_x)
+    if lead_pad > 0 then v.span(repeat_spaces(lead_pad), Style { foreground = default_fg })
+    if vis_start < safe.len() and safe.is_char_boundary(vis_start) then
+      let fallback_style = case row.kind of
+        .HunkHeader -> Style { foreground = default_fg, bold = true }
+        .Notice     -> Style { foreground = default_fg, dim = true, italic = true }
+        _           -> Style { foreground = default_fg }
+      let tail = safe[vis_start..safe.len()]
+      v.span(tail, fallback_style)
+    return
+  -- Clean text with tabs only: expand tabs to 4 spaces while preserving syntax + intraline spans.
+  let (expanded, mapped_spans) = expand_tabs_with_spans(text, row.spans)
+  let (vis_start, lead_pad) = col_skip_byte(expanded, scroll_x)
+  emit_spans_range(expanded, mapped_spans, vis_start, expanded.len(), lead_pad, default_fg, mut v)
+
+--- Prepares a hazard-free, tab-expanded `(text, spans)` pair for wrapped rendering.
+def prepare_display_line(row : DiffRow) -> (str, Vec StyledSpan) =
+  let text = row.text
+  if text.is_empty() then return ("", [])
+  if not has_term_hazard(text) then
+    return (text.clone(), row.spans.clone())
+  if has_non_tab_hazard(text) then
+    return (sanitize_code_line(text), [])
+  expand_tabs_with_spans(text, row.spans)
+
+--- Expands ASCII tabs to 4 spaces and remaps `StyledSpan` byte offsets cleanly.
+def expand_tabs_with_spans(text : str, spans : Vec StyledSpan) -> (str, Vec StyledSpan) =
+  let n = text.len()
+  let out = std.text.with_capacity(n + 16)
+  let byte_map : Vec u64 = Vec.with_capacity @u64(n + 1)
+  let i : u64 = 0
+  while i < n
+    byte_map.push(out.len())
+    if text.byte(i) == 9 then
+      out.push("    ")
+    else
+      let cl = std.text.cluster_bounded(text, i, n)
+      let end = if cl.end > i then cl.end else i + 1
+      let k = i + 1
+      while k < end
+        byte_map.push(out.len())
+        k += 1
+      out.push(text[i..end])
+      i = end
+      continue
+    i += 1
+  byte_map.push(out.len())
+  let mapped : Vec StyledSpan = Vec.with_capacity @StyledSpan(spans.len())
+  for sp in spans
+    if sp.start < sp.end and sp.end <= n then
+      let ns = byte_map[sp.start]
+      let ne = byte_map[sp.end]
+      if ne > ns then
+        mapped.push(StyledSpan { start = ns, end = ne, style = sp.style })
+  (move out, move mapped)
+
+--- Returns `(byte_offset, leading_pad_spaces)` after skipping `skip_cols` display columns.
+pub def col_skip_byte(text : str, skip_cols : u64) -> (u64, u64) =
+  let n = text.len()
+  if skip_cols == 0 or n == 0 then return (0, 0)
+  let pos : u64 = 0
+  let col : u64 = 0
+  while pos < n and col < skip_cols
+    let b = text.byte(pos)
+    if b >= 0x20 and b < 0x7f then
+      pos += 1
+      col += 1
+    else
+      let cl = std.text.cluster_bounded(text, pos, n)
+      let next = if cl.end > pos then cl.end else pos + 1
+      let cw = cluster_width_with(text, pos, next, WidthMethod.Unicode)
+      col += cw
+      pos = next
+  let pad = if col > skip_cols then col - skip_cols else 0
+  (pos, pad)
+
+--- Splits `text` into soft-wrapped `[start, end)` byte segments fitting within `max_cols`.
+pub def compute_wrap_segments(text : str, max_cols : u64) -> Vec (u64, u64) =
+  let segs : Vec (u64, u64) = []
+  let n = text.len()
+  let cols = if max_cols > 0 then max_cols else 1
+  if n == 0 then
+    segs.push((0, 0))
+    return segs
+  let pos : u64 = 0
+  while pos < n
+    let br = wrap_break_with(text, pos, n, cols, WidthMethod.Unicode)
+    segs.push((pos, br.end))
+    if br.next <= pos then break
+    pos = br.next
+  if segs.is_empty() then segs.push((0, 0))
+  segs
+
+--- Counts how many visual rows `raw_text` takes when soft-wrapped to `max_cols`.
+pub def wrapped_line_count(raw_text : str, max_cols : u64) -> u64 =
+  let cols = if max_cols > 0 then max_cols else 1
+  if raw_text.is_empty() then return 1
+  -- O(1) fast path: clean text whose byte length already fits inside `cols` never wraps.
+  if raw_text.len() <= cols and not has_term_hazard(raw_text) then return 1
+  let clean = if has_term_hazard(raw_text) then sanitize_code_line(raw_text) else raw_text.clone()
+  let n = clean.len()
+  if n == 0 then return 1
+  let count : u64 = 0
+  let pos : u64 = 0
+  while pos < n
+    let br = wrap_break_with(clean, pos, n, cols, WidthMethod.Unicode)
+    count += 1
+    if br.next <= pos then break
+    pos = br.next
+  if count > 0 then count else 1
+
+--- Emits syntax + intraline styled spans clipped to byte range `[range_start, range_end)`.
+def emit_spans_range(
+  text : str,
+  spans : Vec StyledSpan,
+  range_start,
+  range_end,
+  lead_pad : u64,
+  default_fg : Color,
+  mut v : View UiMsg,
+) =
+  if lead_pad > 0 then
+    v.span(repeat_spaces(lead_pad), Style { foreground = default_fg })
+  let n = text.len()
+  let rs = if range_start <= n then range_start else n
+  let re = if range_end <= n then range_end else n
+  if rs >= re then return
+  if spans.is_empty() then
+    if text.is_char_boundary(rs) and text.is_char_boundary(re) then
+      let seg = text[rs..re]
+      v.span(seg, Style { foreground = default_fg })
+    return
+  let pos = rs
+  for sp in spans
+    if sp.end <= rs then continue
+    if sp.start >= re then break
+    let s0 = if sp.start > pos then sp.start else pos
+    let e0 = if sp.end < re then sp.end else re
+    if s0 > pos and text.is_char_boundary(pos) and text.is_char_boundary(s0) then
+      let gap = text[pos..s0]
+      v.span(gap, Style { foreground = default_fg })
+    if e0 > s0 and text.is_char_boundary(s0) and text.is_char_boundary(e0) then
+      let seg = text[s0..e0]
+      v.span(seg, span_to_tui_style(sp.style, default_fg))
+      pos = e0
+  if pos < re and text.is_char_boundary(pos) and text.is_char_boundary(re) then
+    let tail = text[pos..re]
+    v.span(tail, Style { foreground = default_fg })
+
+def span_to_tui_style(st : SpanStyle, default_fg : Color) -> Style =
+  let fg = if st.fg == 0 then default_fg else rgba_to_tui(st.fg)
+  let bg = rgba_to_tui(st.bg)
+  Style {
+    foreground = fg,
+    background = bg,
+    bold = st.bold,
+    dim = st.dim,
+    italic = st.italic,
+  }
+
+def draw_footer(s : AppState, th : Theme, chord : KeyBuffer, mut v : View UiMsg) =
+  let footer_bg = rgba_to_tui(th.header_bg)
+  let muted = rgba_to_tui(th.fg_muted)
+  let accent = rgba_to_tui(th.accent)
+  let warn = rgba_to_tui(th.status_modified)
+  let key_st = Style { foreground = accent, bold = true }
+  let lbl_st = Style { foreground = muted }
+  v.row_keyed(
+    "footer",
+    width = .Fill,
+    height = .fixed(1),
+    background = footer_bg,
+    padding = Insets.x(1),
+    gap = 1,
+  ) \(mut v) ->
+    v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = muted, background = footer_bg }) \(mut v) ->
+      v.span("j/k", key_st)
+      v.span(" scroll  ", lbl_st)
+      v.span("h/l", key_st)
+      v.span(" pan  ", lbl_st)
+      v.span("s", key_st)
+      v.span(" split  ", lbl_st)
+      v.span("w", key_st)
+      v.span(" wrap  ", lbl_st)
+      v.span("e/E", key_st)
+      v.span(" expand  ", lbl_st)
+      v.span("]c/[c", key_st)
+      v.span(" hunk  ", lbl_st)
+      v.span("]f/[f", key_st)
+      v.span(" file  ", lbl_st)
+      v.span("Tab", key_st)
+      v.span(" pane  ", lbl_st)
+      v.span("b", key_st)
+      v.span(" files  ", lbl_st)
+      v.span("r", key_st)
+      v.span(" reload  ", lbl_st)
+      v.span("q", key_st)
+      v.span(" quit", lbl_st)
+    if s.status_msg.len() > 0 then
+      let safe_msg = sanitize_single_line(s.status_msg)
+      v.text(fit(safe_msg, 40, .Right), foreground = warn, bold = true)
+    else
+      let hint = chord.hint()
+      if hint.len() > 0 then
+        v.text(hint, foreground = accent, bold = true)
+      else
+        let tot = total_rows(s)
+        if tot > 0 then
+          let line_pos = if s.scroll_y + 1 <= tot then s.scroll_y + 1 else tot
+          v.text("${line_pos}/${tot}", foreground = muted)
+
+--- Computes a visible `[start, end)` window of `count` sidebar items keeping `cursor` in view.
+def sidebar_window(count, cursor, max_rows : u64) -> (u64, u64) =
+  if count == 0 or max_rows == 0 then (0, 0)
+  else if count <= max_rows then (0, count)
+  else
+    let half = max_rows / 2
+    let start = if cursor > half then cursor - half else 0
+    let max_start = count - max_rows
+    let clamped = if start > max_start then max_start else start
+    (clamped, clamped + max_rows)
+
+def gutter_num_width(d : LoadedFileDiff) -> u64 =
+  let max_line : u64 = 0
+  let seen_old = false
+  let seen_new = false
+  let i = d.rows.len()
+  while i > 0
+    i -= 1
+    let r = d.rows[i]
+    case r.old_line of
+      .Some(n) ->
+        seen_old = true
+        if n > max_line then max_line = n
+      .None -> ()
+    case r.new_line of
+      .Some(n) ->
+        seen_new = true
+        if n > max_line then max_line = n
+      .None -> ()
+    if seen_old and seen_new then break
+  let digits = digit_count(max_line)
+  if digits < 4 then 4 else digits
+
+def digit_count(n : u64) -> u64 =
+  loop go(v = n, acc = 1) =
+    if v < 10 then acc else go(v / 10, acc + 1)
+
+def fmt_line_num(opt : Option u64, width : u64) -> str =
+  case opt of
+    .None -> repeat_spaces(width)
+    .Some(n) ->
+      let s = std.text.show(n)
+      if s.len() >= width then s
+      else "${repeat_spaces(width - s.len())}${s}"
+
+def repeat_spaces(n : u64) -> str =
+  let out = std.text.with_capacity(n)
+  let i : u64 = 0
+  while i < n
+    out.push(" ")
+    i += 1
+  out
+
+--- True when `s` contains any terminal hazard other than ASCII tab (`0x09`) or invalid UTF-8.
+def has_non_tab_hazard(s : str) -> bool =
+  let b : [u8] = s
+  let at : u64 = 0
+  while at < b.len
+    let c0 = b[at]
+    if c0 >= 0x20 and c0 < 0x7f then
+      at += 1
+    else if c0 == 0x09 then
+      at += 1
+    else if c0 < 0x80 then
+      return true
+    else
+      let ok = try
+        let dec = std.bytes.decode_utf8_at(b, at)?
+        if is_term_hazard(dec.c) then return true
+        at += dec.len
+        true
+      catch
+        std.Malformed { .. } -> false
+      if not ok then return true
+  false
+
+--- Expands ASCII tabs to 4 spaces over byte slice `s[start..end]`.
+def expand_tabs_range(s : str, start, end : u64) -> str from nothing =
+  let has_tab = false
+  let i = start
+  while i < end
+    if s.byte(i) == 9 then
+      has_tab = true
+      break
+    i += 1
+  if not has_tab then
+    let out = std.text.with_capacity(end - start)
+    out.push(s[start..end])
+    return out
+  let out = std.text.with_capacity((end - start) + 16)
+  let run = start
+  let j = start
+  while j < end
+    if s.byte(j) == 9 then
+      if j > run then out.push(s[run..j])
+      out.push("    ")
+      run = j + 1
+    j += 1
+  if run < end then out.push(s[run..end])
+  out
+
+--- Expands ASCII tabs to 4 spaces (borrowing cleanly with no extra work when none exist).
+pub def expand_tabs(s : str) -> str from nothing =
+  expand_tabs_range(s, 0, s.len())
+
+--- Sanitizes an untrusted single-line label (paths, titles, status messages).
+pub def sanitize_single_line(s : str) -> str =
+  if not has_term_hazard(s) then return s.clone()
+  let buf = std.bytes.Bytes.with_capacity(s.len())
+  push_sanitized(mut buf, s, false)
+  std.bytes.Bytes.into_str_lossy(move buf)
+
+--- Expands tabs to 4 spaces and strips all terminal escapes/controls from a code line.
+pub def sanitize_code_line(s : str) -> str =
+  let expanded = expand_tabs(s)
+  if not has_term_hazard(expanded) then return expanded
+  let buf = std.bytes.Bytes.with_capacity(expanded.len())
+  push_sanitized(mut buf, expanded, false)
+  std.bytes.Bytes.into_str_lossy(move buf)

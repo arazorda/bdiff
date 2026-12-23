@@ -1,0 +1,532 @@
+--- Unit tests for syntax highlighting, themes, and the pure application state machine.
+module pdiff_core.state_tests
+
+import syntax (Lang)
+import pdiff_core.diff_view (build_file_diff)
+import pdiff_core.highlight (Theme, detect_lang, highlight_file_diff, merge_intraline_spans, status_color)
+
+import pdiff_core.model (
+  DiffRow, DiffSession, FileSummary, HunkAnchor, IntralineSpan, LoadedFileDiff, SplitRow, ViewMode,
+)
+
+import pdiff_core.state (
+  AppState, active_hunk_header, apply_loaded_diff, apply_session, current_hunk_index,
+  hunk_count, is_file_cached, max_scroll, selected_summary, total_rows, update,
+)
+
+def span_fg_for(row : DiffRow, needle : str) -> Option u32 =
+  for sp in row.spans
+    if sp.end <= row.text.len() and row.text[sp.start..sp.end] == needle then
+      return .Some(sp.style.fg)
+  .None
+
+def span_bg_for(row : DiffRow, needle : str) -> Option u32 =
+  for sp in row.spans
+    if sp.end <= row.text.len() and row.text[sp.start..sp.end] == needle then
+      return .Some(sp.style.bg)
+  .None
+
+def sample_session() -> DiffSession =
+  DiffSession {
+    title = "Working tree",
+    repo_root = "/repo",
+    target = .WorkingTree,
+    files = [
+      FileSummary { path = "src/main.rs", status = .Modified },
+      FileSummary { path = "src/lib.ts", status = .Added },
+      FileSummary { path = "README.md", status = .Modified },
+    ],
+  }
+
+def make_multi_hunk_diff(path : str, total_body_rows : u64) -> LoadedFileDiff =
+  let rows : Vec DiffRow = []
+  let hunks : Vec HunkAnchor = []
+  hunks.push(HunkAnchor { row_idx = 0, header = "@@ -1,5 +1,5 @@", old_start = 1, new_start = 1 })
+  rows.push(DiffRow.hunk_header("@@ -1,5 +1,5 @@"))
+  let i : u64 = 0
+  while i < total_body_rows
+    if i == 10 then
+      let idx = rows.len()
+      hunks.push(HunkAnchor { row_idx = idx, header = "@@ -20,5 +20,6 @@", old_start = 20, new_start = 20 })
+      rows.push(DiffRow.hunk_header("@@ -20,5 +20,6 @@"))
+    else if i == 25 then
+      let idx = rows.len()
+      hunks.push(HunkAnchor { row_idx = idx, header = "@@ -50,4 +51,5 @@", old_start = 50, new_start = 51 })
+      rows.push(DiffRow.hunk_header("@@ -50,4 +51,5 @@"))
+    rows.push(DiffRow.context(i + 1, i + 1, "let x = ${i};"))
+    i += 1
+  LoadedFileDiff {
+    path = path.clone(),
+    added = 4,
+    deleted = 2,
+    rows,
+    hunks,
+  }
+
+def make_split_diff(path : str) -> LoadedFileDiff =
+  -- 10 unified rows collapsed into 7 split rows (two del+add pairs merge into 2 split pairs)
+  let rows : Vec DiffRow = [
+    DiffRow.hunk_header("@@ -1,4 +1,4 @@"),
+    DiffRow.context(1, 1, "let a = 1;"),
+    DiffRow.deleted(2, "let old_v = 10;"),
+    DiffRow.deleted(3, "let old_w = 20;"),
+    DiffRow.added(2, "let new_v = 11;"),
+    DiffRow.added(3, "let new_w = 21;"),
+    DiffRow.hunk_header("@@ -30,3 +30,3 @@"),
+    DiffRow.context(30, 30, "let tail = 0;"),
+    DiffRow.deleted(31, "let end_a = 1;"),
+    DiffRow.added(31, "let end_b = 2;"),
+  ]
+  let split_rows : Vec SplitRow = [
+    .Full { row_idx = 0 },
+    .Pair { left = .Some(1), right = .Some(1) },
+    .Pair { left = .Some(2), right = .Some(4) },
+    .Pair { left = .Some(3), right = .Some(5) },
+    .Full { row_idx = 6 },
+    .Pair { left = .Some(7), right = .Some(7) },
+    .Pair { left = .Some(8), right = .Some(9) },
+  ]
+  let hunks : Vec HunkAnchor = [
+    HunkAnchor { row_idx = 0, split_row_idx = 0, header = "@@ -1,4 +1,4 @@", old_start = 1, new_start = 1 },
+    HunkAnchor { row_idx = 6, split_row_idx = 4, header = "@@ -30,3 +30,3 @@", old_start = 30, new_start = 30 },
+  ]
+  LoadedFileDiff {
+    path = path.clone(),
+    added = 3,
+    deleted = 3,
+    rows,
+    split_rows,
+    hunks,
+  }
+
+test "detect_lang maps common extensions and filenames" =
+  assert detect_lang("core/src/model.mbl") == Lang.Blood
+  assert detect_lang("pkg/syntax/syntax.blood") == Lang.Blood
+  assert detect_lang("src/main.RS") == Lang.Rust
+  assert detect_lang("web/App.tsx") == Lang.WebScript
+  assert detect_lang("web/index.ts") == Lang.WebScript
+  assert detect_lang("web/entry.mjs") == Lang.WebScript
+  assert detect_lang("web/legacy.cjs") == Lang.WebScript
+  assert detect_lang("web/Widget.jsx") == Lang.WebScript
+  assert detect_lang("scripts/run.py") == Lang.Python
+  assert detect_lang("scripts/build.sh") == Lang.Shell
+  assert detect_lang("home/.zshrc") == Lang.Shell
+  assert detect_lang("config/settings.json") == Lang.Json
+  assert detect_lang("include/engine.hpp") == Lang.C
+  assert detect_lang("src/kernel.c") == Lang.C
+  assert detect_lang("db/schema.sql") == Lang.Sql
+  assert detect_lang("changes.patch") == Lang.Diff
+  assert detect_lang("changes.diff") == Lang.Diff
+  assert detect_lang("notes/README.md") == Lang.Plain
+  assert detect_lang("Makefile") == Lang.Plain
+
+test "highlight_file_diff keeps old and new multiline comment states independent" =
+  let theme = Theme.pierre_dark()
+  let loaded = LoadedFileDiff {
+    path = "src/example.rs",
+    added = 2,
+    deleted = 2,
+    rows = [
+      DiffRow.hunk_header("@@ -1,4 +1,4 @@"),
+      DiffRow.deleted(1, "/* old block comment"),
+      DiffRow.added(1, "let fresh = 42;"),
+      DiffRow.deleted(2, "still old comment */"),
+      DiffRow.added(2, "let next = \"ok\";"),
+      DiffRow.context(3, 3, "let shared = 7;"),
+    ],
+    hunks = [HunkAnchor { row_idx = 0, header = "@@ -1,4 +1,4 @@", old_start = 1, new_start = 1 }],
+  }
+  highlight_file_diff(mut loaded, theme)
+  -- Hunk header gets hunk_fg and bold
+  assert loaded.rows[0].spans.len() == 1
+  assert loaded.rows[0].spans[0].style.fg == theme.hunk_fg
+  assert loaded.rows[0].spans[0].style.bold
+  -- Deleted row 1 opens a block comment on old_lex only
+  assert span_fg_for(loaded.rows[1], "/* old block comment") == .Some(theme.comment)
+  -- Added row 2 must NOT be polluted by the deleted block comment
+  assert span_fg_for(loaded.rows[2], "let") == .Some(theme.keyword)
+  assert span_fg_for(loaded.rows[2], "42") == .Some(theme.number)
+  -- Deleted row 3 continues and closes the old block comment
+  assert span_fg_for(loaded.rows[3], "still old comment */") == .Some(theme.comment)
+  -- Added row 4 highlights as normal Rust code
+  assert span_fg_for(loaded.rows[4], "let") == .Some(theme.keyword)
+  assert span_fg_for(loaded.rows[4], "\"ok\"") == .Some(theme.string_lit)
+  -- Context row 5 has both lexers back in Normal state and leaves span bg unset (0)
+  assert span_fg_for(loaded.rows[5], "let") == .Some(theme.keyword)
+  assert span_fg_for(loaded.rows[5], "7") == .Some(theme.number)
+  for sp in loaded.rows[5].spans
+    assert sp.style.bg == 0
+
+test "highlight_file_diff isolates multiline strings across added and deleted lines" =
+  let theme = Theme.pierre_dark()
+  let loaded = LoadedFileDiff {
+    path = "app.py",
+    rows = [
+      DiffRow.hunk_header("@@ -1,3 +1,3 @@"),
+      DiffRow.added(1, "doc = \"\"\"open string"),
+      DiffRow.deleted(1, "def old_fn():"),
+      DiffRow.added(2, "still inside triple quote\"\"\""),
+      DiffRow.context(2, 3, "x = 99"),
+      DiffRow.notice("Binary files differ"),
+    ],
+  }
+  highlight_file_diff(mut loaded, theme)
+  -- Deleted Python line stays normal code even though added line opened a triple-quoted string
+  assert span_fg_for(loaded.rows[2], "def") == .Some(theme.keyword)
+  assert span_fg_for(loaded.rows[2], "old_fn") == .Some(theme.func)
+  -- Second added line is still inside the new-side triple-quoted string
+  assert span_fg_for(loaded.rows[3], "still inside triple quote\"\"\"") == .Some(theme.string_lit)
+  -- Context after both closed is normal code
+  assert span_fg_for(loaded.rows[4], "99") == .Some(theme.number)
+  -- Notice row gets notice_fg and italic/dim
+  assert loaded.rows[5].spans.len() == 1
+  assert loaded.rows[5].spans[0].style.fg == theme.notice_fg
+  assert loaded.rows[5].spans[0].style.italic
+  assert status_color(.Added, theme) == theme.status_added
+  assert status_color(.Conflicted, theme) == theme.status_conflict
+
+test "highlight_file_diff merges intraline word_bg while preserving syntax fg" =
+  let theme = Theme.pierre_dark()
+  -- "let old_count = 10;" -> bytes 4..7 ("old") split inside variable token "old_count" (4..13)
+  let del_row = DiffRow {
+    kind = .Deleted,
+    old_line = .Some(1),
+    text = "let old_count = 10;",
+    intraline = [IntralineSpan { start = 4, end = 7 }, IntralineSpan { start = 16, end = 18 }],
+  }
+  -- "let new_count = 42;" -> bytes 4..18 ("new_count = 42") span variable + space + op + space + number
+  let add_row = DiffRow {
+    kind = .Added,
+    new_line = .Some(1),
+    text = "let new_count = 42;",
+    intraline = [IntralineSpan { start = 4, end = 18 }],
+  }
+  let loaded = LoadedFileDiff {
+    path = "src/calc.rs",
+    rows = [del_row, add_row],
+  }
+  highlight_file_diff(mut loaded, theme)
+  -- Deleted row: "let" untouched (bg 0), "old" gets del_word_bg + variable fg, "_count" gets bg 0 + variable fg
+  assert span_fg_for(loaded.rows[0], "let") == .Some(theme.keyword)
+  assert span_bg_for(loaded.rows[0], "let") == .Some(0)
+  assert span_fg_for(loaded.rows[0], "old") == .Some(theme.variable)
+  assert span_bg_for(loaded.rows[0], "old") == .Some(theme.del_word_bg)
+  assert span_fg_for(loaded.rows[0], "_count") == .Some(theme.variable)
+  assert span_bg_for(loaded.rows[0], "_count") == .Some(0)
+  assert span_fg_for(loaded.rows[0], "10") == .Some(theme.number)
+  assert span_bg_for(loaded.rows[0], "10") == .Some(theme.del_word_bg)
+  -- Added row: each token inside [4, 18) keeps its own syntax fg AND gets add_word_bg
+  assert span_fg_for(loaded.rows[1], "let") == .Some(theme.keyword)
+  assert span_bg_for(loaded.rows[1], "let") == .Some(0)
+  assert span_fg_for(loaded.rows[1], "new_count") == .Some(theme.variable)
+  assert span_bg_for(loaded.rows[1], "new_count") == .Some(theme.add_word_bg)
+  assert span_fg_for(loaded.rows[1], "=") == .Some(theme.operator)
+  assert span_bg_for(loaded.rows[1], "=") == .Some(theme.add_word_bg)
+  assert span_fg_for(loaded.rows[1], "42") == .Some(theme.number)
+  assert span_bg_for(loaded.rows[1], "42") == .Some(theme.add_word_bg)
+  assert span_bg_for(loaded.rows[1], ";") == .Some(0)
+  -- Plain fallback when syntax spans are empty still emits plain fg + word_bg
+  let plain_merged = merge_intraline_spans([], [IntralineSpan { start = 2, end = 5 }], 8, theme.add_word_bg, theme.plain)
+  assert plain_merged.len() == 3
+  assert plain_merged[0].start == 0 and plain_merged[0].end == 2 and plain_merged[0].style.bg == 0
+  assert plain_merged[1].start == 2 and plain_merged[1].end == 5 and plain_merged[1].style.bg == theme.add_word_bg and plain_merged[1].style.fg == theme.plain
+  assert plain_merged[2].start == 5 and plain_merged[2].end == 8 and plain_merged[2].style.bg == 0
+
+test "state scrolling, paging, viewport clamping, and jump top/bottom" =
+  let s = AppState.new(sample_session())
+  assert update(mut s, .SetViewport { rows = 10, cols = 80 }) == .None
+  apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 30))
+  -- 30 body rows + 3 hunk header rows = 33 rows
+  assert total_rows(s) == 33
+  assert max_scroll(s) == 23
+  assert s.session.files[0].added == 4
+  assert s.session.files[0].deleted == 2
+
+  assert update(mut s, .ScrollBy { delta = 5 }) == .None
+  assert s.scroll_y == 5
+  assert update(mut s, .ScrollBy { delta = -10 }) == .None
+  assert s.scroll_y == 0
+  assert update(mut s, .PageDown) == .None
+  assert s.scroll_y == 5
+  assert update(mut s, .PageUp) == .None
+  assert s.scroll_y == 0
+  assert update(mut s, .JumpBottom) == .None
+  assert s.scroll_y == 23
+  assert update(mut s, .ScrollBy { delta = 100 }) == .None
+  assert s.scroll_y == 23
+  assert update(mut s, .JumpTop) == .None
+  assert s.scroll_y == 0
+
+test "state hunk navigation moves cleanly between hunk anchors and clamps" =
+  let s = AppState.new(sample_session())
+  assert update(mut s, .SetViewport { rows = 10, cols = 80 }) == .None
+  apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 30))
+  assert hunk_count(s) == 3
+  assert current_hunk_index(s) == .Some(0)
+  assert active_hunk_header(s) == .Some("@@ -1,5 +1,5 @@")
+
+  -- Hunk anchors are at row 0, row 11, and row 27
+  assert update(mut s, .NextHunk) == .None
+  assert s.scroll_y == 11
+  assert current_hunk_index(s) == .Some(1)
+  assert active_hunk_header(s) == .Some("@@ -20,5 +20,6 @@")
+
+  assert update(mut s, .NextHunk) == .None
+  assert s.scroll_y == 27
+  assert current_hunk_index(s) == .Some(2)
+
+  -- At last hunk: NextHunk clamps rather than overflowing
+  assert update(mut s, .NextHunk) == .None
+  assert s.scroll_y == 27
+  assert current_hunk_index(s) == .Some(2)
+
+  -- Scrolling down from a hunk past normal max_scroll does not jump backwards
+  assert update(mut s, .ScrollBy { delta = 1 }) == .None
+  assert s.scroll_y == 27
+
+  -- PrevHunk walks cleanly back through anchors
+  assert update(mut s, .PrevHunk) == .None
+  assert s.scroll_y == 11
+  assert current_hunk_index(s) == .Some(1)
+
+  assert update(mut s, .PrevHunk) == .None
+  assert s.scroll_y == 0
+  assert current_hunk_index(s) == .Some(0)
+
+  -- At first hunk: PrevHunk stays at 0
+  assert update(mut s, .PrevHunk) == .None
+  assert s.scroll_y == 0
+
+test "state split mode uses split_rows, split hunk anchors, and maps scroll on toggle" =
+  let s = AppState.new(sample_session())
+  assert update(mut s, .SetViewport { rows = 3, cols = 120 }) == .None
+  apply_loaded_diff(mut s, 0, make_split_diff("src/main.rs"))
+  assert s.view_mode == ViewMode.Unified
+  assert total_rows(s) == 10
+  assert max_scroll(s) == 7
+
+  -- Jump to hunk 1 (unified row 6) and toggle to Split -> maps to split row 4
+  assert update(mut s, .NextHunk) == .None
+  assert s.scroll_y == 6
+  assert current_hunk_index(s) == .Some(1)
+  assert active_hunk_header(s) == .Some("@@ -30,3 +30,3 @@")
+
+  assert update(mut s, .ToggleViewMode) == .None
+  assert s.view_mode == ViewMode.Split
+  assert total_rows(s) == 7
+  assert max_scroll(s) == 4
+  assert s.scroll_y == 4
+  assert current_hunk_index(s) == .Some(1)
+
+  -- PrevHunk in Split mode lands on split_row_idx = 0
+  assert update(mut s, .PrevHunk) == .None
+  assert s.scroll_y == 0
+  assert current_hunk_index(s) == .Some(0)
+
+  -- NextHunk in Split mode lands on split_row_idx = 4
+  assert update(mut s, .NextHunk) == .None
+  assert s.scroll_y == 4
+  assert current_hunk_index(s) == .Some(1)
+
+  -- Toggle back to Unified -> maps split row 4 back to unified row 6
+  assert update(mut s, .SetViewMode { mode = .Unified }) == .None
+  assert s.view_mode == ViewMode.Unified
+  assert s.scroll_y == 6
+
+test "state wrap toggle and horizontal scroll behavior" =
+  let s = AppState.new(sample_session())
+  apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 12))
+  assert not s.wrap_lines
+  assert s.scroll_x == 0
+
+  assert update(mut s, .ScrollX { delta = 4 }) == .None
+  assert s.scroll_x == 4
+  assert update(mut s, .ScrollX { delta = 8 }) == .None
+  assert s.scroll_x == 12
+  assert update(mut s, .ScrollX { delta = -5 }) == .None
+  assert s.scroll_x == 7
+  assert update(mut s, .ScrollX { delta = -50 }) == .None
+  assert s.scroll_x == 0
+
+  assert update(mut s, .ScrollX { delta = 10 }) == .None
+  assert s.scroll_x == 10
+  assert update(mut s, .ScrollXReset) == .None
+  assert s.scroll_x == 0
+
+  -- ToggleWrap resets scroll_x and disables horizontal scrolling
+  assert update(mut s, .ScrollX { delta = 6 }) == .None
+  assert update(mut s, .ToggleWrap) == .None
+  assert s.wrap_lines
+  assert s.scroll_x == 0
+  assert update(mut s, .ScrollX { delta = 4 }) == .None
+  assert s.scroll_x == 0
+
+  -- Turning wrap off re-enables ScrollX; switching files resets scroll_x
+  assert update(mut s, .SetWrap { wrap = false }) == .None
+  assert update(mut s, .ScrollX { delta = 8 }) == .None
+  assert s.scroll_x == 8
+  assert update(mut s, .NextFile) == .LoadFile { idx = 1 }
+  assert s.scroll_x == 0
+
+test "state soft-wrap unlocks scrolling to last logical row and re-clamps when disabled" =
+  let s = AppState.new(sample_session())
+  -- 14 logical rows inside a 24-row viewport: unwrapped max_scroll is 0
+  assert update(mut s, .SetViewport { rows = 24, cols = 60 }) == .None
+  apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 12))
+  assert total_rows(s) == 14
+  assert max_scroll(s) == 0
+  assert update(mut s, .JumpBottom) == .None
+  assert s.scroll_y == 0
+
+  -- With soft-wrap enabled, logical rows may wrap beyond viewport height so max_scroll reaches total - 1
+  assert update(mut s, .ToggleWrap) == .None
+  assert s.wrap_lines
+  assert max_scroll(s) == 13
+  assert update(mut s, .ScrollBy { delta = 5 }) == .None
+  assert s.scroll_y == 5
+  assert update(mut s, .JumpBottom) == .None
+  assert s.scroll_y == 13
+
+  -- Turning wrap back off re-clamps scroll_y to unwrapped max_scroll
+  assert update(mut s, .ToggleWrap) == .None
+  assert not s.wrap_lines
+  assert max_scroll(s) == 0
+  assert s.scroll_y == 0
+
+  -- Same behavior via SetWrap
+  assert update(mut s, .SetWrap { wrap = true }) == .None
+  assert update(mut s, .JumpBottom) == .None
+  assert s.scroll_y == 13
+  assert update(mut s, .SetWrap { wrap = false }) == .None
+  assert s.scroll_y == 0
+
+test "state file switching uses cache on revisit and requests LoadFile on miss" =
+  let s = AppState.new(sample_session())
+  assert update(mut s, .SetViewport { rows = 5, cols = 80 }) == .None
+  assert not is_file_cached(s, 0)
+  apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 12))
+  assert is_file_cached(s, 0)
+  assert not is_file_cached(s, 1)
+  assert update(mut s, .ScrollBy { delta = 3 }) == .None
+  assert s.scroll_y == 3
+
+  -- Switching to uncached file 1 returns LoadFile and resets scroll
+  assert update(mut s, .NextFile) == .LoadFile { idx = 1 }
+  assert s.selected_file == 1
+  assert s.sidebar_cursor == 1
+  assert s.scroll_y == 0
+  assert s.active_diff is .None
+
+  -- Loading file 1 caches and activates it
+  apply_loaded_diff(mut s, 1, make_multi_hunk_diff("src/lib.ts", 6))
+  assert is_file_cached(s, 1)
+  assert s.active_diff is .Some(_)
+
+  -- Revisiting cached file 0 is instant (Effect.None) with active_diff populated
+  assert update(mut s, .PrevFile) == .None
+  assert s.selected_file == 0
+  assert s.active_diff is .Some(_)
+  assert selected_summary(s).map(\(move f) -> f.path) == .Some("src/main.rs")
+
+  -- Clamps at start and end of file list
+  assert update(mut s, .PrevFile) == .None
+  assert s.selected_file == 0
+  assert update(mut s, .SelectFile { idx = 2 }) == .LoadFile { idx = 2 }
+  assert update(mut s, .NextFile) == .None
+  assert s.selected_file == 2
+
+test "state sidebar focus, cursor, toggle, reload, and quit" =
+  let s = AppState.new(sample_session())
+  assert s.sidebar_open
+  assert s.focus == .Diff
+
+  assert update(mut s, .ToggleFocus) == .None
+  assert s.focus == .Sidebar
+
+  assert update(mut s, .SidebarDown) == .None
+  assert s.sidebar_cursor == 1
+  assert update(mut s, .SidebarDown) == .None
+  assert s.sidebar_cursor == 2
+  assert update(mut s, .SidebarDown) == .None
+  assert s.sidebar_cursor == 2
+  assert update(mut s, .SidebarUp) == .None
+  assert s.sidebar_cursor == 1
+
+  -- Opening file from sidebar switches focus back to Diff and requests load
+  assert update(mut s, .SidebarOpen) == .LoadFile { idx = 1 }
+  assert s.selected_file == 1
+  assert s.focus == .Diff
+
+  -- Closing sidebar while focused on Sidebar returns focus to Diff
+  assert update(mut s, .ToggleFocus) == .None
+  assert s.focus == .Sidebar
+  assert update(mut s, .ToggleSidebar) == .None
+  assert not s.sidebar_open
+  assert s.focus == .Diff
+
+  -- Reload and Quit return their matching effects
+  assert update(mut s, .Reload) == .Reload
+  assert update(mut s, .Quit) == .Quit
+
+  -- apply_session keeps the previously selected path when present in the refreshed session
+  let refreshed = DiffSession {
+    title = "Working tree",
+    repo_root = "/repo",
+    target = .WorkingTree,
+    files = [
+      FileSummary { path = "README.md", status = .Modified },
+      FileSummary { path = "src/lib.ts", status = .Added },
+    ],
+  }
+  assert apply_session(mut s, move refreshed) == .LoadFile { idx = 1 }
+  assert s.selected_file == 1
+  assert not is_file_cached(s, 1)
+
+test "state ExpandGap, ExpandNearestGap, and ExpandAllGaps rebuild and re-highlight" =
+  let old_buf = std.bytes.Bytes.new()
+  let new_buf = std.bytes.Bytes.new()
+  let i : u64 = 1
+  while i <= 60
+    old_buf.push_str("let line_${i} = ${i};\n")
+    if i == 15 then
+      new_buf.push_str("let line_${i} = ${i + 100};\n")
+    else if i == 45 then
+      new_buf.push_str("let line_${i} = ${i + 200};\n")
+    else
+      new_buf.push_str("let line_${i} = ${i};\n")
+    i += 1
+  let loaded = build_file_diff("src/big.rs", old_buf.view_of(), new_buf.view_of(), 2)
+  assert loaded.gaps.len() >= 2
+
+  let s = AppState.new(sample_session())
+  apply_loaded_diff(mut s, 0, move loaded)
+  let initial_rows = total_rows(s)
+
+  -- Expand gap 0 via ExpandGap
+  assert update(mut s, .ExpandGap { gap_idx = 0 }) == .None
+  let after_gap0 = total_rows(s)
+  assert after_gap0 > initial_rows
+
+  -- Verify newly expanded context rows are syntax highlighted (non-empty spans)
+  case s.active_diff of
+    .Some(d) ->
+      assert d.rows.len() > 2
+      assert not d.rows[1].spans.is_empty()
+    .None -> assert false
+
+  -- Expand nearest remaining gap via ExpandNearestGap
+  assert update(mut s, .ExpandNearestGap) == .None
+  let after_nearest = total_rows(s)
+  assert after_nearest > after_gap0
+
+  -- ExpandAllGaps reveals every remaining hidden line in the file
+  assert update(mut s, .ExpandAllGaps) == .None
+  let after_all = total_rows(s)
+  assert after_all >= 60
+  case s.active_diff of
+    .Some(d) ->
+      let hidden : u64 = 0
+      for g in d.gaps
+        hidden += g.hidden_lines()
+      assert hidden == 0
+    .None -> assert false

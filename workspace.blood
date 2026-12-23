@@ -1,0 +1,6 @@
+Workspace {
+    members: ["core", "tui"]
+    grants: [
+        Grant { via: ["git", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

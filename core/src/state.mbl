@@ -1,0 +1,549 @@
+--- Pure, renderer-agnostic application state machine for `pdiff`.
+module pdiff_core.state
+
+import pdiff_core.diff_view (EXPAND_STEP, expand_all_gaps, expand_gap)
+import pdiff_core.highlight (Theme, highlight_file_diff)
+import pdiff_core.model (DiffSession, FileSummary, HunkAnchor, LoadedFileDiff, ViewMode)
+
+--- Which pane currently receives keyboard navigation.
+pub data FocusPane
+  = Sidebar
+  | Diff
+  deriving Copy, Eq, Show
+
+--- Pure user/UI actions processed by `update`.
+pub data Action
+  = ScrollBy { delta : i64 }
+  | PageDown
+  | PageUp
+  | JumpTop
+  | JumpBottom
+  | NextHunk
+  | PrevHunk
+  | NextFile
+  | PrevFile
+  | SelectFile { idx : u64 }
+  | SidebarUp
+  | SidebarDown
+  | SidebarOpen
+  | ToggleSidebar
+  | ToggleFocus
+  | ToggleViewMode
+  | SetViewMode { mode : ViewMode }
+  | ToggleWrap
+  | SetWrap { wrap : bool }
+  | ScrollX { delta : i64 }
+  | ScrollXReset
+  | ExpandGap { gap_idx : u64 }
+  | ExpandNearestGap
+  | ExpandAllGaps
+  | SetViewport { rows : u64, cols : u64 }
+  | Reload
+  | Quit
+  deriving Copy, Eq, Show
+
+--- Side effects requested by `update` for the shell/runtime to perform.
+pub data Effect
+  = None
+  | LoadFile { idx : u64 }
+  | Reload
+  | Quit
+  deriving Copy, Eq, Show
+
+--- Full UI-independent application state.
+pub record AppState
+  pub session : DiffSession
+  pub theme : Theme
+  pub selected_file : u64 = 0
+  pub sidebar_cursor : u64 = 0
+  pub sidebar_open : bool = true
+  pub focus : FocusPane = .Diff
+  pub view_mode : ViewMode = .Unified
+  pub wrap_lines : bool = false
+  pub active_diff : Option LoadedFileDiff = .None
+  pub scroll_y : u64 = 0
+  pub scroll_x : u64 = 0
+  pub viewport_rows : u64 = 24
+  pub viewport_cols : u64 = 80
+  pub status_msg : str = ""
+  cache : Vec (Option LoadedFileDiff) = []
+
+--- Constructs initial `AppState` for `session` using `Theme.pierre_dark()`.
+pub def AppState.new(move session : DiffSession) -> AppState =
+  AppState.with_theme(move session, Theme.pierre_dark())
+
+--- Constructs initial `AppState` for `session` with a custom `theme`.
+pub def AppState.with_theme(move session : DiffSession, move theme : Theme) -> AppState =
+  let cache = empty_cache(session.files.len())
+  AppState { session, theme, cache }
+
+--- Replaces `s.session` (e.g. after `Effect.Reload`), preserving UI layout and trying to keep
+--- the same file path selected. Returns `.LoadFile` if the new session has files to display.
+pub def apply_session(mut s : AppState, move session : DiffSession) -> Effect =
+  let prev_path = current_path(s)
+  let next_idx = find_path_index(session.files, prev_path)
+  s.cache = empty_cache(session.files.len())
+  s.session = move session
+  s.active_diff = .None
+  s.scroll_y = 0
+  s.scroll_x = 0
+  s.status_msg = ""
+  if s.session.files.is_empty() then
+    s.selected_file = 0
+    s.sidebar_cursor = 0
+    .None
+  else
+    s.selected_file = next_idx
+    s.sidebar_cursor = next_idx
+    .LoadFile { idx = next_idx }
+
+--- Highlights `loaded`, caches it at `idx`, syncs summary counts, and installs it if selected.
+pub def apply_loaded_diff(mut s : AppState, idx : u64, move loaded : LoadedFileDiff) =
+  highlight_file_diff(mut loaded, s.theme)
+  if idx < s.session.files.len() then
+    s.session.files[idx].added = loaded.added
+    s.session.files[idx].deleted = loaded.deleted
+    s.session.files[idx].is_binary = loaded.is_binary
+  ensure_cache_slot(mut s.cache, idx)
+  s.cache[idx] = .Some(loaded.clone())
+  if idx == s.selected_file then
+    s.active_diff = .Some(move loaded)
+    s.status_msg = ""
+    clamp_scroll_in_bounds(mut s)
+
+--- Pure state transition function returning the next `Effect` to execute.
+pub def update(mut s : AppState, action : Action) -> Effect =
+  case action of
+    .ScrollBy { delta } ->
+      scroll_by(mut s, delta)
+      .None
+    .PageDown ->
+      scroll_down(mut s, page_step(s))
+      .None
+    .PageUp ->
+      scroll_up(mut s, page_step(s))
+      .None
+    .JumpTop ->
+      s.scroll_y = 0
+      .None
+    .JumpBottom ->
+      s.scroll_y = max_scroll(s)
+      .None
+    .NextHunk ->
+      jump_next_hunk(mut s)
+      .None
+    .PrevHunk ->
+      jump_prev_hunk(mut s)
+      .None
+    .NextFile ->
+      let n = s.session.files.len()
+      if n > 0 and s.selected_file + 1 < n then select_file_at(mut s, s.selected_file + 1)
+      else .None
+    .PrevFile ->
+      if s.session.files.len() > 0 and s.selected_file > 0 then select_file_at(mut s, s.selected_file - 1)
+      else .None
+    .SelectFile { idx } -> select_file_at(mut s, idx)
+    .SidebarUp ->
+      if s.sidebar_cursor > 0 then s.sidebar_cursor -= 1
+      .None
+    .SidebarDown ->
+      let n = s.session.files.len()
+      if n > 0 and s.sidebar_cursor + 1 < n then s.sidebar_cursor += 1
+      .None
+    .SidebarOpen ->
+      let eff = select_file_at(mut s, s.sidebar_cursor)
+      s.focus = .Diff
+      eff
+    .ToggleSidebar ->
+      s.sidebar_open = not s.sidebar_open
+      if not s.sidebar_open and s.focus == .Sidebar then s.focus = .Diff
+      .None
+    .ToggleFocus ->
+      if s.sidebar_open then
+        s.focus = case s.focus of
+          .Sidebar -> .Diff
+          .Diff    -> .Sidebar
+      else s.focus = .Diff
+      .None
+    .ToggleViewMode ->
+      let next = case s.view_mode of
+        .Unified -> ViewMode.Split
+        .Split   -> ViewMode.Unified
+      set_view_mode(mut s, next)
+      .None
+    .SetViewMode { mode } ->
+      set_view_mode(mut s, mode)
+      .None
+    .ToggleWrap ->
+      s.wrap_lines = not s.wrap_lines
+      s.scroll_x = 0
+      if not s.wrap_lines then
+        let limit = max_scroll(s)
+        if s.scroll_y > limit then s.scroll_y = limit
+      .None
+    .SetWrap { wrap } ->
+      s.wrap_lines = wrap
+      if wrap then s.scroll_x = 0
+      else
+        let limit = max_scroll(s)
+        if s.scroll_y > limit then s.scroll_y = limit
+      .None
+    .ScrollX { delta } ->
+      scroll_x_by(mut s, delta)
+      .None
+    .ScrollXReset ->
+      s.scroll_x = 0
+      .None
+    .ExpandGap { gap_idx } ->
+      expand_active_gap(mut s, gap_idx)
+      .None
+    .ExpandNearestGap ->
+      expand_nearest_gap(mut s)
+      .None
+    .ExpandAllGaps ->
+      expand_all_active_gaps(mut s)
+      .None
+    .SetViewport { rows, cols } ->
+      s.viewport_rows = if rows > 0 then rows else 1
+      s.viewport_cols = if cols > 0 then cols else 1
+      clamp_scroll_in_bounds(mut s)
+      .None
+    .Reload -> .Reload
+    .Quit   -> .Quit
+
+--- Total rendered rows in the currently active file diff (`0` if none loaded).
+--- Uses `split_rows.len()` in `.Split` mode (when present) and `rows.len()` in `.Unified` mode.
+pub def total_rows(s : AppState) -> u64 =
+  case s.active_diff of
+    .None -> 0
+    .Some(d) ->
+      case s.view_mode of
+        .Unified -> d.rows.len()
+        .Split ->
+          if not d.split_rows.is_empty() then d.split_rows.len()
+          else d.rows.len()
+
+--- Maximum normal scroll offset.
+--- In unwrapped mode, aligns the last row with the bottom of the viewport (`total - viewport_rows`).
+--- In soft-wrap mode, logical rows may span multiple visual lines, so allows scrolling down to `total - 1`.
+pub def max_scroll(s : AppState) -> u64 =
+  let total = total_rows(s)
+  if s.wrap_lines then
+    if total > 0 then total - 1 else 0
+  else if total > s.viewport_rows then total - s.viewport_rows
+  else 0
+
+--- Number of hunk anchors in the currently active file diff.
+pub def hunk_count(s : AppState) -> u64 =
+  case s.active_diff of
+    .Some(d) -> d.hunks.len()
+    .None    -> 0
+
+--- Zero-based index of the hunk at or immediately preceding `s.scroll_y`, if any hunks exist.
+pub def current_hunk_index(s : AppState) -> Option u64 =
+  case s.active_diff of
+    .None -> .None
+    .Some(d) ->
+      if d.hunks.is_empty() then .None
+      else
+        let best : u64 = 0
+        let i : u64 = 0
+        while i < d.hunks.len()
+          if hunk_row_idx(d.hunks[i], s.view_mode) <= s.scroll_y then best = i
+          i += 1
+        .Some(best)
+
+--- Header text (`@@ ... @@`) of the active hunk at `s.scroll_y` for the sticky hunk bar.
+pub def active_hunk_header(s : AppState) -> Option str =
+  case s.active_diff of
+    .None -> .None
+    .Some(d) ->
+      case current_hunk_index(s) of
+        .None -> .None
+        .Some(idx) ->
+          if idx < d.hunks.len() then .Some(d.hunks[idx].header.clone())
+          else .None
+
+--- Returns a copy of the currently selected `FileSummary`, if `session.files` is non-empty.
+pub def selected_summary(s : AppState) -> Option FileSummary =
+  if s.selected_file < s.session.files.len() then .Some(s.session.files[s.selected_file].clone())
+  else .None
+
+--- True when the diff for file index `idx` is already present in the in-memory cache.
+pub def is_file_cached(s : AppState, idx : u64) -> bool =
+  idx < s.cache.len() and (s.cache[idx] is .Some(_))
+
+def hunk_row_idx(h : HunkAnchor, mode : ViewMode) -> u64 =
+  case mode of
+    .Unified -> h.row_idx
+    .Split   -> h.split_row_idx
+
+def empty_cache(n : u64) -> Vec (Option LoadedFileDiff) =
+  let out : Vec (Option LoadedFileDiff) = Vec.with_capacity @(Option LoadedFileDiff)(n)
+  let i : u64 = 0
+  while i < n
+    out.push(.None)
+    i += 1
+  out
+
+def ensure_cache_slot(mut cache : Vec (Option LoadedFileDiff), idx : u64) =
+  if idx >= cache.len() then
+    cache.reserve(idx + 1 - cache.len())
+    while cache.len() <= idx
+      cache.push(.None)
+
+def current_path(s : AppState) -> Option str =
+  if s.selected_file < s.session.files.len() then .Some(s.session.files[s.selected_file].path.clone())
+  else .None
+
+def find_path_index(files : Vec FileSummary, target : Option str) -> u64 =
+  case target of
+    .None -> 0
+    .Some(p) ->
+      let i : u64 = 0
+      while i < files.len()
+        if files[i].path == p then return i
+        i += 1
+      0
+
+def page_step(s : AppState) -> u64 =
+  let half = s.viewport_rows / 2
+  if half > 0 then half else 1
+
+def scroll_by(mut s : AppState, delta : i64) =
+  if delta > 0 then scroll_down(mut s, delta.to_u64())
+  else if delta < 0 then
+    let mag : u64 = if delta < -1_000_000_000 then 1_000_000_000 else (-delta).to_u64()
+    scroll_up(mut s, mag)
+
+def scroll_down(mut s : AppState, step : u64) =
+  let normal_max = max_scroll(s)
+  let limit = if s.scroll_y > normal_max then s.scroll_y else normal_max
+  let remaining = limit - s.scroll_y
+  if step >= remaining then s.scroll_y = limit else s.scroll_y += step
+
+def scroll_up(mut s : AppState, step : u64) =
+  if step >= s.scroll_y then s.scroll_y = 0 else s.scroll_y -= step
+
+def scroll_x_by(mut s : AppState, delta : i64) =
+  if s.wrap_lines then return
+  if delta > 0 then
+    let step : u64 = delta.to_u64()
+    let cap : u64 = 1_000_000
+    let remaining = if s.scroll_x < cap then cap - s.scroll_x else 0
+    if step >= remaining then s.scroll_x = cap else s.scroll_x += step
+  else if delta < 0 then
+    let mag : u64 = if delta < -1_000_000_000 then 1_000_000_000 else (-delta).to_u64()
+    if mag >= s.scroll_x then s.scroll_x = 0 else s.scroll_x -= mag
+
+def clamp_scroll_in_bounds(mut s : AppState) =
+  let total = total_rows(s)
+  if total == 0 then s.scroll_y = 0
+  else if s.scroll_y >= total then s.scroll_y = total - 1
+
+def set_view_mode(mut s : AppState, next : ViewMode) =
+  if s.view_mode == next then return
+  let mapped = map_scroll_for_mode(s, next)
+  s.view_mode = next
+  let limit = max_scroll(s)
+  s.scroll_y = if mapped > limit then limit else mapped
+
+def map_scroll_for_mode(s : AppState, next : ViewMode) -> u64 =
+  case s.active_diff of
+    .None -> 0
+    .Some(d) ->
+      if d.split_rows.is_empty() then s.scroll_y
+      else
+        case next of
+          .Split ->
+            let target = s.scroll_y
+            let i : u64 = 0
+            while i < d.split_rows.len()
+              case d.split_rows[i] of
+                .Full { row_idx } ->
+                  if row_idx == target then return i
+                .Pair { left, right } ->
+                  if left == .Some(target) or right == .Some(target) then return i
+              i += 1
+            s.scroll_y
+          .Unified ->
+            if s.scroll_y < d.split_rows.len() then
+              case d.split_rows[s.scroll_y] of
+                .Full { row_idx } -> row_idx
+                .Pair { left, right } ->
+                  case left of
+                    .Some(li) -> li
+                    .None ->
+                      case right of
+                        .Some(ri) -> ri
+                        .None     -> 0
+            else s.scroll_y
+
+def jump_next_hunk(mut s : AppState) =
+  case s.active_diff of
+    .None -> ()
+    .Some(d) ->
+      for h in d.hunks
+        let pos = hunk_row_idx(h, s.view_mode)
+        if pos > s.scroll_y then
+          s.scroll_y = pos
+          return
+
+def jump_prev_hunk(mut s : AppState) =
+  case s.active_diff of
+    .None -> ()
+    .Some(d) ->
+      let found = false
+      let target : u64 = 0
+      for h in d.hunks
+        let pos = hunk_row_idx(h, s.view_mode)
+        if pos < s.scroll_y then
+          found = true
+          target = pos
+      if found then s.scroll_y = target
+
+def abs_diff(a, b : u64) -> u64 =
+  if a >= b then a - b else b - a
+
+def find_gap_display_row(s : AppState, gap_idx : u64) -> Option u64 =
+  case s.active_diff of
+    .None -> .None
+    .Some(d) ->
+      case s.view_mode of
+        .Unified ->
+          let i : u64 = 0
+          while i < d.rows.len()
+            if d.rows[i].gap_idx == .Some(gap_idx) then return .Some(i)
+            i += 1
+          .None
+        .Split ->
+          if d.split_rows.is_empty() then
+            let i : u64 = 0
+            while i < d.rows.len()
+              if d.rows[i].gap_idx == .Some(gap_idx) then return .Some(i)
+              i += 1
+            .None
+          else
+            let si : u64 = 0
+            while si < d.split_rows.len()
+              case d.split_rows[si] of
+                .Full { row_idx } ->
+                  if row_idx < d.rows.len() and d.rows[row_idx].gap_idx == .Some(gap_idx) then
+                    return .Some(si)
+                .Pair { .. } -> ()
+              si += 1
+            .None
+
+def find_nearest_gap(s : AppState) -> Option u64 =
+  case s.active_diff of
+    .None -> .None
+    .Some(d) ->
+      let found = false
+      let best_gap : u64 = 0
+      let best_dist : u64 = 0
+      case s.view_mode of
+        .Unified ->
+          let i : u64 = 0
+          while i < d.rows.len()
+            case d.rows[i].gap_idx of
+              .Some(g) ->
+                if g < d.gaps.len() and d.gaps[g].hidden_lines() > 0 then
+                  let dist = abs_diff(i, s.scroll_y)
+                  if not found or dist < best_dist then
+                    found = true
+                    best_gap = g
+                    best_dist = dist
+              .None -> ()
+            i += 1
+        .Split ->
+          if d.split_rows.is_empty() then
+            let i : u64 = 0
+            while i < d.rows.len()
+              case d.rows[i].gap_idx of
+                .Some(g) ->
+                  if g < d.gaps.len() and d.gaps[g].hidden_lines() > 0 then
+                    let dist = abs_diff(i, s.scroll_y)
+                    if not found or dist < best_dist then
+                      found = true
+                      best_gap = g
+                      best_dist = dist
+                .None -> ()
+              i += 1
+          else
+            let si : u64 = 0
+            while si < d.split_rows.len()
+              case d.split_rows[si] of
+                .Full { row_idx } ->
+                  if row_idx < d.rows.len() then
+                    case d.rows[row_idx].gap_idx of
+                      .Some(g) ->
+                        if g < d.gaps.len() and d.gaps[g].hidden_lines() > 0 then
+                          let dist = abs_diff(si, s.scroll_y)
+                          if not found or dist < best_dist then
+                            found = true
+                            best_gap = g
+                            best_dist = dist
+                      .None -> ()
+                .Pair { .. } -> ()
+              si += 1
+      if found then .Some(best_gap) else .None
+
+def expand_active_gap(mut s : AppState, gap_idx : u64) =
+  let old_total = total_rows(s)
+  let gap_row = find_gap_display_row(s, gap_idx)
+  let taken = s.active_diff.take()
+  case move taken of
+    .None -> ()
+    .Some(loaded) ->
+      let changed = expand_gap(mut loaded, gap_idx, EXPAND_STEP)
+      if changed then
+        highlight_file_diff(mut loaded, s.theme)
+        ensure_cache_slot(mut s.cache, s.selected_file)
+        s.cache[s.selected_file] = .Some(loaded.clone())
+      s.active_diff = .Some(move loaded)
+      if changed then
+        let new_total = total_rows(s)
+        case gap_row of
+          .Some(gr) ->
+            if gr < s.scroll_y and new_total > old_total then
+              s.scroll_y += new_total - old_total
+          .None -> ()
+        clamp_scroll_in_bounds(mut s)
+
+def expand_nearest_gap(mut s : AppState) =
+  case find_nearest_gap(s) of
+    .Some(g) -> expand_active_gap(mut s, g)
+    .None    -> ()
+
+def expand_all_active_gaps(mut s : AppState) =
+  let taken = s.active_diff.take()
+  case move taken of
+    .None -> ()
+    .Some(loaded) ->
+      let changed = expand_all_gaps(mut loaded)
+      if changed then
+        highlight_file_diff(mut loaded, s.theme)
+        ensure_cache_slot(mut s.cache, s.selected_file)
+        s.cache[s.selected_file] = .Some(loaded.clone())
+      s.active_diff = .Some(move loaded)
+      if changed then clamp_scroll_in_bounds(mut s)
+
+def select_file_at(mut s : AppState, idx : u64) -> Effect =
+  if idx >= s.session.files.len() then return .None
+  s.sidebar_cursor = idx
+  if idx == s.selected_file and (s.active_diff is .Some(_)) then return .None
+  s.selected_file = idx
+  s.scroll_y = 0
+  s.scroll_x = 0
+  s.status_msg = ""
+  if idx < s.cache.len() then
+    case s.cache[idx] of
+      .Some(cached) ->
+        s.active_diff = .Some(cached.clone())
+        .None
+      .None ->
+        s.active_diff = .None
+        .LoadFile { idx }
+  else
+    s.active_diff = .None
+    .LoadFile { idx }

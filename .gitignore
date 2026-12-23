@@ -1,0 +1,9 @@
+# Build artifacts and Blood cache
+.blood/
+/pdiff
+*.o
+*.dSYM/
+
+# Keep src/generated/ tracked so plain `blood` can build without `blood-ml`.
+# Editor / OS clutter
+.DS_Store

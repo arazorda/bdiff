@@ -1,0 +1,123 @@
+--- Keyboard, mouse, and resize event mapping with 2-key prefix chord support for `pdiff_tui`.
+module pdiff_tui.keys
+
+import pdiff_core.state (Action, FocusPane)
+
+import terminal (
+  Event,
+  KEY_DOWN,
+  KEY_END,
+  KEY_ENTER,
+  KEY_ESCAPE,
+  KEY_HOME,
+  KEY_LEFT,
+  KEY_PAGE_DOWN,
+  KEY_PAGE_UP,
+  KEY_RELEASE,
+  KEY_RIGHT,
+  KEY_TAB,
+  KEY_UP,
+  MOD_ALT,
+  MOD_CTRL,
+  MOD_SUPER,
+  MOUSE_SCROLL_DOWN,
+  MOUSE_SCROLL_UP,
+)
+
+--- Tiny 2-key prefix chord buffer (`]c`, `[c`, `]f`, `[f`, `gg`).
+pub record KeyBuffer
+  pub pending : u32 = 0
+  deriving Copy, Eq, Show
+
+--- Human-readable hint for an active prefix chord, or `""` when idle.
+pub def KeyBuffer.hint(buf : KeyBuffer) -> str =
+  if buf.pending == 93 then "]…"
+  else if buf.pending == 91 then "[…"
+  else if buf.pending == 103 then "g…"
+  else ""
+
+--- Computes diff viewport row count from total terminal rows (reserving header, sticky hunk bar, and footer).
+pub def diff_viewport_rows(term_rows : u64) -> u64 =
+  if term_rows > 3 then term_rows - 3 else 1
+
+--- Maps one `terminal.Event` and current `focus` into an optional `pdiff_core.state.Action`.
+pub def map_event(mut buf : KeyBuffer, ev : Event, focus : FocusPane) -> Option Action =
+  case ev of
+    .Key { code, mods, kind, key = _, us_key = _ } ->
+      map_key(mut buf, code, mods, kind, focus)
+    .Mouse { kind, button = _, col = _, row = _, mods = _, sub_x = _, sub_y = _ } ->
+      if kind == MOUSE_SCROLL_UP then .Some(.ScrollBy { delta = -3 })
+      else if kind == MOUSE_SCROLL_DOWN then .Some(.ScrollBy { delta = 3 })
+      else .None
+    .Resize { cols, rows, width = _, height = _, inband = _ } ->
+      if cols > 0 and rows > 0 then
+        .Some(.SetViewport { rows = diff_viewport_rows(rows.to_u64()), cols = cols.to_u64() })
+      else .None
+    _ -> .None
+
+def map_key(mut buf : KeyBuffer, code : u32, mods : u8, kind : u8, focus : FocusPane) -> Option Action =
+  if kind == KEY_RELEASE then return .None
+  let ctrl = (mods & MOD_CTRL) != 0
+  let alt = (mods & MOD_ALT) != 0
+  let super_mod = (mods & MOD_SUPER) != 0
+  let plain = not ctrl and not alt and not super_mod
+  -- Complete or cancel an active prefix chord first.
+  if buf.pending != 0 then
+    let prev = buf.pending
+    buf.pending = 0
+    if code == KEY_ESCAPE then return .None
+    if plain then
+      if prev == 93 then
+        if code == 99 then return .Some(.NextHunk)
+        if code == 102 then return .Some(.NextFile)
+      else if prev == 91 then
+        if code == 99 then return .Some(.PrevHunk)
+        if code == 102 then return .Some(.PrevFile)
+      else if prev == 103 then
+        if code == 103 then return .Some(.JumpTop)
+  -- Ctrl shortcuts.
+  if (ctrl and not alt and not super_mod and (code == 99 or code == 67 or code == 3))
+    or (code == 3 and not alt and not super_mod) then
+    return .Some(.Quit)
+  if ctrl and not alt and not super_mod then
+    if code == 100 or code == 68 or code == 4 then return .Some(.PageDown)
+    if code == 117 or code == 85 or code == 21 then return .Some(.PageUp)
+    return .None
+  if not plain then return .None
+  -- Start a 2-key prefix chord.
+  if code == 93 or code == 91 or code == 103 then
+    buf.pending = code
+    return .None
+  -- Single-key navigation and commands.
+  if code == 106 or code == KEY_DOWN then
+    case focus of
+      .Sidebar -> .Some(.SidebarDown)
+      .Diff    -> .Some(.ScrollBy { delta = 1 })
+  else if code == 107 or code == KEY_UP then
+    case focus of
+      .Sidebar -> .Some(.SidebarUp)
+      .Diff    -> .Some(.ScrollBy { delta = -1 })
+  else if code == KEY_ENTER then
+    case focus of
+      .Sidebar -> .Some(.SidebarOpen)
+      .Diff    -> .None
+  else if code == 104 or code == KEY_LEFT then .Some(.ScrollX { delta = -4 })
+  else if code == 108 or code == KEY_RIGHT then .Some(.ScrollX { delta = 4 })
+  else if code == 48 then .Some(.ScrollXReset)
+  else if code == 115 then .Some(.ToggleViewMode)
+  else if code == 119 then .Some(.ToggleWrap)
+  else if code == 101 then .Some(.ExpandNearestGap)
+  else if code == 69 then .Some(.ExpandAllGaps)
+  else if code == 100 or code == KEY_PAGE_DOWN then .Some(.PageDown)
+  else if code == 117 or code == KEY_PAGE_UP then .Some(.PageUp)
+  else if code == KEY_HOME then .Some(.JumpTop)
+  else if code == 71 or code == KEY_END then .Some(.JumpBottom)
+  else if code == 110 then .Some(.NextHunk)
+  else if code == 78 then .Some(.PrevHunk)
+  else if code == 125 then .Some(.NextFile)
+  else if code == 123 then .Some(.PrevFile)
+  else if code == KEY_TAB then .Some(.ToggleFocus)
+  else if code == 98 then .Some(.ToggleSidebar)
+  else if code == 114 then .Some(.Reload)
+  else if code == 113 then .Some(.Quit)
+  else .None

@@ -1,0 +1,280 @@
+--- Pure diff-to-row builder converting raw byte slices into display-ready `LoadedFileDiff`s,
+--- with intraline word-diff spans, side-by-side split rows, and interactive context expansion.
+module pdiff_core.diff_view
+
+import diff (Edit, EditOp, context_gap, diff_lines, is_binary, stats)
+import pdiff_core.intraline (apply_intraline, build_split_rows)
+import pdiff_core.model (ContextGap, DiffRow, EditKind, HunkAnchor, LineEdit, LoadedFileDiff, SplitRow)
+import std.bytes (find_byte)
+import std.text (from_utf8_lossy)
+
+--- Default number of hidden lines revealed per interactive context expansion step.
+pub const EXPAND_STEP : u64 = 20
+
+--- Formats a unified diff hunk header (`@@ -a,b +c,d @@`).
+pub def format_hunk_header(a_start, a_count, b_start, b_count : u64) -> str =
+  "@@ -${a_start},${a_count} +${b_start},${b_count} @@"
+
+--- Splits `data` into 0-based display lines (stripping trailing `\n` / `\r\n`, lossy UTF-8).
+def split_display_lines(data : [u8]) -> Vec str =
+  let lines : Vec str = []
+  let pos : u64 = 0
+  let n = data.len
+  while pos < n
+    let nl = find_byte(data, pos, n, '\n')
+    let hi = if nl < n then nl else n
+    let end = if hi > pos and data[hi - 1] == '\r' then hi - 1 else hi
+    lines.push(from_utf8_lossy(data[pos..end]))
+    pos = if nl < n then nl + 1 else n
+  lines
+
+def convert_edits(edits : Vec Edit) -> Vec LineEdit =
+  let out : Vec LineEdit = Vec.with_capacity @LineEdit(edits.len())
+  for e in edits
+    let kind : EditKind = case e.op of
+      EditOp.Equal  -> .Equal
+      EditOp.Delete -> .Delete
+      EditOp.Insert -> .Insert
+    out.push(LineEdit {
+      kind,
+      a_start = e.a_start,
+      a_len = e.a_len,
+      b_start = e.b_start,
+      b_len = e.b_len,
+    })
+  out
+
+--- Computes initial hidden `ContextGap`s from `raw_edits` and `context`.
+def initial_gaps(raw_edits : Vec LineEdit, context : u64) -> Vec ContextGap =
+  let gaps : Vec ContextGap = []
+  let n = raw_edits.len()
+  let merge_gap = context_gap(context)
+  for i in 0u64..n
+    let e = raw_edits[i]
+    if e.kind == EditKind.Equal and e.a_len > 0 then
+      if i == 0 then
+        if e.a_len > context then
+          let hidden = e.a_len - context
+          gaps.push(ContextGap {
+            old_start = e.a_start,
+            old_end = e.a_start + hidden,
+            new_start = e.b_start,
+            new_end = e.b_start + hidden,
+          })
+      else if i + 1 == n then
+        if e.a_len > context then
+          gaps.push(ContextGap {
+            old_start = e.a_start + context,
+            old_end = e.a_start + e.a_len,
+            new_start = e.b_start + context,
+            new_end = e.b_start + e.b_len,
+          })
+      else if e.a_len > merge_gap then
+        gaps.push(ContextGap {
+          old_start = e.a_start + context,
+          old_end = e.a_start + e.a_len - context,
+          new_start = e.b_start + context,
+          new_end = e.b_start + e.b_len - context,
+        })
+  gaps
+
+def emit_segment_rows(
+  old_lines, new_lines : Vec str,
+  raw_edits : Vec LineEdit,
+  mut ei : u64,
+  seg_a0, seg_a1, seg_b0, seg_b1 : u64,
+  mut rows : Vec DiffRow,
+) =
+  let en = raw_edits.len()
+  while ei < en
+    let e = raw_edits[ei]
+    if e.a_start + e.a_len <= seg_a0 and e.b_start + e.b_len <= seg_b0 then
+      ei += 1
+    else
+      break
+  while ei < en
+    let e = raw_edits[ei]
+    case e.kind of
+      .Equal ->
+        if e.a_start >= seg_a1 then break
+        let lo = if e.a_start > seg_a0 then e.a_start else seg_a0
+        let hi = if e.a_start + e.a_len < seg_a1 then e.a_start + e.a_len else seg_a1
+        let offset = lo - e.a_start
+        for k in 0u64..(hi - lo)
+          let ai = lo + k
+          let bi = e.b_start + offset + k
+          rows.push(DiffRow.context(ai + 1, bi + 1, old_lines[ai]))
+        if e.a_start + e.a_len <= seg_a1 then
+          ei += 1
+        else
+          break
+      .Delete ->
+        if e.a_start >= seg_a1 then break
+        for k in 0u64..e.a_len
+          let ai = e.a_start + k
+          rows.push(DiffRow.deleted(ai + 1, old_lines[ai]))
+        ei += 1
+      .Insert ->
+        if e.b_start >= seg_b1 then break
+        for k in 0u64..e.b_len
+          let bi = e.b_start + k
+          rows.push(DiffRow.added(bi + 1, new_lines[bi]))
+        ei += 1
+
+def emit_hunk_segment(
+  old_lines, new_lines : Vec str,
+  raw_edits : Vec LineEdit,
+  mut ei : u64,
+  seg_a0, seg_a1, seg_b0, seg_b1 : u64,
+  gap_above : Option u64,
+  mut gaps : Vec ContextGap,
+  mut rows : Vec DiffRow,
+  mut hunks : Vec HunkAnchor,
+) =
+  let a_count = seg_a1 - seg_a0
+  let b_count = seg_b1 - seg_b0
+  let a_start = if a_count == 0 then seg_a0 else seg_a0 + 1
+  let b_start = if b_count == 0 then seg_b0 else seg_b0 + 1
+  let header = format_hunk_header(a_start, a_count, b_start, b_count)
+  let row_idx = rows.len()
+  hunks.push(HunkAnchor {
+    row_idx,
+    header = header.clone(),
+    old_start = a_start,
+    new_start = b_start,
+  })
+  case gap_above of
+    .Some(gi) ->
+      gaps[gi].header = header.clone()
+      rows.push(DiffRow { kind = .HunkHeader, text = header, gap_idx = .Some(gi) })
+    .None ->
+      rows.push(DiffRow { kind = .HunkHeader, text = header })
+  emit_segment_rows(old_lines, new_lines, raw_edits, mut ei, seg_a0, seg_a1, seg_b0, seg_b1, mut rows)
+
+--- Materializes `rows`, `hunks`, and `split_rows` from `old_lines`, `new_lines`, `raw_edits`, and `gaps`.
+def materialize_from_gaps(
+  old_lines, new_lines : Vec str,
+  raw_edits : Vec LineEdit,
+  mut gaps : Vec ContextGap,
+) -> (Vec DiffRow, Vec HunkAnchor, Vec SplitRow) =
+  let old_n = old_lines.len()
+  let new_n = new_lines.len()
+  let rows : Vec DiffRow = []
+  let hunks : Vec HunkAnchor = []
+  let ei : u64 = 0
+  let cur_a : u64 = 0
+  let cur_b : u64 = 0
+  let pending_gap : Option u64 = .None
+  for gi in 0u64..gaps.len()
+    let g_old_start = gaps[gi].old_start
+    let g_old_end = gaps[gi].old_end
+    let g_new_start = gaps[gi].new_start
+    let g_new_end = gaps[gi].new_end
+    if g_old_start > cur_a or g_new_start > cur_b then
+      emit_hunk_segment(
+        old_lines, new_lines, raw_edits, mut ei,
+        cur_a, g_old_start, cur_b, g_new_start,
+        pending_gap, mut gaps, mut rows, mut hunks,
+      )
+    cur_a = g_old_end
+    cur_b = g_new_end
+    pending_gap = .Some(gi)
+  if cur_a < old_n or cur_b < new_n then
+    emit_hunk_segment(
+      old_lines, new_lines, raw_edits, mut ei,
+      cur_a, old_n, cur_b, new_n,
+      pending_gap, mut gaps, mut rows, mut hunks,
+    )
+  else if pending_gap is .Some(gi) then
+    gaps[gi].header = "···"
+    rows.push(DiffRow.gap_header("···", gi))
+  apply_intraline(mut rows)
+  let split_rows = build_split_rows(rows, mut hunks)
+  (rows, hunks, split_rows)
+
+--- Computes line-level diff rows, intraline word spans, split rows, hunk anchors, and expandable
+--- context gaps. Leaves `spans` empty on every row so syntax highlighting runs independently.
+pub def build_file_diff(path : str, old_bytes, new_bytes : [u8], context : u64) -> LoadedFileDiff =
+  if is_binary(old_bytes) or is_binary(new_bytes) then
+    return LoadedFileDiff.binary(path)
+  let edits = diff_lines(old_bytes, new_bytes)
+  let st = stats(edits.view_of())
+  if st.added == 0 and st.deleted == 0 then
+    return LoadedFileDiff.notice(path, "No text differences")
+  let old_lines = split_display_lines(old_bytes)
+  let new_lines = split_display_lines(new_bytes)
+  let raw_edits = convert_edits(edits)
+  let gaps = initial_gaps(raw_edits, context)
+  let (rows, hunks, split_rows) = materialize_from_gaps(old_lines, new_lines, raw_edits, mut gaps)
+  LoadedFileDiff {
+    path = path.clone(),
+    is_binary = false,
+    added = st.added,
+    deleted = st.deleted,
+    rows,
+    split_rows,
+    hunks,
+    old_lines,
+    new_lines,
+    gaps,
+    raw_edits,
+  }
+
+--- Reveals up to `step` hidden lines from `loaded.gaps[gap_idx]` and rebuilds `rows`, `hunks`,
+--- `split_rows`, and intraline spans. Returns `true` if any lines were expanded.
+pub def expand_gap(mut loaded : LoadedFileDiff, gap_idx, step : u64) -> bool =
+  if loaded.is_binary or step == 0 or gap_idx >= loaded.gaps.len() or loaded.raw_edits.is_empty() then
+    return false
+  let g = loaded.gaps[gap_idx]
+  let hidden = g.hidden_lines()
+  if hidden == 0 then return false
+  let old_n = loaded.old_lines.len()
+  let new_n = loaded.new_lines.len()
+  let is_top = g.old_start == 0 and g.new_start == 0
+  let is_bottom = g.old_end == old_n and g.new_end == new_n
+  let next_gaps : Vec ContextGap = []
+  for i in 0u64..loaded.gaps.len()
+    if i != gap_idx then
+      next_gaps.push(loaded.gaps[i].clone())
+    else if hidden > step then
+      if is_top then
+        next_gaps.push(ContextGap {
+          old_start = g.old_start,
+          old_end = g.old_end - step,
+          new_start = g.new_start,
+          new_end = g.new_end - step,
+        })
+      else if is_bottom then
+        next_gaps.push(ContextGap {
+          old_start = g.old_start + step,
+          old_end = g.old_end,
+          new_start = g.new_start + step,
+          new_end = g.new_end,
+        })
+      else
+        let top_reveal = if step == 1 then 1u64 else step / 2
+        let bot_reveal = step - top_reveal
+        next_gaps.push(ContextGap {
+          old_start = g.old_start + top_reveal,
+          old_end = g.old_end - bot_reveal,
+          new_start = g.new_start + top_reveal,
+          new_end = g.new_end - bot_reveal,
+        })
+  let (rows, hunks, split_rows) = materialize_from_gaps(loaded.old_lines, loaded.new_lines, loaded.raw_edits, mut next_gaps)
+  loaded.gaps = next_gaps
+  loaded.rows = rows
+  loaded.hunks = hunks
+  loaded.split_rows = split_rows
+  true
+
+--- Reveals all remaining hidden context lines in `loaded` and rebuilds `rows`, `hunks`, and `split_rows`.
+pub def expand_all_gaps(mut loaded : LoadedFileDiff) -> bool =
+  if loaded.is_binary or loaded.gaps.is_empty() or loaded.raw_edits.is_empty() then
+    return false
+  let empty_gaps : Vec ContextGap = []
+  let (rows, hunks, split_rows) = materialize_from_gaps(loaded.old_lines, loaded.new_lines, loaded.raw_edits, mut empty_gaps)
+  loaded.gaps = empty_gaps
+  loaded.rows = rows
+  loaded.hunks = hunks
+  loaded.split_rows = split_rows
+  true
