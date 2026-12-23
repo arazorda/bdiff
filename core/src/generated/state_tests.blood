@@ -402,7 +402,7 @@ test "state ExpandGap, ExpandNearestGap, and ExpandAllGaps rebuild and re-highli
 
 test "state fuzzy file picker and command palette filter, navigate, and execute" {
     let s = pdiff_core.state.AppState.new(sample_session())
-    assert pdiff_core.state.default_commands().len() == 15
+    assert pdiff_core.state.default_commands().len() == 17
     assert pdiff_core.state.update(mut s, .OpenFilePicker) == .None
     assert s.overlay == pdiff_core.model.OverlayMode.FilePicker
     assert s.picker_hits.len() == 3
@@ -419,7 +419,7 @@ test "state fuzzy file picker and command palette filter, navigate, and execute"
     assert s.focus == .Diff
     assert pdiff_core.state.update(mut s, .OpenCommandPalette) == .None
     assert s.overlay == pdiff_core.model.OverlayMode.CommandPalette
-    assert s.picker_hits.len() == 15
+    assert s.picker_hits.len() == 17
     type_ascii(mut s, "split")
     assert s.picker_hits.len() >= 1
     assert pdiff_core.state.update(mut s, .OverlayConfirm) == .None
@@ -489,4 +489,72 @@ test "state copy effects produce path, current line, and unified hunk patch" {
         _ => { assert false }
     }
     assert (pdiff_core.state.update(mut s, .RunCommand { id: .CopyFilePath }) == pdiff_core.state.Effect.CopyText { text: "src/main.rs", label: "path" })
+}
+
+test "highlight status_color maps Renamed and Copied to distinct theme colors" {
+    let theme = pdiff_core.highlight.Theme.pierre_dark()
+    assert pdiff_core.highlight.status_color(.Renamed, theme) == theme.status_renamed
+    assert pdiff_core.highlight.status_color(.Copied, theme) == theme.status_copied
+    assert theme.status_renamed != theme.status_modified
+    assert theme.status_copied != theme.status_added
+}
+
+test "state AppState.from_patch pre-caches highlighted diffs for instant switching" {
+    let session = pdiff_core.model.DiffSession { title: "sample.patch", repo_root: "", target: .PatchFile { path: "sample.patch" }, files: [pdiff_core.model.FileSummary { path: "src/main.rs", status: .Modified }, pdiff_core.model.FileSummary { path: "src/renamed.ts", old_path: .Some("src/old.ts"), status: .Renamed, similarity: 92 }] }
+    let diffs: Vec<pdiff_core.model.LoadedFileDiff> = [make_split_diff("src/main.rs"), make_multi_hunk_diff("src/renamed.ts", 6)]
+    let s = pdiff_core.state.AppState.from_patch(move session, move diffs)
+    assert s.is_patch_mode
+    assert pdiff_core.state.is_file_cached(s, 0)
+    assert pdiff_core.state.is_file_cached(s, 1)
+    assert s.active_diff is .Some(_)
+    assert s.session.files[0].added == 3
+    assert s.session.files[1].added == 4
+    assert pdiff_core.state.update(mut s, .NextFile) == .None
+    assert s.selected_file == 1
+    match s.active_diff {
+        .Some(d) => {
+            assert d.path == "src/renamed.ts"
+            assert !d.rows[0].spans.is_empty()
+        }
+        .None => { assert false }
+    }
+    assert pdiff_core.state.update(mut s, .ToggleIgnoreWhitespace) == .None
+    assert s.status_msg == "Patch input is pre-diffed"
+    assert (s.diff_opts == pdiff_core.model.DiffOpts {})
+    assert pdiff_core.state.update(mut s, .ToggleDiffAlgorithm) == .None
+    assert s.status_msg == "Patch input is pre-diffed"
+    assert pdiff_core.state.update(mut s, .WatchReload) == .None
+    assert pdiff_core.state.update(mut s, .Reload) == .None
+}
+
+test "state diff options toggle cache and reload; watch reload preserves scroll on same file" {
+    let s = pdiff_core.state.AppState.new(sample_session())
+    assert (pdiff_core.state.update(mut s, .SetViewport { rows: 5, cols: 80 }) == .None)
+    pdiff_core.state.apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 20))
+    assert pdiff_core.state.is_file_cached(s, 0)
+    assert (pdiff_core.state.update(mut s, .ToggleIgnoreWhitespace) == .LoadFile { idx: 0 })
+    assert s.diff_opts.space == pdiff_core.model.SpaceMode.IgnoreAll
+    assert s.status_msg == "Whitespace: ignore all"
+    assert !pdiff_core.state.is_file_cached(s, 0)
+    pdiff_core.state.apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 20))
+    assert s.status_msg == "Whitespace: ignore all"
+    assert (pdiff_core.state.update(mut s, .RunCommand { id: .ToggleDiffAlgorithm }) == .LoadFile { idx: 0 })
+    assert s.diff_opts.algo == pdiff_core.model.AlgoMode.Minimal
+    assert s.status_msg == "Diff algorithm: minimal"
+    assert !pdiff_core.state.is_file_cached(s, 0)
+    assert (pdiff_core.state.update(mut s, .SetDiffOpts { opts: pdiff_core.model.DiffOpts {} }) == .LoadFile { idx: 0 })
+    assert (s.diff_opts == pdiff_core.model.DiffOpts {})
+    pdiff_core.state.apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 20))
+    assert (pdiff_core.state.update(mut s, .SetWatching { on: true }) == .None)
+    assert s.watching
+    assert (pdiff_core.state.update(mut s, .ScrollBy { delta: 7 }) == .None)
+    assert s.scroll_y == 7
+    assert pdiff_core.state.update(mut s, .WatchReload) == .Reload
+    let reloaded = pdiff_core.model.DiffSession { title: "Working tree", repo_root: "/repo", target: .WorkingTree, files: [pdiff_core.model.FileSummary { path: "README.md", status: .Modified }, pdiff_core.model.FileSummary { path: "src/main.rs", status: .Modified }] }
+    assert (pdiff_core.state.apply_session(mut s, move reloaded) == .LoadFile { idx: 1 })
+    assert s.selected_file == 1
+    assert s.scroll_y == 7
+    assert s.watching
+    pdiff_core.state.apply_loaded_diff(mut s, 1, make_multi_hunk_diff("src/main.rs", 4))
+    assert s.scroll_y == pdiff_core.state.total_rows(s) - 1
 }

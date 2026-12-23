@@ -38,6 +38,8 @@ pub record Theme
   pub status_added : u32
   pub status_modified : u32
   pub status_deleted : u32
+  pub status_renamed : u32
+  pub status_copied : u32
   pub status_untracked : u32
   pub status_conflict : u32
   -- Syntax token foregrounds (one per `syntax.Tone`)
@@ -92,6 +94,8 @@ pub def Theme.pierre_dark() -> Theme =
     status_added = 0x3fb950ff,
     status_modified = 0xd29922ff,
     status_deleted = 0xf85149ff,
+    status_renamed = 0xbc8cffff,
+    status_copied = 0x56d4ddff,
     status_untracked = 0x79c0ffff,
     status_conflict = 0xf0883eff,
     keyword = 0xff7b72ff,
@@ -119,8 +123,8 @@ pub def status_color(status : FileStatus, theme : Theme) -> u32 =
     .Deleted     -> theme.status_deleted
     .Modified    -> theme.status_modified
     .TypeChanged -> theme.status_modified
-    .Renamed     -> theme.status_modified
-    .Copied      -> theme.status_added
+    .Renamed     -> theme.status_renamed
+    .Copied      -> theme.status_copied
     .Untracked   -> theme.status_untracked
     .Conflicted  -> theme.status_conflict
 

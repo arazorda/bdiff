@@ -6,8 +6,8 @@ import pdiff_core.diff_view (build_file_diff)
 import pdiff_core.highlight (Theme, detect_lang, highlight_file_diff, merge_intraline_spans, status_color)
 
 import pdiff_core.model (
-  DiffRow, DiffSession, FileSummary, HunkAnchor, IntralineSpan, LoadedFileDiff, OverlayMode,
-  SplitRow, ViewMode,
+  AlgoMode, DiffOpts, DiffRow, DiffSession, FileSummary, HunkAnchor, IntralineSpan,
+  LoadedFileDiff, OverlayMode, SpaceMode, SplitRow, ViewMode,
 )
 
 import pdiff_core.state (
@@ -557,7 +557,7 @@ test "state ExpandGap, ExpandNearestGap, and ExpandAllGaps rebuild and re-highli
 
 test "state fuzzy file picker and command palette filter, navigate, and execute" =
   let s = AppState.new(sample_session())
-  assert default_commands().len() == 15
+  assert default_commands().len() == 17
 
   -- OpenFilePicker lists all 3 files initially; typing "lib" filters to src/lib.ts (idx 1)
   assert update(mut s, .OpenFilePicker) == .None
@@ -580,7 +580,7 @@ test "state fuzzy file picker and command palette filter, navigate, and execute"
   -- OpenCommandPalette filters commands and executes ToggleSplit on Enter
   assert update(mut s, .OpenCommandPalette) == .None
   assert s.overlay == OverlayMode.CommandPalette
-  assert s.picker_hits.len() == 15
+  assert s.picker_hits.len() == 17
   type_ascii(mut s, "split")
   assert s.picker_hits.len() >= 1
   assert update(mut s, .OverlayConfirm) == .None
@@ -667,3 +667,97 @@ test "state copy effects produce path, current line, and unified hunk patch" =
 
   -- RunCommand dispatches CopyFilePath as well
   assert update(mut s, .RunCommand { id = .CopyFilePath }) == Effect.CopyText { text = "src/main.rs", label = "path" }
+
+test "highlight status_color maps Renamed and Copied to distinct theme colors" =
+  let theme = Theme.pierre_dark()
+  assert status_color(.Renamed, theme) == theme.status_renamed
+  assert status_color(.Copied, theme) == theme.status_copied
+  assert theme.status_renamed != theme.status_modified
+  assert theme.status_copied != theme.status_added
+
+test "state AppState.from_patch pre-caches highlighted diffs for instant switching" =
+  let session = DiffSession {
+    title = "sample.patch",
+    repo_root = "",
+    target = .PatchFile { path = "sample.patch" },
+    files = [
+      FileSummary { path = "src/main.rs", status = .Modified },
+      FileSummary { path = "src/renamed.ts", old_path = .Some("src/old.ts"), status = .Renamed, similarity = 92 },
+    ],
+  }
+  let diffs : Vec LoadedFileDiff = [
+    make_split_diff("src/main.rs"),
+    make_multi_hunk_diff("src/renamed.ts", 6),
+  ]
+  let s = AppState.from_patch(move session, move diffs)
+  assert s.is_patch_mode
+  assert is_file_cached(s, 0)
+  assert is_file_cached(s, 1)
+  assert s.active_diff is .Some(_)
+  assert s.session.files[0].added == 3
+  assert s.session.files[1].added == 4
+  -- Switching files is instant (Effect.None, never requests LoadFile)
+  assert update(mut s, .NextFile) == .None
+  assert s.selected_file == 1
+  case s.active_diff of
+    .Some(d) ->
+      assert d.path == "src/renamed.ts"
+      assert not d.rows[0].spans.is_empty()
+    .None -> assert false
+  -- Diff toggles & watch reload are politely ignored in patch mode
+  assert update(mut s, .ToggleIgnoreWhitespace) == .None
+  assert s.status_msg == "Patch input is pre-diffed"
+  assert s.diff_opts == DiffOpts {}
+  assert update(mut s, .ToggleDiffAlgorithm) == .None
+  assert s.status_msg == "Patch input is pre-diffed"
+  assert update(mut s, .WatchReload) == .None
+  assert update(mut s, .Reload) == .None
+
+test "state diff options toggle cache and reload; watch reload preserves scroll on same file" =
+  let s = AppState.new(sample_session())
+  assert update(mut s, .SetViewport { rows = 5, cols = 80 }) == .None
+  apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 20))
+  assert is_file_cached(s, 0)
+
+  -- ToggleIgnoreWhitespace flips space mode, clears cache, requests LoadFile
+  assert update(mut s, .ToggleIgnoreWhitespace) == .LoadFile { idx = 0 }
+  assert s.diff_opts.space == SpaceMode.IgnoreAll
+  assert s.status_msg == "Whitespace: ignore all"
+  assert not is_file_cached(s, 0)
+  apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 20))
+  assert s.status_msg == "Whitespace: ignore all"
+
+  -- ToggleDiffAlgorithm flips algorithm and clears cache via RunCommand too
+  assert update(mut s, .RunCommand { id = .ToggleDiffAlgorithm }) == .LoadFile { idx = 0 }
+  assert s.diff_opts.algo == AlgoMode.Minimal
+  assert s.status_msg == "Diff algorithm: minimal"
+  assert not is_file_cached(s, 0)
+
+  -- SetDiffOpts resets back cleanly
+  assert update(mut s, .SetDiffOpts { opts = DiffOpts {} }) == .LoadFile { idx = 0 }
+  assert s.diff_opts == DiffOpts {}
+  apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 20))
+
+  -- SetWatching + WatchReload returns Reload and apply_session preserves scroll_y on same file
+  assert update(mut s, .SetWatching { on = true }) == .None
+  assert s.watching
+  assert update(mut s, .ScrollBy { delta = 7 }) == .None
+  assert s.scroll_y == 7
+  assert update(mut s, .WatchReload) == .Reload
+
+  let reloaded = DiffSession {
+    title = "Working tree",
+    repo_root = "/repo",
+    target = .WorkingTree,
+    files = [
+      FileSummary { path = "README.md", status = .Modified },
+      FileSummary { path = "src/main.rs", status = .Modified },
+    ],
+  }
+  assert apply_session(mut s, move reloaded) == .LoadFile { idx = 1 }
+  assert s.selected_file == 1
+  assert s.scroll_y == 7
+  assert s.watching
+  -- Applying a shorter reloaded diff clamps scroll_y safely
+  apply_loaded_diff(mut s, 1, make_multi_hunk_diff("src/main.rs", 4))
+  assert s.scroll_y == total_rows(s) - 1

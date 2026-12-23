@@ -5,8 +5,8 @@ import pdiff_core.diff_view (EXPAND_STEP, expand_all_gaps, expand_gap)
 import pdiff_core.highlight (Theme, highlight_file_diff)
 
 import pdiff_core.model (
-  CommandId, CommandSpec, DiffSession, FileSummary, FuzzyHit, HunkAnchor, LoadedFileDiff,
-  OverlayMode, SearchMatch, ViewMode,
+  AlgoMode, CommandId, CommandSpec, DiffOpts, DiffSession, FileSummary, FuzzyHit, HunkAnchor,
+  LoadedFileDiff, OverlayMode, SearchMatch, SpaceMode, ViewMode,
 )
 
 import pdiff_core.search (search_diff)
@@ -63,6 +63,11 @@ pub data Action
   | CopyFilePath
   | CopyCurrentHunk
   | CopyCurrentLine
+  | ToggleIgnoreWhitespace
+  | ToggleDiffAlgorithm
+  | SetDiffOpts { opts : DiffOpts }
+  | SetWatching { on : bool }
+  | WatchReload
   | SetViewport { rows : u64, cols : u64 }
   | Reload
   | Quit
@@ -89,6 +94,9 @@ pub record AppState
   pub focus : FocusPane = .Diff
   pub view_mode : ViewMode = .Unified
   pub wrap_lines : bool = false
+  pub diff_opts : DiffOpts = DiffOpts {}
+  pub watching : bool = false
+  pub is_patch_mode : bool = false
   pub active_diff : Option LoadedFileDiff = .None
   pub scroll_y : u64 = 0
   pub scroll_x : u64 = 0
@@ -111,6 +119,8 @@ pub def default_commands() -> Vec CommandSpec =
     CommandSpec { id = .ToggleSplit, title = "Toggle split / unified view", shortcut = "s", category = "View" },
     CommandSpec { id = .ToggleWrap, title = "Toggle line wrap", shortcut = "w", category = "View" },
     CommandSpec { id = .ToggleSidebar, title = "Toggle file sidebar", shortcut = "b", category = "View" },
+    CommandSpec { id = .ToggleIgnoreWhitespace, title = "Toggle ignore whitespace", shortcut = "W", category = "Diff" },
+    CommandSpec { id = .ToggleDiffAlgorithm, title = "Toggle minimal diff algorithm", shortcut = "A", category = "Diff" },
     CommandSpec { id = .ExpandAllContext, title = "Expand all hidden context", shortcut = "E", category = "Diff" },
     CommandSpec { id = .CollapseAllDirs, title = "Collapse all folders", shortcut = "", category = "Tree" },
     CommandSpec { id = .ExpandAllDirs, title = "Expand all folders", shortcut = "", category = "Tree" },
@@ -145,17 +155,36 @@ pub def AppState.with_theme(move session : DiffSession, move theme : Theme) -> A
     cache,
   }
 
---- Replaces `s.session` (e.g. after `Effect.Reload`), preserving UI layout and trying to keep
---- the same file path selected. Returns `.LoadFile` if the new session has files to display.
+--- Constructs initial `AppState` for a pre-parsed patch (`pdiff foo.patch` / `git diff | pdiff`),
+--- highlighting and caching every file diff immediately so switching files needs no I/O.
+pub def AppState.from_patch(move session : DiffSession, move preloaded : Vec LoadedFileDiff) -> AppState =
+  let s = AppState.new(move session)
+  s.is_patch_mode = true
+  let i : u64 = 0
+  while i < preloaded.len()
+    apply_loaded_diff(mut s, i, preloaded[i].clone())
+    i += 1
+  s
+
+--- Replaces `s.session` (e.g. after `Effect.Reload`), preserving UI layout, `diff_opts`,
+--- `watching`, and scroll position when staying on the same file path.
 pub def apply_session(mut s : AppState, move session : DiffSession) -> Effect =
   let prev_path = current_path(s)
+  let prev_scroll_y = s.scroll_y
   let next_idx = find_path_index(session.files, prev_path)
+  let same_file =
+    case prev_path of
+      .Some(p) -> next_idx < session.files.len() and session.files[next_idx].path == p
+      .None    -> false
   s.cache = empty_cache(session.files.len())
   s.tree = FileTree.build(session.files)
   s.session = move session
   s.active_diff = .None
-  s.scroll_y = 0
-  s.scroll_x = 0
+  if same_file then
+    s.scroll_y = prev_scroll_y
+  else
+    s.scroll_y = 0
+    s.scroll_x = 0
   s.status_msg = ""
   s.overlay = .None
   s.overlay_query = ""
@@ -167,6 +196,8 @@ pub def apply_session(mut s : AppState, move session : DiffSession) -> Effect =
     s.selected_file = 0
     s.tree_cursor = 0
     s.sidebar_cursor = 0
+    s.scroll_y = 0
+    s.scroll_x = 0
     .None
   else
     s.selected_file = next_idx
@@ -187,7 +218,6 @@ pub def apply_loaded_diff(mut s : AppState, idx : u64, move loaded : LoadedFileD
   s.cache[idx] = .Some(loaded.clone())
   if idx == s.selected_file then
     s.active_diff = .Some(move loaded)
-    s.status_msg = ""
     clamp_scroll_in_bounds(mut s)
     if not s.search_query.is_empty() then
       refresh_search(mut s, false)
@@ -363,13 +393,60 @@ pub def update(mut s : AppState, action : Action) -> Effect =
     .CopyFilePath      -> copy_file_path(mut s)
     .CopyCurrentHunk   -> copy_current_hunk(mut s)
     .CopyCurrentLine   -> copy_current_line(mut s)
+    .ToggleIgnoreWhitespace ->
+      if s.is_patch_mode then
+        s.status_msg = "Patch input is pre-diffed"
+        .None
+      else
+        let next_space =
+          case s.diff_opts.space of
+            .Exact     -> SpaceMode.IgnoreAll
+            .IgnoreAll -> SpaceMode.Exact
+        s.diff_opts = DiffOpts { space = next_space, algo = s.diff_opts.algo }
+        let msg =
+          case next_space of
+            .Exact     -> "Whitespace: exact"
+            .IgnoreAll -> "Whitespace: ignore all"
+        apply_diff_opts_change(mut s, msg)
+    .ToggleDiffAlgorithm ->
+      if s.is_patch_mode then
+        s.status_msg = "Patch input is pre-diffed"
+        .None
+      else
+        let next_algo =
+          case s.diff_opts.algo of
+            .Standard -> AlgoMode.Minimal
+            .Minimal  -> AlgoMode.Standard
+        s.diff_opts = DiffOpts { space = s.diff_opts.space, algo = next_algo }
+        let msg =
+          case next_algo of
+            .Standard -> "Diff algorithm: standard"
+            .Minimal  -> "Diff algorithm: minimal"
+        apply_diff_opts_change(mut s, msg)
+    .SetDiffOpts { opts } ->
+      if s.is_patch_mode then
+        s.status_msg = "Patch input is pre-diffed"
+        .None
+      else if s.diff_opts == opts then .None
+      else
+        s.diff_opts = opts
+        apply_diff_opts_change(mut s, "")
+    .SetWatching { on } ->
+      s.watching = on
+      .None
+    .WatchReload ->
+      if s.is_patch_mode then .None else .Reload
     .SetViewport { rows, cols } ->
       s.viewport_rows = if rows > 0 then rows else 1
       s.viewport_cols = if cols > 0 then cols else 1
       clamp_scroll_in_bounds(mut s)
       .None
-    .Reload -> .Reload
-    .Quit   -> .Quit
+    .Reload ->
+      if s.is_patch_mode then
+        s.status_msg = "Patch input is static"
+        .None
+      else .Reload
+    .Quit -> .Quit
 
 --- Total rendered rows in the currently active file diff (`0` if none loaded).
 --- Uses `split_rows.len()` in `.Split` mode (when present) and `rows.len()` in `.Unified` mode.
@@ -720,6 +797,15 @@ def expand_all_active_gaps(mut s : AppState) =
         if not s.search_query.is_empty() then
           refresh_search(mut s, false)
 
+def apply_diff_opts_change(mut s : AppState, move msg : str) -> Effect =
+  s.cache = empty_cache(s.session.files.len())
+  s.active_diff = .None
+  s.search_matches = []
+  s.active_match = .None
+  s.status_msg = msg
+  if s.selected_file < s.session.files.len() then .LoadFile { idx = s.selected_file }
+  else .None
+
 def select_file_at(mut s : AppState, idx : u64) -> Effect =
   if idx >= s.session.files.len() then return .None
   case s.tree.reveal_file(idx) of
@@ -895,8 +981,8 @@ def run_command(mut s : AppState, id : CommandId) -> Effect =
     .ToggleSplit -> update(mut s, .ToggleViewMode)
     .ToggleWrap -> update(mut s, .ToggleWrap)
     .ToggleSidebar -> update(mut s, .ToggleSidebar)
-    .ToggleIgnoreWhitespace -> .None
-    .ToggleDiffAlgorithm -> .None
+    .ToggleIgnoreWhitespace -> update(mut s, .ToggleIgnoreWhitespace)
+    .ToggleDiffAlgorithm -> update(mut s, .ToggleDiffAlgorithm)
     .ExpandAllContext -> update(mut s, .ExpandAllGaps)
     .CollapseAllDirs -> update(mut s, .CollapseAllDirs)
     .ExpandAllDirs -> update(mut s, .ExpandAllDirs)

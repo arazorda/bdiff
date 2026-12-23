@@ -54,6 +54,11 @@ pub enum Action {
     CopyFilePath
     CopyCurrentHunk
     CopyCurrentLine
+    ToggleIgnoreWhitespace
+    ToggleDiffAlgorithm
+    SetDiffOpts { opts: pdiff_core.model.DiffOpts }
+    SetWatching { on: bool }
+    WatchReload
     SetViewport { rows: u64, cols: u64 }
     Reload
     Quit
@@ -81,6 +86,9 @@ pub struct AppState {
     pub focus: FocusPane = .Diff
     pub view_mode: pdiff_core.model.ViewMode = .Unified
     pub wrap_lines: bool = false
+    pub diff_opts: pdiff_core.model.DiffOpts = pdiff_core.model.DiffOpts {}
+    pub watching: bool = false
+    pub is_patch_mode: bool = false
     pub active_diff: Option<pdiff_core.model.LoadedFileDiff> = .None
     pub scroll_y: u64 = 0
     pub scroll_x: u64 = 0
@@ -100,7 +108,7 @@ pub struct AppState {
 
 /// Built-in command palette catalog.
 pub fn default_commands() -> Vec<pdiff_core.model.CommandSpec> {
-    [pdiff_core.model.CommandSpec { id: .ToggleSplit, title: "Toggle split / unified view", shortcut: "s", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleWrap, title: "Toggle line wrap", shortcut: "w", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleSidebar, title: "Toggle file sidebar", shortcut: "b", category: "View" }, pdiff_core.model.CommandSpec { id: .ExpandAllContext, title: "Expand all hidden context", shortcut: "E", category: "Diff" }, pdiff_core.model.CommandSpec { id: .CollapseAllDirs, title: "Collapse all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .ExpandAllDirs, title: "Expand all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .CopyFilePath, title: "Copy active file path", shortcut: "y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentHunk, title: "Copy current hunk patch", shortcut: "Y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentLine, title: "Copy current line text", shortcut: "", category: "Copy" }, pdiff_core.model.CommandSpec { id: .ReloadDiff, title: "Reload diff", shortcut: "r", category: "Diff" }, pdiff_core.model.CommandSpec { id: .NextHunk, title: "Jump to next hunk", shortcut: "]c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevHunk, title: "Jump to previous hunk", shortcut: "[c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .NextFile, title: "Next changed file", shortcut: "]f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevFile, title: "Previous changed file", shortcut: "[f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .Quit, title: "Quit pdiff", shortcut: "q", category: "App" }]
+    [pdiff_core.model.CommandSpec { id: .ToggleSplit, title: "Toggle split / unified view", shortcut: "s", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleWrap, title: "Toggle line wrap", shortcut: "w", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleSidebar, title: "Toggle file sidebar", shortcut: "b", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleIgnoreWhitespace, title: "Toggle ignore whitespace", shortcut: "W", category: "Diff" }, pdiff_core.model.CommandSpec { id: .ToggleDiffAlgorithm, title: "Toggle minimal diff algorithm", shortcut: "A", category: "Diff" }, pdiff_core.model.CommandSpec { id: .ExpandAllContext, title: "Expand all hidden context", shortcut: "E", category: "Diff" }, pdiff_core.model.CommandSpec { id: .CollapseAllDirs, title: "Collapse all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .ExpandAllDirs, title: "Expand all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .CopyFilePath, title: "Copy active file path", shortcut: "y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentHunk, title: "Copy current hunk patch", shortcut: "Y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentLine, title: "Copy current line text", shortcut: "", category: "Copy" }, pdiff_core.model.CommandSpec { id: .ReloadDiff, title: "Reload diff", shortcut: "r", category: "Diff" }, pdiff_core.model.CommandSpec { id: .NextHunk, title: "Jump to next hunk", shortcut: "]c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevHunk, title: "Jump to previous hunk", shortcut: "[c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .NextFile, title: "Next changed file", shortcut: "]f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevFile, title: "Previous changed file", shortcut: "[f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .Quit, title: "Quit pdiff", shortcut: "q", category: "App" }]
 }
 
 /// Constructs initial `AppState` for `session` using `Theme.pierre_dark()`.
@@ -117,17 +125,41 @@ pub fn AppState.with_theme(move session: pdiff_core.model.DiffSession, move them
     AppState { session, theme, tree, sidebar_cursor: init_cursor, tree_cursor: init_cursor, commands, cache }
 }
 
-/// Replaces `s.session` (e.g. after `Effect.Reload`), preserving UI layout and trying to keep
-/// the same file path selected. Returns `.LoadFile` if the new session has files to display.
+/// Constructs initial `AppState` for a pre-parsed patch (`pdiff foo.patch` / `git diff | pdiff`),
+/// highlighting and caching every file diff immediately so switching files needs no I/O.
+pub fn AppState.from_patch(move session: pdiff_core.model.DiffSession, move preloaded: Vec<pdiff_core.model.LoadedFileDiff>) -> AppState {
+    let s = AppState.new(move session)
+    s.is_patch_mode = true
+    let i: u64 = 0
+    while i < preloaded.len() {
+        apply_loaded_diff(mut s, i, preloaded[i].clone())
+        i += 1
+    }
+    s
+}
+
+/// Replaces `s.session` (e.g. after `Effect.Reload`), preserving UI layout, `diff_opts`,
+/// `watching`, and scroll position when staying on the same file path.
 pub fn apply_session(mut s: AppState, move session: pdiff_core.model.DiffSession) -> Effect {
     let prev_path = current_path(s)
+    let prev_scroll_y = s.scroll_y
     let next_idx = find_path_index(session.files, prev_path)
+    let same_file = {
+        match prev_path {
+            .Some(p) => next_idx < session.files.len() && session.files[next_idx].path == p,
+            .None => false,
+        }
+    }
     s.cache = empty_cache(session.files.len())
     s.tree = pdiff_core.tree.FileTree.build(session.files)
     s.session = move session
     s.active_diff = .None
-    s.scroll_y = 0
-    s.scroll_x = 0
+    if same_file {
+        s.scroll_y = prev_scroll_y
+    } else {
+        s.scroll_y = 0
+        s.scroll_x = 0
+    }
     s.status_msg = ""
     s.overlay = .None
     s.overlay_query = ""
@@ -138,7 +170,9 @@ pub fn apply_session(mut s: AppState, move session: pdiff_core.model.DiffSession
     if s.session.files.is_empty() {
         s.selected_file = 0
         s.tree_cursor = 0
-        s.sidebar_cursor = 0;
+        s.sidebar_cursor = 0
+        s.scroll_y = 0
+        s.scroll_x = 0;
         .None
     } else {
         s.selected_file = next_idx
@@ -162,7 +196,6 @@ pub fn apply_loaded_diff(mut s: AppState, idx: u64, move loaded: pdiff_core.mode
     s.cache[idx] = .Some(loaded.clone())
     if idx == s.selected_file {
         s.active_diff = .Some(move loaded)
-        s.status_msg = ""
         clamp_scroll_in_bounds(mut s)
         if !s.search_query.is_empty() {
             refresh_search(mut s, false)
@@ -384,13 +417,76 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
         .CopyFilePath => copy_file_path(mut s),
         .CopyCurrentHunk => copy_current_hunk(mut s),
         .CopyCurrentLine => copy_current_line(mut s),
+        .ToggleIgnoreWhitespace => {
+            if s.is_patch_mode {
+                s.status_msg = "Patch input is pre-diffed";
+                .None
+            } else {
+                let next_space = {
+                    match s.diff_opts.space {
+                        .Exact => pdiff_core.model.SpaceMode.IgnoreAll,
+                        .IgnoreAll => pdiff_core.model.SpaceMode.Exact,
+                    }
+                }
+                s.diff_opts = pdiff_core.model.DiffOpts { space: next_space, algo: s.diff_opts.algo }
+                let msg = {
+                    match next_space {
+                        .Exact => "Whitespace: exact",
+                        .IgnoreAll => "Whitespace: ignore all",
+                    }
+                }
+                apply_diff_opts_change(mut s, msg)
+            }
+        }
+        .ToggleDiffAlgorithm => {
+            if s.is_patch_mode {
+                s.status_msg = "Patch input is pre-diffed";
+                .None
+            } else {
+                let next_algo = {
+                    match s.diff_opts.algo {
+                        .Standard => pdiff_core.model.AlgoMode.Minimal,
+                        .Minimal => pdiff_core.model.AlgoMode.Standard,
+                    }
+                }
+                s.diff_opts = pdiff_core.model.DiffOpts { space: s.diff_opts.space, algo: next_algo }
+                let msg = {
+                    match next_algo {
+                        .Standard => "Diff algorithm: standard",
+                        .Minimal => "Diff algorithm: minimal",
+                    }
+                }
+                apply_diff_opts_change(mut s, msg)
+            }
+        }
+        .SetDiffOpts { opts } => {
+            if s.is_patch_mode {
+                s.status_msg = "Patch input is pre-diffed";
+                .None
+            } else if s.diff_opts == opts { .None } else {
+                s.diff_opts = opts
+                apply_diff_opts_change(mut s, "")
+            }
+        }
+        .SetWatching { on } => {
+            s.watching = on;
+            .None
+        }
+        .WatchReload => {
+            if s.is_patch_mode { .None } else { .Reload }
+        }
         .SetViewport { rows, cols } => {
             s.viewport_rows = if rows > 0 { rows } else { 1 }
             s.viewport_cols = if cols > 0 { cols } else { 1 }
             clamp_scroll_in_bounds(mut s);
             .None
         }
-        .Reload => .Reload,
+        .Reload => {
+            if s.is_patch_mode {
+                s.status_msg = "Patch input is static";
+                .None
+            } else { .Reload }
+        }
         .Quit => .Quit,
     }
 }
@@ -866,6 +962,15 @@ priv fn expand_all_active_gaps(mut s: AppState) {
     }
 }
 
+priv fn apply_diff_opts_change(mut s: AppState, move msg: str) -> Effect {
+    s.cache = empty_cache(s.session.files.len())
+    s.active_diff = .None
+    s.search_matches = []
+    s.active_match = .None
+    s.status_msg = msg
+    if s.selected_file < s.session.files.len() { .LoadFile { idx: s.selected_file } } else { .None }
+}
+
 priv fn select_file_at(mut s: AppState, idx: u64) -> Effect {
     if idx >= s.session.files.len() { return .None }
     match s.tree.reveal_file(idx) {
@@ -1085,8 +1190,8 @@ priv fn run_command(mut s: AppState, id: pdiff_core.model.CommandId) -> Effect {
         .ToggleSplit => update(mut s, .ToggleViewMode),
         .ToggleWrap => update(mut s, .ToggleWrap),
         .ToggleSidebar => update(mut s, .ToggleSidebar),
-        .ToggleIgnoreWhitespace => .None,
-        .ToggleDiffAlgorithm => .None,
+        .ToggleIgnoreWhitespace => update(mut s, .ToggleIgnoreWhitespace),
+        .ToggleDiffAlgorithm => update(mut s, .ToggleDiffAlgorithm),
         .ExpandAllContext => update(mut s, .ExpandAllGaps),
         .CollapseAllDirs => update(mut s, .CollapseAllDirs),
         .ExpandAllDirs => update(mut s, .ExpandAllDirs),
