@@ -1,11 +1,11 @@
 --- Pure-Blood 30-language stateful line-oriented syntax lexer (`pdiff_core.lex`).
---- Zero UI dependencies, zero C, zero allocations beyond the caller's `out : Vec syntax.Span`.
+--- Zero UI dependencies, zero C, zero `unsafe`, SIMD-accelerated byte scanning + ASCII LUT.
 module pdiff_core.lex
 
-import std.bytes (eq as bytes_eq, eq_ignore_ascii_case, find_byte)
+import std.bytes (eq as bytes_eq, eq_ignore_ascii_case, find, find_byte, find_byte2, find_byte3)
 import syntax (Lexer, Span, Tone, lex_line as syntax_lex_line, start as syntax_start)
 
---- Supported highlighting languages (9 delegated to `pkg/syntax` + 20 dedicated lexers + Plain).
+--- Supported highlighting languages (6 delegated to `pkg/syntax` + 23 dedicated lexers + Plain).
 pub data LangId
   = Plain
   | Blood
@@ -107,151 +107,185 @@ pub def lang_name(lang : LangId) -> str =
     .Diff       -> "diff"
 
 -- ---------------------------------------------------------------------------
+-- 256-byte ASCII classification lookup table
+-- ---------------------------------------------------------------------------
+
+const C_WS : u8 = 1
+const C_DIGIT : u8 = 2
+const C_LOWER : u8 = 4
+const C_UPPER : u8 = 8
+const C_UNDER : u8 = 16
+const C_HEX : u8 = 32
+const C_PUNCT : u8 = 64
+const C_OP : u8 = 128
+const C_ID0 : u8 = 28 -- C_LOWER | C_UPPER | C_UNDER
+const C_IDC : u8 = 30 -- C_DIGIT | C_LOWER | C_UPPER | C_UNDER
+
+const ASCII : [u8; 256] = [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -- 0..15 (\t, \r)
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -- 16..31
+  1, 128, 0, 0, 0, 128, 128, 0, 64, 64, 128, 128, 64, 128, 64, 128, -- 32..47 (space ! " # $ % & ' ( ) * + , - . /)
+  34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 64, 64, 128, 128, 128, 128, -- 48..63 (0..9 : ; < = > ?)
+  0, 40, 40, 40, 40, 40, 40, 8, 8, 8, 8, 8, 8, 8, 8, 8, -- 64..79 (@ A..O)
+  8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 64, 128, 64, 128, 16, -- 80..95 (P..Z [ \ ] ^ _)
+  0, 36, 36, 36, 36, 36, 36, 4, 4, 4, 4, 4, 4, 4, 4, 4, -- 96..111 (` a..o)
+  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 64, 128, 64, 128, 0, -- 112..127 (p..z { | } ~ DEL)
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+-- ---------------------------------------------------------------------------
 -- Zero-alloc word-table lookup & path/shebang detection
 -- ---------------------------------------------------------------------------
 
-def in_words(s : str, lo, hi : u64, table : str, ci : bool) -> bool =
+@overflow(wrap)
+def in_words(d : [u8], lo, hi : u64, table : str, ci : bool) -> bool =
   let wlen = hi - lo
-  let tlen = table.len()
+  let t : [u8] = table
+  let tlen = t.len
   if wlen == 0 or wlen > 18 or tlen == 0 then return false
   if not ci then
-    let b0 = s.byte(lo)
+    let b0 = d[lo]
     let i : u64 = 0
     while i + wlen <= tlen
-      let hit = find_byte(table, i, tlen, b0)
+      let hit = find_byte(t, i, tlen, b0)
       if hit + wlen > tlen then return false
-      let start_ok = hit == 0 or table.byte(hit - 1) == ' '
-      let end_ok = hit + wlen == tlen or table.byte(hit + wlen) == ' '
-      if start_ok and end_ok and bytes_eq(s[lo..hi], table[hit..(hit + wlen)]) then return true
+      let start_ok = hit == 0 or t[hit - 1] == ' '
+      let end_ok = hit + wlen == tlen or t[hit + wlen] == ' '
+      if start_ok and end_ok and bytes_eq(d[lo..hi], t[hit..(hit + wlen)]) then return true
       i = hit + 1
     return false
   let i : u64 = 0
   while i < tlen
-    let sp = find_byte(table, i, tlen, ' ')
-    if sp - i == wlen and eq_ignore_ascii_case(s, lo, hi, table[i..sp]) then return true
+    let sp = find_byte(t, i, tlen, ' ')
+    if sp - i == wlen and eq_ignore_ascii_case(d, lo, hi, table[i..sp]) then return true
     i = sp + 1
   false
 
-def starts_ieq(s : str, lo, hi : u64, prefix : str) -> bool =
+def starts_ieq(d : [u8], lo, hi : u64, prefix : str) -> bool =
   let plen = prefix.len()
-  hi - lo >= plen and eq_ignore_ascii_case(s, lo, lo + plen, prefix)
+  hi - lo >= plen and eq_ignore_ascii_case(d, lo, lo + plen, prefix)
 
-def base_start(path : str, lo, hi : u64) -> u64 =
+@overflow(wrap)
+def base_start(d : [u8], lo, hi : u64) -> u64 =
   let i = hi
   while i > lo
     i -= 1
-    let b = path.byte(i)
+    let b = d[i]
     if b == '/' or b == '\\' then return i + 1
   lo
 
 --- Detects `LangId` from a file path's basename or extension.
 pub def detect_lang_id(path : str) -> LangId =
-  let n = path.len()
-  let b0 = base_start(path, 0, n)
+  let d : [u8] = path
+  let n = d.len
+  let b0 = base_start(d, 0, n)
   if b0 >= n then return .Plain
-  if starts_ieq(path, b0, n, "Dockerfile.") or starts_ieq(path, b0, n, "Containerfile.") or in_words(path, b0, n, "Dockerfile Containerfile", true) then
+  if starts_ieq(d, b0, n, "Dockerfile.") or starts_ieq(d, b0, n, "Containerfile.") or in_words(d, b0, n, "Dockerfile Containerfile", true) then
     return .Dockerfile
-  if in_words(path, b0, n, "Makefile GNUmakefile BSDmakefile Justfile CMakeLists.txt", true) then
-    return .Makefile
-  if in_words(path, b0, n, "Cargo.lock poetry.lock uv.lock", true) then return .Toml
-  if eq_ignore_ascii_case(path, b0, n, "package.lock") then return .Blood
-  if in_words(path, b0, n, "Rakefile Gemfile Brewfile Vagrantfile Podfile", true) then return .Ruby
-  if starts_ieq(path, b0, n, ".env.") or in_words(path, b0, n, ".bashrc .zshrc .profile .bash_profile .zprofile .zshenv .gitignore .gitattributes .dockerignore .env", true) then
+  if in_words(d, b0, n, "Makefile GNUmakefile BSDmakefile Justfile CMakeLists.txt", true) then return .Makefile
+  if in_words(d, b0, n, "Cargo.lock poetry.lock uv.lock", true) then return .Toml
+  if eq_ignore_ascii_case(d, b0, n, "package.lock") then return .Blood
+  if in_words(d, b0, n, "Rakefile Gemfile Brewfile Vagrantfile Podfile", true) then return .Ruby
+  if starts_ieq(d, b0, n, ".env.") or in_words(d, b0, n, ".bashrc .zshrc .profile .bash_profile .zprofile .zshenv .gitignore .gitattributes .dockerignore .env", true) then
     return .Shell
   let i = n
   let e0 : u64 = 0
   while i > b0
     i -= 1
-    if path.byte(i) == '.' then
+    if d[i] == '.' then
       if i > b0 and i + 1 < n then e0 = i + 1
       break
   if e0 == 0 then return .Plain
-  if in_words(path, e0, n, "mbl", true) then .BloodMl
-  else if in_words(path, e0, n, "blood", true) then .Blood
-  else if in_words(path, e0, n, "rs", true) then .Rust
-  else if in_words(path, e0, n, "ts tsx js jsx mjs cjs mts cts", true) then .WebScript
-  else if in_words(path, e0, n, "py pyi pyw bzl star", true) then .Python
-  else if in_words(path, e0, n, "sh bash zsh fish ksh env conf", true) then .Shell
-  else if in_words(path, e0, n, "json jsonc jsonl", true) then .Json
-  else if in_words(path, e0, n, "c h", true) then .C
-  else if in_words(path, e0, n, "cc cpp cxx hpp hh hxx ipp inl", true) then .Cpp
-  else if in_words(path, e0, n, "go", true) then .Go
-  else if in_words(path, e0, n, "zig zon", true) then .Zig
-  else if in_words(path, e0, n, "java", true) then .Java
-  else if in_words(path, e0, n, "kt kts", true) then .Kotlin
-  else if in_words(path, e0, n, "swift", true) then .Swift
-  else if in_words(path, e0, n, "cs csx", true) then .CSharp
-  else if in_words(path, e0, n, "rb gemspec rake", true) then .Ruby
-  else if in_words(path, e0, n, "lua luau", true) then .Lua
-  else if in_words(path, e0, n, "hs lhs purs", true) then .Haskell
-  else if in_words(path, e0, n, "yml yaml", true) then .Yaml
-  else if in_words(path, e0, n, "toml", true) then .Toml
-  else if in_words(path, e0, n, "md markdown mdx", true) then .Markdown
-  else if in_words(path, e0, n, "html htm xml svg xhtml plist", true) then .Html
-  else if in_words(path, e0, n, "css scss sass less", true) then .Css
-  else if in_words(path, e0, n, "sql", true) then .Sql
-  else if in_words(path, e0, n, "dockerfile", true) then .Dockerfile
-  else if in_words(path, e0, n, "mk mak cmake", true) then .Makefile
-  else if in_words(path, e0, n, "nix", true) then .Nix
-  else if in_words(path, e0, n, "proto", true) then .Proto
-  else if in_words(path, e0, n, "diff patch", true) then .Diff
+  if in_words(d, e0, n, "mbl", true) then .BloodMl
+  else if in_words(d, e0, n, "blood", true) then .Blood
+  else if in_words(d, e0, n, "rs", true) then .Rust
+  else if in_words(d, e0, n, "ts tsx js jsx mjs cjs mts cts", true) then .WebScript
+  else if in_words(d, e0, n, "py pyi pyw bzl star", true) then .Python
+  else if in_words(d, e0, n, "sh bash zsh fish ksh env conf", true) then .Shell
+  else if in_words(d, e0, n, "json jsonc jsonl", true) then .Json
+  else if in_words(d, e0, n, "c h", true) then .C
+  else if in_words(d, e0, n, "cc cpp cxx hpp hh hxx ipp inl", true) then .Cpp
+  else if in_words(d, e0, n, "go", true) then .Go
+  else if in_words(d, e0, n, "zig zon", true) then .Zig
+  else if in_words(d, e0, n, "java", true) then .Java
+  else if in_words(d, e0, n, "kt kts", true) then .Kotlin
+  else if in_words(d, e0, n, "swift", true) then .Swift
+  else if in_words(d, e0, n, "cs csx", true) then .CSharp
+  else if in_words(d, e0, n, "rb gemspec rake", true) then .Ruby
+  else if in_words(d, e0, n, "lua luau", true) then .Lua
+  else if in_words(d, e0, n, "hs lhs purs", true) then .Haskell
+  else if in_words(d, e0, n, "yml yaml", true) then .Yaml
+  else if in_words(d, e0, n, "toml", true) then .Toml
+  else if in_words(d, e0, n, "md markdown mdx", true) then .Markdown
+  else if in_words(d, e0, n, "html htm xml svg xhtml plist", true) then .Html
+  else if in_words(d, e0, n, "css scss sass less", true) then .Css
+  else if in_words(d, e0, n, "sql", true) then .Sql
+  else if in_words(d, e0, n, "dockerfile", true) then .Dockerfile
+  else if in_words(d, e0, n, "mk mak cmake", true) then .Makefile
+  else if in_words(d, e0, n, "nix", true) then .Nix
+  else if in_words(d, e0, n, "proto", true) then .Proto
+  else if in_words(d, e0, n, "diff patch", true) then .Diff
   else .Plain
 
-def classify_shebang_prog(s : str, lo, hi : u64) -> LangId =
-  let b0 = base_start(s, lo, hi)
-  if starts_ieq(s, b0, hi, "python") then .Python
-  else if in_words(s, b0, hi, "sh bash zsh dash ash ksh fish perl", true) then .Shell
-  else if in_words(s, b0, hi, "node nodejs deno bun tsx ts-node", true) then .WebScript
-  else if eq_ignore_ascii_case(s, b0, hi, "ruby") then .Ruby
-  else if starts_ieq(s, b0, hi, "lua") then .Lua
-  else if in_words(s, b0, hi, "runhaskell runghc", true) then .Haskell
-  else if in_words(s, b0, hi, "make gmake", true) then .Makefile
+def classify_shebang_prog(d : [u8], lo, hi : u64) -> LangId =
+  let b0 = base_start(d, lo, hi)
+  if starts_ieq(d, b0, hi, "python") then .Python
+  else if in_words(d, b0, hi, "sh bash zsh dash ash ksh fish perl", true) then .Shell
+  else if in_words(d, b0, hi, "node nodejs deno bun tsx ts-node", true) then .WebScript
+  else if eq_ignore_ascii_case(d, b0, hi, "ruby") then .Ruby
+  else if starts_ieq(d, b0, hi, "lua") then .Lua
+  else if in_words(d, b0, hi, "runhaskell runghc", true) then .Haskell
+  else if in_words(d, b0, hi, "make gmake", true) then .Makefile
   else .Plain
 
 --- Detects `LangId` from `path`, falling back to inspecting a `#!...` shebang on `first_line`.
 pub def detect_lang_with_shebang(path, first_line : str) -> LangId =
   let by_path = detect_lang_id(path)
   if by_path != .Plain then return by_path
-  let n = first_line.len()
-  if n < 3 or first_line.byte(0) != '#' or first_line.byte(1) != '!' then return .Plain
+  let d : [u8] = first_line
+  let n = d.len
+  if n < 3 or d[0] != '#' or d[1] != '!' then return .Plain
   let i : u64 = 2
-  while i < n and (first_line.byte(i) == ' ' or first_line.byte(i) == '\t')
+  while i < n and (d[i] == ' ' or d[i] == '\t')
     i += 1
   if i >= n then return .Plain
   let t0 = i
-  while i < n and first_line.byte(i) != ' ' and first_line.byte(i) != '\t' and first_line.byte(i) != '\r'
+  while i < n and d[i] != ' ' and d[i] != '\t' and d[i] != '\r'
     i += 1
   let t1 = i
-  if eq_ignore_ascii_case(first_line, base_start(first_line, t0, t1), t1, "env") then
+  if eq_ignore_ascii_case(d, base_start(d, t0, t1), t1, "env") then
     while i < n
-      while i < n and (first_line.byte(i) == ' ' or first_line.byte(i) == '\t')
+      while i < n and (d[i] == ' ' or d[i] == '\t')
         i += 1
       if i >= n then break
       let a0 = i
-      while i < n and first_line.byte(i) != ' ' and first_line.byte(i) != '\t' and first_line.byte(i) != '\r'
+      while i < n and d[i] != ' ' and d[i] != '\t' and d[i] != '\r'
         i += 1
-      if first_line.byte(a0) == '-' then continue
-      return classify_shebang_prog(first_line, a0, i)
+      if d[a0] == '-' then continue
+      return classify_shebang_prog(d, a0, i)
     return .Plain
-  classify_shebang_prog(first_line, t0, t1)
+  classify_shebang_prog(d, t0, t1)
 
 -- ---------------------------------------------------------------------------
--- Common UTF-8-safe scanning primitives
+-- Fast `@overflow(wrap)` slice + SIMD scanning primitives
 -- ---------------------------------------------------------------------------
 
+@inline
 def emit(mut out : Vec Span, start, end : u64, tone : Tone) =
-  if end <= start then return
-  if not out.is_empty() then
-    let last = out.len() - 1
-    if out[last].end == start and out[last].tone == tone then
-      out[last].end = end
-      return
-  out.push(Span { start, end, tone })
+  if end > start then out.push(Span { start, end, tone })
 
-def advance_char(s : str, i : u64) -> u64 =
-  let n = s.len()
+@inline @overflow(wrap)
+def advance_char(d : [u8], i : u64) -> u64 =
+  let n = d.len
   if i >= n then return n
-  let b = s.byte(i)
+  let b = d[i]
   if b < 0x80 then return i + 1
   let step : u64 =
     if (b & 0xE0) == 0xC0 then 2
@@ -260,144 +294,167 @@ def advance_char(s : str, i : u64) -> u64 =
     else 1
   if i + step <= n then i + step else n
 
-def is_alpha(b : u8) -> bool = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
-def is_upper(b : u8) -> bool = b >= 'A' and b <= 'Z'
-def is_digit(b : u8) -> bool = b >= '0' and b <= '9'
-def is_hex(b : u8) -> bool = is_digit(b) or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F')
-def is_ident_start(b : u8) -> bool = is_alpha(b) or b == '_'
-def is_ident_cont(b : u8) -> bool = is_alpha(b) or is_digit(b) or b == '_'
-def is_ws(b : u8) -> bool = b == ' ' or b == '\t' or b == '\r'
-
-def is_punct(b : u8) -> bool =
-  b == '(' or b == ')' or b == '[' or b == ']' or b == '{' or b == '}' or b == ',' or b == ';' or b == ':' or b == '.'
-
-def is_op(b : u8) -> bool =
-  b == '+' or b == '-' or b == '*' or b == '/' or b == '%' or b == '=' or b == '!' or b == '<' or b == '>' or b == '&' or b == '|' or b == '^' or b == '~' or b == '?' or b == '\\'
-
-def skip_ws(s : str, start : u64, mut out : Vec Span) -> u64 =
-  let n = s.len()
+@inline @overflow(wrap)
+def skip_ws(d : [u8], start : u64) -> u64 =
+  let n = d.len
   let i = start
-  while i < n and is_ws(s.byte(i))
-    i += 1
-  emit(mut out, start, i, Tone.Space)
-  i
-
-def scan_word(s : str, start : u64, dash, colon : bool) -> u64 =
-  let n = s.len()
-  let i = start
-  while i < n and (is_ident_cont(s.byte(i)) or (dash and s.byte(i) == '-') or (colon and s.byte(i) == ':'))
+  while i < n and (ASCII[d[i].to_u64()] & C_WS) != 0
     i += 1
   i
 
-def skip_digits(s : str, start : u64, hex : bool) -> u64 =
-  let n = s.len()
+@inline @overflow(wrap)
+def scan_ident(d : [u8], start : u64) -> u64 =
+  let n = d.len
   let i = start
-  while i < n and (s.byte(i) == '_' or (if hex then is_hex(s.byte(i)) else is_digit(s.byte(i))))
+  while i < n and (ASCII[d[i].to_u64()] & C_IDC) != 0
     i += 1
   i
 
-def scan_number(s : str, start : u64) -> u64 =
-  let n = s.len()
+@inline @overflow(wrap)
+def scan_word(d : [u8], start : u64, dash, colon : bool) -> u64 =
+  let n = d.len
   let i = start
-  if i + 1 < n and s.byte(i) == '0' then
-    let nxt = s.byte(i + 1)
-    if nxt == 'x' or nxt == 'X' then i = skip_digits(s, i + 2, true)
-    else if nxt == 'b' or nxt == 'B' or nxt == 'o' or nxt == 'O' then i = skip_digits(s, i + 2, false)
-    else i = skip_digits(s, i, false)
-  else i = skip_digits(s, i, false)
-  if i + 1 < n and s.byte(i) == '.' and is_digit(s.byte(i + 1)) then i = skip_digits(s, i + 1, false)
-  if i < n and (s.byte(i) == 'e' or s.byte(i) == 'E') then
+  while i < n and ((ASCII[d[i].to_u64()] & C_IDC) != 0 or (dash and d[i] == '-') or (colon and d[i] == ':'))
+    i += 1
+  i
+
+@inline @overflow(wrap)
+def scan_number(d : [u8], start : u64) -> u64 =
+  let n = d.len
+  let i = start
+  if i + 1 < n and d[i] == '0' then
+    let nxt = d[i + 1]
+    if nxt == 'x' or nxt == 'X' then
+      i += 2
+      while i < n and ((ASCII[d[i].to_u64()] & C_HEX) != 0 or d[i] == '_')
+        i += 1
+    else if nxt == 'b' or nxt == 'B' or nxt == 'o' or nxt == 'O' then
+      i += 2
+      while i < n and ((ASCII[d[i].to_u64()] & C_DIGIT) != 0 or d[i] == '_')
+        i += 1
+    else
+      while i < n and ((ASCII[d[i].to_u64()] & C_DIGIT) != 0 or d[i] == '_')
+        i += 1
+  else
+    while i < n and ((ASCII[d[i].to_u64()] & C_DIGIT) != 0 or d[i] == '_')
+      i += 1
+  if i + 1 < n and d[i] == '.' and (ASCII[d[i + 1].to_u64()] & C_DIGIT) != 0 then
+    i += 1
+    while i < n and ((ASCII[d[i].to_u64()] & C_DIGIT) != 0 or d[i] == '_')
+      i += 1
+  if i < n and (d[i] == 'e' or d[i] == 'E') then
     let ep = i + 1
-    if ep < n and (s.byte(ep) == '+' or s.byte(ep) == '-') then ep += 1
-    if ep < n and is_digit(s.byte(ep)) then i = skip_digits(s, ep, false)
-  while i < n and (is_alpha(s.byte(i)) or is_digit(s.byte(i)))
+    if ep < n and (d[ep] == '+' or d[ep] == '-') then ep += 1
+    if ep < n and (ASCII[d[ep].to_u64()] & C_DIGIT) != 0 then
+      i = ep
+      while i < n and ((ASCII[d[i].to_u64()] & C_DIGIT) != 0 or d[i] == '_')
+        i += 1
+  while i < n and (ASCII[d[i].to_u64()] & (C_LOWER | C_UPPER | C_DIGIT)) != 0
     i += 1
   i
 
-def scan_quoted(s : str, start : u64, q : u8) -> u64 =
-  let n = s.len()
+@inline @overflow(wrap)
+def scan_quoted(d : [u8], start : u64, q : u8) -> u64 =
+  let n = d.len
   let i = start + 1
   while i < n
-    let b = s.byte(i)
-    if b == '\\' and i + 1 < n then i = advance_char(s, i + 1)
-    else if b == q then return i + 1
-    else i = advance_char(s, i)
+    let hit = find_byte2(d, i, n, q, '\\')
+    if hit >= n then return n
+    if d[hit] == q then return hit + 1
+    i = advance_char(d, hit + 1)
   n
 
-def is_all_caps_ident(s : str, lo, hi : u64) -> bool =
+@inline @overflow(wrap)
+def is_all_caps(d : [u8], lo, hi : u64) -> bool =
   if hi - lo < 2 then return false
   let has_upper = false
-  for i in lo..hi
-    let b = s.byte(i)
-    if b >= 'a' and b <= 'z' then return false
-    if is_upper(b) then has_upper = true
+  let i = lo
+  while i < hi
+    let c = ASCII[d[i].to_u64()]
+    if (c & C_LOWER) != 0 then return false
+    if (c & C_UPPER) != 0 then has_upper = true
+    i += 1
   has_upper
 
-def next_non_ws_is(s : str, from : u64, target : u8) -> bool =
-  let n = s.len()
-  let i = from
-  while i < n and (s.byte(i) == ' ' or s.byte(i) == '\t')
-    i += 1
-  i < n and s.byte(i) == target
+@inline @overflow(wrap)
+def next_non_ws_is(d : [u8], from : u64, target : u8) -> bool =
+  let i = skip_ws(d, from)
+  i < d.len and d[i] == target
 
-def find_lit(s : str, from : u64, pat : str, skip_esc : bool) -> Option u64 =
-  let n = s.len()
-  let plen = pat.len()
+@overflow(wrap)
+def find_lit_esc(d : [u8], from : u64, pat : [u8]) -> Option u64 =
+  let n = d.len
+  let plen = pat.len
   let i = from
+  let p0 = pat[0]
   while i + plen <= n
-    if bytes_eq(s[i..(i + plen)], pat) then return .Some(i)
-    if skip_esc and s.byte(i) == '\\' and i + 1 < n then i = advance_char(s, i + 1)
-    else i = advance_char(s, i)
+    let hit = find_byte2(d, i, n, p0, '\\')
+    if hit + plen > n then return .None
+    if d[hit] == '\\' then i = advance_char(d, hit + 1)
+    else if bytes_eq(d[hit..(hit + plen)], pat) then return .Some(hit)
+    else i = hit + 1
   .None
 
-def emit_interp_body(s : str, from, to : u64, mut out : Vec Span) =
+@overflow(wrap)
+def emit_interp_body(d : [u8], from, to : u64, mut out : Vec Span) =
   let i = from
   let seg = from
   while i < to
-    let b = s.byte(i)
-    if b == '\\' and i + 1 < to then i = advance_char(s, i + 1)
-    else if b == '$' and i + 1 < to and s.byte(i + 1) == '{' then
-      emit(mut out, seg, i, Tone.StringLit)
-      let close = find_byte(s, i + 2, to, '}')
+    let hit = find_byte2(d, i, to, '$', '\\')
+    if hit >= to then break
+    if d[hit] == '\\' then
+      i = advance_char(d, hit + 1)
+    else if hit + 1 < to and d[hit + 1] == '{' then
+      emit(mut out, seg, hit, Tone.StringLit)
+      let close = find_byte(d, hit + 2, to, '}')
       if close < to then
-        emit(mut out, i, i + 2, Tone.Operator)
-        emit(mut out, i + 2, close, Tone.Variable)
+        emit(mut out, hit, hit + 2, Tone.Operator)
+        emit(mut out, hit + 2, close, Tone.Variable)
         emit(mut out, close, close + 1, Tone.Operator)
         i = close + 1
         seg = i
-      else i += 2
-    else i = advance_char(s, i)
+      else i = hit + 2
+    else i = hit + 1
   emit(mut out, seg, to, Tone.StringLit)
 
+@overflow(wrap)
 def scan_block(
-  s : str,
+  d : [u8],
   from : u64,
-  delim : str,
+  delim : [u8],
   tone : Tone,
   mode : BlockMode,
   interp, skip_esc : bool,
   mut state : LexState,
   mut out : Vec Span,
 ) -> u64 =
-  case find_lit(s, from, delim, skip_esc) of
+  let found : Option u64 =
+    if skip_esc then find_lit_esc(d, from, delim)
+    else
+      let at = find(d, from, d.len, delim)
+      if at < d.len then .Some(at) else .None
+  case found of
     .Some(at) ->
-      if interp then emit_interp_body(s, from, at, mut out) else emit(mut out, from, at, tone)
-      emit(mut out, at, at + delim.len(), tone)
+      if interp then
+        emit_interp_body(d, from, at, mut out)
+        emit(mut out, at, at + delim.len, tone)
+      else emit(mut out, from, at + delim.len, tone)
       state.mode = .Normal
-      at + delim.len()
+      at + delim.len
     .None ->
-      if interp then emit_interp_body(s, from, s.len(), mut out) else emit(mut out, from, s.len(), tone)
+      if interp then emit_interp_body(d, from, d.len, mut out) else emit(mut out, from, d.len, tone)
       state.mode = mode
-      s.len()
+      d.len
 
-def scan_haskell_comment(line : str, from : u64, mut state : LexState, mut out : Vec Span) -> u64 =
-  let n = line.len()
+@overflow(wrap)
+def scan_haskell_comment(d : [u8], from : u64, mut state : LexState, mut out : Vec Span) -> u64 =
+  let n = d.len
   let i = from
   while i < n
-    if i + 1 < n and line.byte(i) == '{' and line.byte(i + 1) == '-' then
+    if i + 1 < n and d[i] == '{' and d[i + 1] == '-' then
       state.depth += 1
       i += 2
-    else if i + 1 < n and line.byte(i) == '-' and line.byte(i + 1) == '}' then
+    else if i + 1 < n and d[i] == '-' and d[i + 1] == '}' then
       i += 2
       if state.depth > 1 then state.depth -= 1
       else
@@ -405,22 +462,684 @@ def scan_haskell_comment(line : str, from : u64, mut state : LexState, mut out :
         state.mode = .Normal
         emit(mut out, from, i, Tone.Comment)
         return i
-    else i = advance_char(line, i)
+    else i = advance_char(d, i)
   emit(mut out, from, n, Tone.Comment)
   n
 
-def scan_tail(s : str, i : u64, mut out : Vec Span) -> u64 =
-  let b = s.byte(i)
-  if is_op(b) or is_punct(b) then
-    emit(mut out, i, i + 1, if is_op(b) then Tone.Operator else Tone.Punctuation)
+@inline @overflow(wrap)
+def scan_tail(d : [u8], i : u64, mut out : Vec Span) -> u64 =
+  let c = ASCII[d[i].to_u64()]
+  if (c & (C_OP | C_PUNCT)) != 0 then
+    emit(mut out, i, i + 1, if (c & C_OP) != 0 then Tone.Operator else Tone.Punctuation)
     i + 1
   else
-    let nxt = advance_char(s, i)
+    let nxt = advance_char(d, i)
     emit(mut out, i, nxt, Tone.Plain)
     nxt
 
 -- ---------------------------------------------------------------------------
--- Unified table-driven scanner for all 13 code languages
+-- Dedicated SIMD JSON / JSONC lexer
+-- ---------------------------------------------------------------------------
+
+@overflow(wrap)
+def lex_json(mut state : LexState, d : [u8], mut out : Vec Span) =
+  let n = d.len
+  let i : u64 = 0
+  if state.mode == .BlockComment then
+    i = scan_block(d, 0, b"*/", Tone.Comment, .BlockComment, false, false, mut state, mut out)
+  while i < n
+    let b = d[i]
+    if b == ' ' then
+      i += 1
+      while i < n and d[i] == ' '
+        i += 1
+    else if b == '"' then
+      let end = scan_quoted(d, i, '"')
+      let p = end
+      while p < n and (d[p] == ' ' or d[p] == '\t')
+        p += 1
+      let tone = if p < n and d[p] == ':' then Tone.Property else Tone.StringLit
+      out.push(Span { start = i, end, tone })
+      i = end
+    else if b == '{' or b == '}' or b == '[' or b == ']' or b == ':' or b == ',' then
+      out.push(Span { start = i, end = i + 1, tone = Tone.Punctuation })
+      i += 1
+    else if (b >= '0' and b <= '9') or (b == '-' and i + 1 < n and d[i + 1] >= '0' and d[i + 1] <= '9') then
+      let s0 = i
+      i += 1
+      while i < n
+        let nb = d[i]
+        if (nb >= '0' and nb <= '9') or nb == '.' or nb == 'e' or nb == 'E' or nb == '+' or nb == '-' then i += 1
+        else break
+      out.push(Span { start = s0, end = i, tone = Tone.Number })
+    else if b == 't' and i + 4 <= n and bytes_eq(d[i..(i + 4)], b"true") then
+      out.push(Span { start = i, end = i + 4, tone = Tone.Constant })
+      i += 4
+    else if b == 'f' and i + 5 <= n and bytes_eq(d[i..(i + 5)], b"false") then
+      out.push(Span { start = i, end = i + 5, tone = Tone.Constant })
+      i += 5
+    else if b == 'n' and i + 4 <= n and bytes_eq(d[i..(i + 4)], b"null") then
+      out.push(Span { start = i, end = i + 4, tone = Tone.Constant })
+      i += 4
+    else if b == '/' and i + 1 < n then
+      if d[i + 1] == '/' then
+        out.push(Span { start = i, end = n, tone = Tone.Comment })
+        return
+      else if d[i + 1] == '*' then
+        let s0 = i
+        let at = find(d, i + 2, n, b"*/")
+        if at < n then
+          out.push(Span { start = s0, end = at + 2, tone = Tone.Comment })
+          i = at + 2
+        else
+          out.push(Span { start = s0, end = n, tone = Tone.Comment })
+          state.mode = .BlockComment
+          return
+      else i += 1
+    else if b == '\t' or b == '\r' then i += 1
+    else
+      let nxt = advance_char(d, i)
+      out.push(Span { start = i, end = nxt, tone = Tone.Plain })
+      i = nxt
+
+-- ---------------------------------------------------------------------------
+-- Dedicated fast TypeScript / JavaScript / TSX / JSX lexer (`WebScript`)
+-- ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+def is_ts_kw(d : [u8], lo, hi : u64) -> bool =
+  let w = d[lo..hi]
+  let b0 = d[lo]
+  case hi - lo of
+    2 ->
+      if b0 == 'i' then bytes_eq(w, b"if") or bytes_eq(w, b"in") or bytes_eq(w, b"is")
+      else bytes_eq(w, b"as") or bytes_eq(w, b"do") or bytes_eq(w, b"of")
+    3 ->
+      case b0 of
+        'f' -> bytes_eq(w, b"for")
+        'l' -> bytes_eq(w, b"let")
+        'n' -> bytes_eq(w, b"new")
+        't' -> bytes_eq(w, b"try")
+        'v' -> bytes_eq(w, b"var")
+        'g' -> bytes_eq(w, b"get")
+        's' -> bytes_eq(w, b"set")
+        _   -> false
+    4 ->
+      case b0 of
+        'c' -> bytes_eq(w, b"case")
+        'e' -> bytes_eq(w, b"else") or bytes_eq(w, b"enum")
+        'f' -> bytes_eq(w, b"from")
+        't' -> bytes_eq(w, b"this") or bytes_eq(w, b"type")
+        'w' -> bytes_eq(w, b"with")
+        _   -> false
+    5 ->
+      case b0 of
+        'a' -> bytes_eq(w, b"async") or bytes_eq(w, b"await")
+        'b' -> bytes_eq(w, b"break")
+        'c' -> bytes_eq(w, b"const") or bytes_eq(w, b"class") or bytes_eq(w, b"catch")
+        'i' -> bytes_eq(w, b"infer")
+        'k' -> bytes_eq(w, b"keyof")
+        's' -> bytes_eq(w, b"super")
+        't' -> bytes_eq(w, b"throw")
+        'w' -> bytes_eq(w, b"while")
+        'y' -> bytes_eq(w, b"yield")
+        _   -> false
+    6 ->
+      case b0 of
+        'd' -> bytes_eq(w, b"delete")
+        'e' -> bytes_eq(w, b"export")
+        'i' -> bytes_eq(w, b"import")
+        'p' -> bytes_eq(w, b"public")
+        'r' -> bytes_eq(w, b"return")
+        's' -> bytes_eq(w, b"switch") or bytes_eq(w, b"static")
+        't' -> bytes_eq(w, b"typeof")
+        _   -> false
+    7 ->
+      case b0 of
+        'd' -> bytes_eq(w, b"default") or bytes_eq(w, b"declare")
+        'e' -> bytes_eq(w, b"extends")
+        'f' -> bytes_eq(w, b"finally")
+        'p' -> bytes_eq(w, b"private") or bytes_eq(w, b"package")
+        _   -> false
+    8 ->
+      case b0 of
+        'a' -> bytes_eq(w, b"abstract")
+        'c' -> bytes_eq(w, b"continue")
+        'd' -> bytes_eq(w, b"debugger")
+        'f' -> bytes_eq(w, b"function")
+        'r' -> bytes_eq(w, b"readonly")
+        'o' -> bytes_eq(w, b"override")
+        _   -> false
+    9 ->
+      case b0 of
+        'i' -> bytes_eq(w, b"interface")
+        'n' -> bytes_eq(w, b"namespace")
+        'p' -> bytes_eq(w, b"protected")
+        's' -> bytes_eq(w, b"satisfies")
+        _   -> false
+    10 -> bytes_eq(w, b"implements") or bytes_eq(w, b"instanceof")
+    11 -> bytes_eq(w, b"constructor")
+    _  -> false
+
+@inline @overflow(wrap)
+def is_ts_type(d : [u8], lo, hi : u64) -> bool =
+  let w = d[lo..hi]
+  case hi - lo of
+    3 -> bytes_eq(w, b"any")
+    4 -> bytes_eq(w, b"void")
+    5 -> bytes_eq(w, b"never")
+    6 -> bytes_eq(w, b"string") or bytes_eq(w, b"number") or bytes_eq(w, b"object") or bytes_eq(w, b"symbol") or bytes_eq(w, b"bigint")
+    7 -> bytes_eq(w, b"boolean") or bytes_eq(w, b"unknown")
+    _ -> false
+
+@inline @overflow(wrap)
+def is_ts_const(d : [u8], lo, hi : u64) -> bool =
+  let w = d[lo..hi]
+  case hi - lo of
+    3 -> bytes_eq(w, b"NaN")
+    4 -> bytes_eq(w, b"true") or bytes_eq(w, b"null")
+    5 -> bytes_eq(w, b"false")
+    8 -> bytes_eq(w, b"Infinity")
+    9 -> bytes_eq(w, b"undefined")
+    _ -> false
+
+@overflow(wrap)
+def scan_ts_template(d : [u8], start : u64, mut state : LexState, mut out : Vec Span) -> u64 =
+  let n = d.len
+  let i = start
+  let seg = start
+  while i < n
+    let hit = find_byte3(d, i, n, '`', '\\', '$')
+    if hit >= n then
+      emit(mut out, seg, n, Tone.StringLit)
+      state.mode = .BacktickStr
+      return n
+    let ch = d[hit]
+    if ch == '`' then
+      emit(mut out, seg, hit + 1, Tone.StringLit)
+      state.mode = .Normal
+      return hit + 1
+    else if ch == '\\' then
+      i = advance_char(d, hit + 1)
+    else if hit + 1 < n and d[hit + 1] == '{' then
+      emit(mut out, seg, hit, Tone.StringLit)
+      let close = find_byte(d, hit + 2, n, '}')
+      if close < n then
+        emit(mut out, hit, hit + 2, Tone.Operator)
+        emit(mut out, hit + 2, close, Tone.Variable)
+        emit(mut out, close, close + 1, Tone.Operator)
+        i = close + 1
+        seg = i
+      else i = hit + 2
+    else i = hit + 1
+  emit(mut out, seg, n, Tone.StringLit)
+  state.mode = .BacktickStr
+  n
+
+@overflow(wrap)
+def lex_webscript(mut state : LexState, d : [u8], mut out : Vec Span) =
+  let n = d.len
+  let i : u64 = 0
+  let prev_dot = false
+  if state.mode == .BlockComment then
+    i = scan_block(d, 0, b"*/", Tone.Comment, .BlockComment, false, false, mut state, mut out)
+  else if state.mode == .BacktickStr then
+    i = scan_ts_template(d, 0, mut state, mut out)
+  while i < n
+    let b = d[i]
+    let c = ASCII[b.to_u64()]
+    if (c & C_WS) != 0 then
+      i += 1
+      while i < n and (ASCII[d[i].to_u64()] & C_WS) != 0
+        i += 1
+      prev_dot = false
+    else if (c & C_ID0) != 0 or b == '$' then
+      let end = i + 1
+      while end < n and ((ASCII[d[end].to_u64()] & C_IDC) != 0 or d[end] == '$')
+        end += 1
+      let tone : Tone =
+        if is_ts_kw(d, i, end) then Tone.Keyword
+        else if is_ts_const(d, i, end) then Tone.Constant
+        else if is_ts_type(d, i, end) then Tone.Type
+        else if (c & C_UPPER) != 0 then (if is_all_caps(d, i, end) then Tone.Constant else Tone.Type)
+        else if end < n and d[end] == '(' then Tone.Function
+        else if prev_dot then Tone.Property
+        else Tone.Plain
+      out.push(Span { start = i, end, tone })
+      i = end
+      prev_dot = false
+    else if b == '"' or b == '\'' then
+      let end = scan_quoted(d, i, b)
+      out.push(Span { start = i, end, tone = Tone.StringLit })
+      i = end
+      prev_dot = false
+    else if b == '`' then
+      out.push(Span { start = i, end = i + 1, tone = Tone.StringLit })
+      i = scan_ts_template(d, i + 1, mut state, mut out)
+      prev_dot = false
+    else if b == '/' and i + 1 < n and (d[i + 1] == '/' or d[i + 1] == '*') then
+      if d[i + 1] == '/' then
+        out.push(Span { start = i, end = n, tone = Tone.Comment })
+        return
+      let at = find(d, i + 2, n, b"*/")
+      if at < n then
+        out.push(Span { start = i, end = at + 2, tone = Tone.Comment })
+        i = at + 2
+      else
+        out.push(Span { start = i, end = n, tone = Tone.Comment })
+        state.mode = .BlockComment
+        return
+      prev_dot = false
+    else if (c & C_DIGIT) != 0 then
+      let end = scan_number(d, i)
+      out.push(Span { start = i, end, tone = Tone.Number })
+      i = end
+      prev_dot = false
+    else if (c & C_PUNCT) != 0 then
+      out.push(Span { start = i, end = i + 1, tone = Tone.Punctuation })
+      prev_dot = b == '.'
+      i += 1
+    else if (c & C_OP) != 0 then
+      out.push(Span { start = i, end = i + 1, tone = Tone.Operator })
+      i += 1
+      prev_dot = false
+    else if b == '@' and i + 1 < n and (ASCII[d[i + 1].to_u64()] & C_ID0) != 0 then
+      let end = scan_ident(d, i + 1)
+      out.push(Span { start = i, end, tone = Tone.Info })
+      i = end
+      prev_dot = false
+    else
+      let nxt = advance_char(d, i)
+      out.push(Span { start = i, end = nxt, tone = Tone.Plain })
+      i = nxt
+      prev_dot = false
+
+-- ---------------------------------------------------------------------------
+-- Dedicated fast Rust lexer (`Rust`)
+-- ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+def is_rust_kw(d : [u8], lo, hi : u64) -> bool =
+  let w = d[lo..hi]
+  let b0 = d[lo]
+  case hi - lo of
+    2 -> bytes_eq(w, b"fn") or bytes_eq(w, b"if") or bytes_eq(w, b"in") or bytes_eq(w, b"as")
+    3 ->
+      case b0 of
+        'l' -> bytes_eq(w, b"let")
+        'm' -> bytes_eq(w, b"mut") or bytes_eq(w, b"mod")
+        'p' -> bytes_eq(w, b"pub")
+        'f' -> bytes_eq(w, b"for")
+        'u' -> bytes_eq(w, b"use")
+        'r' -> bytes_eq(w, b"ref")
+        'd' -> bytes_eq(w, b"dyn")
+        _   -> false
+    4 ->
+      case b0 of
+        'e' -> bytes_eq(w, b"else") or bytes_eq(w, b"enum")
+        'i' -> bytes_eq(w, b"impl")
+        'l' -> bytes_eq(w, b"loop")
+        'm' -> bytes_eq(w, b"move")
+        's' -> bytes_eq(w, b"self")
+        't' -> bytes_eq(w, b"type")
+        _   -> false
+    5 ->
+      case b0 of
+        'a' -> bytes_eq(w, b"async") or bytes_eq(w, b"await")
+        'b' -> bytes_eq(w, b"break")
+        'c' -> bytes_eq(w, b"const") or bytes_eq(w, b"crate")
+        'm' -> bytes_eq(w, b"match")
+        's' -> bytes_eq(w, b"super")
+        't' -> bytes_eq(w, b"trait")
+        'w' -> bytes_eq(w, b"where") or bytes_eq(w, b"while")
+        _   -> false
+    6 ->
+      case b0 of
+        'e' -> bytes_eq(w, b"extern")
+        'r' -> bytes_eq(w, b"return")
+        's' -> bytes_eq(w, b"struct") or bytes_eq(w, b"static")
+        'u' -> bytes_eq(w, b"unsafe")
+        _   -> false
+    8 -> bytes_eq(w, b"continue")
+    _ -> false
+
+@inline @overflow(wrap)
+def is_rust_type(d : [u8], lo, hi : u64) -> bool =
+  let w = d[lo..hi]
+  let b0 = d[lo]
+  case hi - lo of
+    2 -> bytes_eq(w, b"u8") or bytes_eq(w, b"i8")
+    3 ->
+      case b0 of
+        'u' -> bytes_eq(w, b"u16") or bytes_eq(w, b"u32") or bytes_eq(w, b"u64")
+        'i' -> bytes_eq(w, b"i16") or bytes_eq(w, b"i32") or bytes_eq(w, b"i64")
+        'f' -> bytes_eq(w, b"f32") or bytes_eq(w, b"f64")
+        's' -> bytes_eq(w, b"str")
+        _   -> false
+    4 -> bytes_eq(w, b"bool") or bytes_eq(w, b"char") or bytes_eq(w, b"Self") or bytes_eq(w, b"u128") or bytes_eq(w, b"i128")
+    5 -> bytes_eq(w, b"usize") or bytes_eq(w, b"isize")
+    _ -> false
+
+@overflow(wrap)
+def lex_rust(mut state : LexState, d : [u8], mut out : Vec Span) =
+  let n = d.len
+  let i : u64 = 0
+  let prev_dot = false
+  if state.mode == .BlockComment then
+    i = scan_block(d, 0, b"*/", Tone.Comment, .BlockComment, false, false, mut state, mut out)
+  while i < n
+    let b = d[i]
+    let c = ASCII[b.to_u64()]
+    if (c & C_WS) != 0 then
+      i += 1
+      while i < n and (ASCII[d[i].to_u64()] & C_WS) != 0
+        i += 1
+      prev_dot = false
+    else if (c & C_ID0) != 0 then
+      if (b == 'r' or b == 'b') and i + 1 < n and (d[i + 1] == '"' or (b == 'b' and d[i + 1] == '\'') or (b == 'r' and d[i + 1] == '#')) then
+        let s0 = i
+        if b == 'b' then
+          i = scan_quoted(d, i + 1, d[i + 1])
+          out.push(Span { start = s0, end = i, tone = Tone.StringLit })
+          prev_dot = false
+          continue
+        let p = i + 1
+        let hashes : u64 = 0
+        while p < n and d[p] == '#'
+          hashes += 1
+          p += 1
+        if p < n and d[p] == '"' then
+          p += 1
+          while p < n
+            let q = find_byte(d, p, n, '"')
+            if q >= n then
+              p = n
+              break
+            let h : u64 = 0
+            while h < hashes and q + 1 + h < n and d[q + 1 + h] == '#'
+              h += 1
+            if h == hashes then
+              p = q + 1 + hashes
+              break
+            p = q + 1
+          out.push(Span { start = s0, end = p, tone = Tone.StringLit })
+          i = p
+          prev_dot = false
+          continue
+      let end = scan_ident(d, i + 1)
+      let tone : Tone =
+        if is_rust_kw(d, i, end) then Tone.Keyword
+        else if (end - i == 4 and bytes_eq(d[i..end], b"true")) or (end - i == 5 and bytes_eq(d[i..end], b"false")) then
+          Tone.Constant
+        else if is_rust_type(d, i, end) then Tone.Type
+        else if (c & C_UPPER) != 0 then (if is_all_caps(d, i, end) then Tone.Constant else Tone.Type)
+        else if end < n and (d[end] == '(' or d[end] == '!') then Tone.Function
+        else if prev_dot then Tone.Property
+        else Tone.Variable
+      out.push(Span { start = i, end, tone })
+      i = end
+      prev_dot = false
+    else if b == '"' then
+      let end = scan_quoted(d, i, '"')
+      out.push(Span { start = i, end, tone = Tone.StringLit })
+      i = end
+      prev_dot = false
+    else if b == '\'' then
+      if i + 2 < n and (d[i + 1] == '\\' or d[i + 2] == '\'') then
+        let end = scan_quoted(d, i, '\'')
+        out.push(Span { start = i, end, tone = Tone.StringLit })
+        i = end
+      else if i + 1 < n and (ASCII[d[i + 1].to_u64()] & C_ID0) != 0 then
+        let end = scan_ident(d, i + 1)
+        out.push(Span { start = i, end, tone = Tone.Info })
+        i = end
+      else
+        out.push(Span { start = i, end = i + 1, tone = Tone.Punctuation })
+        i += 1
+      prev_dot = false
+    else if b == '/' and i + 1 < n and (d[i + 1] == '/' or d[i + 1] == '*') then
+      if d[i + 1] == '/' then
+        out.push(Span { start = i, end = n, tone = Tone.Comment })
+        return
+      let at = find(d, i + 2, n, b"*/")
+      if at < n then
+        out.push(Span { start = i, end = at + 2, tone = Tone.Comment })
+        i = at + 2
+      else
+        out.push(Span { start = i, end = n, tone = Tone.Comment })
+        state.mode = .BlockComment
+        return
+      prev_dot = false
+    else if b == '#' and i + 1 < n and (d[i + 1] == '[' or (d[i + 1] == '!' and i + 2 < n and d[i + 2] == '[')) then
+      let close = find_byte(d, i + 2, n, ']')
+      let end = if close < n then close + 1 else n
+      out.push(Span { start = i, end, tone = Tone.Info })
+      i = end
+      prev_dot = false
+    else if (c & C_DIGIT) != 0 then
+      let end = scan_number(d, i)
+      out.push(Span { start = i, end, tone = Tone.Number })
+      i = end
+      prev_dot = false
+    else if (c & C_PUNCT) != 0 then
+      out.push(Span { start = i, end = i + 1, tone = Tone.Punctuation })
+      prev_dot = b == '.'
+      i += 1
+    else if (c & C_OP) != 0 then
+      out.push(Span { start = i, end = i + 1, tone = Tone.Operator })
+      i += 1
+      prev_dot = false
+    else
+      let nxt = advance_char(d, i)
+      out.push(Span { start = i, end = nxt, tone = Tone.Plain })
+      i = nxt
+      prev_dot = false
+
+-- ---------------------------------------------------------------------------
+-- Dedicated fast Blood-ML lexer (`BloodMl`)
+-- ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+def is_mbl_kw(d : [u8], lo, hi : u64) -> bool =
+  let w = d[lo..hi]
+  let b0 = d[lo]
+  case hi - lo of
+    2 ->
+      case b0 of
+        'i' -> bytes_eq(w, b"if") or bytes_eq(w, b"in") or bytes_eq(w, b"is")
+        'a' -> bytes_eq(w, b"as")
+        'o' -> bytes_eq(w, b"of") or bytes_eq(w, b"or")
+        'd' -> bytes_eq(w, b"do")
+        _   -> false
+    3 ->
+      case b0 of
+        'l' -> bytes_eq(w, b"let")
+        'd' -> bytes_eq(w, b"def")
+        'p' -> bytes_eq(w, b"pub")
+        'm' -> bytes_eq(w, b"mut")
+        'f' -> bytes_eq(w, b"for")
+        'a' -> bytes_eq(w, b"and") or bytes_eq(w, b"all")
+        'n' -> bytes_eq(w, b"not")
+        't' -> bytes_eq(w, b"try")
+        _   -> false
+    4 ->
+      case b0 of
+        't' -> bytes_eq(w, b"then") or bytes_eq(w, b"type") or bytes_eq(w, b"test")
+        'e' -> bytes_eq(w, b"else")
+        'c' -> bytes_eq(w, b"case")
+        'd' -> bytes_eq(w, b"data")
+        'p' -> bytes_eq(w, b"priv")
+        'i' -> bytes_eq(w, b"impl")
+        'm' -> bytes_eq(w, b"move")
+        'l' -> bytes_eq(w, b"loop")
+        'f' -> bytes_eq(w, b"fail") or bytes_eq(w, b"fork") or bytes_eq(w, b"from")
+        'r' -> bytes_eq(w, b"race")
+        _   -> false
+    5 ->
+      case b0 of
+        'w' -> bytes_eq(w, b"while") or bytes_eq(w, b"where")
+        'b' -> bytes_eq(w, b"break")
+        'c' -> bytes_eq(w, b"catch") or bytes_eq(w, b"const")
+        'd' -> bytes_eq(w, b"defer")
+        'f' -> bytes_eq(w, b"fails")
+        'g' -> bytes_eq(w, b"given")
+        'l' -> bytes_eq(w, b"layer")
+        'n' -> bytes_eq(w, b"needs")
+        'q' -> bytes_eq(w, b"quote")
+        's' -> bytes_eq(w, b"scope")
+        't' -> bytes_eq(w, b"trait")
+        _   -> false
+    6 ->
+      case b0 of
+        'r' -> bytes_eq(w, b"return") or bytes_eq(w, b"record")
+        'i' -> bytes_eq(w, b"import")
+        'm' -> bytes_eq(w, b"module")
+        'a' -> bytes_eq(w, b"assert") or bytes_eq(w, b"allows")
+        'b' -> bytes_eq(w, b"bundle")
+        'e' -> bytes_eq(w, b"extern")
+        'f' -> bytes_eq(w, b"forall")
+        'l' -> bytes_eq(w, b"linear")
+        _   -> false
+    7 ->
+      case b0 of
+        'd' -> bytes_eq(w, b"default")
+        'e' -> bytes_eq(w, b"ensures")
+        'n' -> bytes_eq(w, b"newtype") or bytes_eq(w, b"nothing")
+        'p' -> bytes_eq(w, b"provide")
+        'r' -> bytes_eq(w, b"rethrow") or bytes_eq(w, b"race_ok")
+        's' -> bytes_eq(w, b"service")
+        _   -> false
+    8 ->
+      case b0 of
+        'c' -> bytes_eq(w, b"continue")
+        'd' -> bytes_eq(w, b"deriving")
+        'e' -> bytes_eq(w, b"errdefer")
+        'p' -> bytes_eq(w, b"provides")
+        'r' -> bytes_eq(w, b"requires")
+        _   -> false
+    9  -> bytes_eq(w, b"shareable")
+    12 -> bytes_eq(w, b"with_timeout")
+    _  -> false
+
+@inline @overflow(wrap)
+def is_mbl_type(d : [u8], lo, hi : u64) -> bool =
+  let w = d[lo..hi]
+  let b0 = d[lo]
+  case hi - lo of
+    2 -> bytes_eq(w, b"u8") or bytes_eq(w, b"i8")
+    3 ->
+      case b0 of
+        'u' -> bytes_eq(w, b"u16") or bytes_eq(w, b"u32") or bytes_eq(w, b"u64")
+        'i' -> bytes_eq(w, b"i16") or bytes_eq(w, b"i32") or bytes_eq(w, b"i64")
+        'f' -> bytes_eq(w, b"f32") or bytes_eq(w, b"f64")
+        's' -> bytes_eq(w, b"str")
+        _   -> false
+    4 -> bytes_eq(w, b"bool") or bytes_eq(w, b"char") or bytes_eq(w, b"Self")
+    5 -> bytes_eq(w, b"usize") or bytes_eq(w, b"isize")
+    _ -> false
+
+@overflow(wrap)
+def lex_blood_ml(mut state : LexState, d : [u8], mut out : Vec Span) =
+  let n = d.len
+  let i : u64 = 0
+  let prev_dot = false
+  let allow_variant = true
+  if state.mode == .TripleDouble then
+    i = scan_block(d, 0, b"\"\"\"", Tone.StringLit, .TripleDouble, true, true, mut state, mut out)
+    allow_variant = false
+  while i < n
+    let b = d[i]
+    let c = ASCII[b.to_u64()]
+    if (c & C_WS) != 0 then
+      i += 1
+      while i < n and (ASCII[d[i].to_u64()] & C_WS) != 0
+        i += 1
+      prev_dot = false
+      allow_variant = true
+    else if (c & C_ID0) != 0 then
+      if (b == 'r' or b == 'b') and i + 1 < n and d[i + 1] == '"' then
+        let end = if b == 'r' then
+          let close = find_byte(d, i + 2, n, '"')
+          if close < n then close + 1 else n
+        else scan_quoted(d, i + 1, '"')
+        out.push(Span { start = i, end, tone = Tone.StringLit })
+        i = end
+        prev_dot = false
+        allow_variant = false
+        continue
+      let end = scan_ident(d, i + 1)
+      let tone : Tone =
+        if is_mbl_kw(d, i, end) then Tone.Keyword
+        else if (end - i == 4 and bytes_eq(d[i..end], b"true")) or (end - i == 5 and bytes_eq(d[i..end], b"false")) then
+          Tone.Constant
+        else if is_mbl_type(d, i, end) then Tone.Type
+        else if (c & C_UPPER) != 0 then (if is_all_caps(d, i, end) then Tone.Constant else Tone.Type)
+        else if end < n and d[end] == '(' then Tone.Function
+        else if prev_dot then Tone.Property
+        else Tone.Plain
+      out.push(Span { start = i, end, tone })
+      i = end
+      prev_dot = false
+      allow_variant = false
+    else if b == '-' and i + 1 < n and d[i + 1] == '-' then
+      out.push(Span { start = i, end = n, tone = Tone.Comment })
+      return
+    else if b == '"' then
+      if i + 2 < n and d[i + 1] == '"' and d[i + 2] == '"' then
+        out.push(Span { start = i, end = i + 3, tone = Tone.StringLit })
+        i = scan_block(d, i + 3, b"\"\"\"", Tone.StringLit, .TripleDouble, true, true, mut state, mut out)
+      else
+        let end = scan_quoted(d, i, '"')
+        emit_interp_body(d, i, end, mut out)
+        i = end
+      prev_dot = false
+      allow_variant = false
+    else if b == '\'' then
+      let end = scan_quoted(d, i, '\'')
+      out.push(Span { start = i, end, tone = Tone.StringLit })
+      i = end
+      prev_dot = false
+      allow_variant = false
+    else if b == '.' and allow_variant and i + 1 < n and (ASCII[d[i + 1].to_u64()] & C_UPPER) != 0 then
+      let end = scan_ident(d, i + 1)
+      out.push(Span { start = i, end, tone = Tone.Constant })
+      i = end
+      prev_dot = false
+      allow_variant = false
+    else if b == '@' and i + 1 < n and (ASCII[d[i + 1].to_u64()] & C_ID0) != 0 then
+      let end = scan_ident(d, i + 1)
+      let tone =
+        if (ASCII[d[i + 1].to_u64()] & C_UPPER) != 0 or is_mbl_type(d, i + 1, end) then Tone.Type
+        else Tone.Info
+      out.push(Span { start = i, end, tone })
+      i = end
+      prev_dot = false
+      allow_variant = false
+    else if (c & C_DIGIT) != 0 then
+      let end = scan_number(d, i)
+      out.push(Span { start = i, end, tone = Tone.Number })
+      i = end
+      prev_dot = false
+      allow_variant = false
+    else if (c & C_PUNCT) != 0 then
+      out.push(Span { start = i, end = i + 1, tone = Tone.Punctuation })
+      prev_dot = b == '.'
+      allow_variant = b == '(' or b == '[' or b == '{' or b == ',' or b == ':'
+      i += 1
+    else if (c & C_OP) != 0 then
+      out.push(Span { start = i, end = i + 1, tone = Tone.Operator })
+      i += 1
+      prev_dot = false
+      allow_variant = true
+    else
+      let nxt = advance_char(d, i)
+      out.push(Span { start = i, end = nxt, tone = Tone.Plain })
+      i = nxt
+      prev_dot = false
+      allow_variant = false
+
+-- ---------------------------------------------------------------------------
+-- Unified table-driven scanner for remaining 12 code languages
 -- ---------------------------------------------------------------------------
 
 record CodeCfg
@@ -441,18 +1160,6 @@ record CodeCfg
 
 def code_cfg(lang : LangId) -> CodeCfg =
   case lang of
-    .BloodMl ->
-      CodeCfg {
-        keywords = "module import as pub priv def record data newtype type trait impl for service shareable default layer provides bundle deriving given forall allows linear needs fails requires ensures case of if then else let mut move loop in while break continue return try catch rethrow fail provide defer errdefer where and or not is do test assert quote all race race_ok scope fork with_timeout from nothing extern const",
-        prim_types = "u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool str char usize isize Self",
-        consts = "true false",
-        c_types = false,
-        line_cmt = 2,
-        block_cmt = 0,
-        triple_dq = true,
-        interp_str = true,
-        at_attr = true,
-      }
     .Cpp ->
       CodeCfg {
         keywords = "auto break case catch class const constexpr consteval continue default delete do else enum explicit export extern final for friend goto if inline mutable namespace new noexcept operator override private protected public return sizeof static static_assert struct switch template this throw try typedef typename union using virtual volatile while co_await co_return co_yield concept requires",
@@ -543,509 +1250,522 @@ def code_cfg(lang : LangId) -> CodeCfg =
         dot_prop = false,
       }
 
-def lex_code(lang : LangId, mut state : LexState, line : str, mut out : Vec Span) =
+@overflow(wrap)
+def lex_code(lang : LangId, mut state : LexState, d : [u8], mut out : Vec Span) =
   let cfg = code_cfg(lang)
-  let n = line.len()
+  let n = d.len
   let i : u64 = 0
   let prev_dot = false
-  let allow_variant = true
   case state.mode of
-    .BlockComment   -> i = scan_block(line, 0, "*/", Tone.Comment, .BlockComment, false, false, mut state, mut out)
-    .HaskellComment -> i = scan_haskell_comment(line, 0, mut state, mut out)
-    .LuaComment     -> i = scan_block(line, 0, "]]", Tone.Comment, .LuaComment, false, false, mut state, mut out)
-    .TripleDouble ->
-      i = scan_block(line, 0, "\"\"\"", Tone.StringLit, .TripleDouble, cfg.interp_str, true, mut state, mut out)
-      allow_variant = false
-    .TripleSingle -> i = scan_block(line, 0, "''", Tone.StringLit, .TripleSingle, true, false, mut state, mut out)
-    .BacktickStr -> i = scan_block(line, 0, "`", Tone.StringLit, .BacktickStr, false, false, mut state, mut out)
+    .BlockComment -> i = scan_block(d, 0, b"*/", Tone.Comment, .BlockComment, false, false, mut state, mut out)
+    .HaskellComment -> i = scan_haskell_comment(d, 0, mut state, mut out)
+    .LuaComment -> i = scan_block(d, 0, b"]]", Tone.Comment, .LuaComment, false, false, mut state, mut out)
+    .TripleDouble -> i = scan_block(d, 0, b"\"\"\"", Tone.StringLit, .TripleDouble, cfg.interp_str, true, mut state, mut out)
+    .TripleSingle -> i = scan_block(d, 0, b"''", Tone.StringLit, .TripleSingle, true, false, mut state, mut out)
+    .BacktickStr -> i = scan_block(d, 0, b"`", Tone.StringLit, .BacktickStr, false, false, mut state, mut out)
     _ -> ()
   while i < n
-    let b = line.byte(i)
+    let b = d[i]
+    let c = ASCII[b.to_u64()]
     let was_dot = prev_dot
-    let can_var = allow_variant
     prev_dot = false
-    allow_variant = false
-    if is_ws(b) then
-      i = skip_ws(line, i, mut out)
-      allow_variant = true
-    else if cfg.block_cmt == 1 and b == '/' and i + 1 < n and line.byte(i + 1) == '*' then
+    if (c & C_WS) != 0 then i = skip_ws(d, i)
+    else if cfg.block_cmt == 1 and b == '/' and i + 1 < n and d[i + 1] == '*' then
       emit(mut out, i, i + 2, Tone.Comment)
-      i = scan_block(line, i + 2, "*/", Tone.Comment, .BlockComment, false, false, mut state, mut out)
-    else if cfg.block_cmt == 2 and b == '{' and i + 1 < n and line.byte(i + 1) == '-' then
+      i = scan_block(d, i + 2, b"*/", Tone.Comment, .BlockComment, false, false, mut state, mut out)
+    else if cfg.block_cmt == 2 and b == '{' and i + 1 < n and d[i + 1] == '-' then
       emit(mut out, i, i + 2, Tone.Comment)
       state.mode = .HaskellComment
       state.depth = 1
-      i = scan_haskell_comment(line, i + 2, mut state, mut out)
-    else if cfg.block_cmt == 3 and b == '-' and i + 3 < n and bytes_eq(line[i..(i + 4)], "--[[") then
+      i = scan_haskell_comment(d, i + 2, mut state, mut out)
+    else if cfg.block_cmt == 3 and b == '-' and i + 3 < n and bytes_eq(d[i..(i + 4)], b"--[[") then
       emit(mut out, i, i + 4, Tone.Comment)
-      i = scan_block(line, i + 4, "]]", Tone.Comment, .LuaComment, false, false, mut state, mut out)
-    else if (cfg.line_cmt == 1 and b == '/' and i + 1 < n and line.byte(i + 1) == '/') or (cfg.line_cmt == 2 and b == '-' and i + 1 < n and line.byte(i + 1) == '-') or (cfg.line_cmt == 3 and b == '#') then
+      i = scan_block(d, i + 4, b"]]", Tone.Comment, .LuaComment, false, false, mut state, mut out)
+    else if (cfg.line_cmt == 1 and b == '/' and i + 1 < n and d[i + 1] == '/') or (cfg.line_cmt == 2 and b == '-' and i + 1 < n and d[i + 1] == '-') or (cfg.line_cmt == 3 and b == '#') then
       emit(mut out, i, n, Tone.Comment)
       return
-    else if lang == .Zig and b == '\\' and i + 1 < n and line.byte(i + 1) == '\\' then
+    else if lang == .Zig and b == '\\' and i + 1 < n and d[i + 1] == '\\' then
       emit(mut out, i, n, Tone.StringLit)
       return
-    else if cfg.triple_dq and b == '"' and i + 2 < n and line.byte(i + 1) == '"' and line.byte(i + 2) == '"' then
+    else if cfg.triple_dq and b == '"' and i + 2 < n and d[i + 1] == '"' and d[i + 2] == '"' then
       emit(mut out, i, i + 3, Tone.StringLit)
-      i = scan_block(line, i + 3, "\"\"\"", Tone.StringLit, .TripleDouble, cfg.interp_str, true, mut state, mut out)
-    else if lang == .Nix and b == '\'' and i + 1 < n and line.byte(i + 1) == '\'' then
+      i = scan_block(d, i + 3, b"\"\"\"", Tone.StringLit, .TripleDouble, cfg.interp_str, true, mut state, mut out)
+    else if lang == .Nix and b == '\'' and i + 1 < n and d[i + 1] == '\'' then
       emit(mut out, i, i + 2, Tone.StringLit)
-      i = scan_block(line, i + 2, "''", Tone.StringLit, .TripleSingle, true, false, mut state, mut out)
-    else if lang == .BloodMl and (b == 'r' or b == 'b') and i + 1 < n and line.byte(i + 1) == '"' then
-      let end = if b == 'r' then
-        let close = find_byte(line, i + 2, n, '"')
-        if close < n then close + 1 else n
-      else scan_quoted(line, i + 1, '"')
-      emit(mut out, i, end, Tone.StringLit)
-      i = end
+      i = scan_block(d, i + 2, b"''", Tone.StringLit, .TripleSingle, true, false, mut state, mut out)
     else if lang == .Go and b == '`' then
       emit(mut out, i, i + 1, Tone.StringLit)
-      i = scan_block(line, i + 1, "`", Tone.StringLit, .BacktickStr, false, false, mut state, mut out)
+      i = scan_block(d, i + 1, b"`", Tone.StringLit, .BacktickStr, false, false, mut state, mut out)
     else if b == '"' then
-      let end = scan_quoted(line, i, '"')
-      if cfg.interp_str then emit_interp_body(line, i, end, mut out) else emit(mut out, i, end, Tone.StringLit)
+      let end = scan_quoted(d, i, '"')
+      if cfg.interp_str then emit_interp_body(d, i, end, mut out) else emit(mut out, i, end, Tone.StringLit)
       i = end
-    else if b == '\'' and lang != .Nix and (lang != .Haskell or (i + 2 < n and (line.byte(i + 1) == '\\' or line.byte(i + 2) == '\''))) then
-      let end = scan_quoted(line, i, '\'')
+    else if b == '\'' and lang != .Nix and (lang != .Haskell or (i + 2 < n and (d[i + 1] == '\\' or d[i + 2] == '\''))) then
+      let end = scan_quoted(d, i, '\'')
       emit(mut out, i, end, Tone.StringLit)
       i = end
-    else if cfg.hash_preproc and b == '#' and i + 1 < n and is_ident_start(line.byte(i + 1)) then
-      let end = scan_word(line, i + 1, false, false)
+    else if cfg.hash_preproc and b == '#' and i + 1 < n and (ASCII[d[i + 1].to_u64()] & C_ID0) != 0 then
+      let end = scan_ident(d, i + 1)
       emit(mut out, i, end, Tone.Info)
       i = end
-    else if cfg.at_attr and b == '@' and i + 1 < n and is_ident_start(line.byte(i + 1)) then
-      let end = scan_word(line, i + 1, false, false)
-      let tone =
-        if lang == .BloodMl and (is_upper(line.byte(i + 1)) or in_words(line, i + 1, end, cfg.prim_types, false)) then
-          Tone.Type
-        else Tone.Info
-      emit(mut out, i, end, tone)
+    else if cfg.at_attr and b == '@' and i + 1 < n and (ASCII[d[i + 1].to_u64()] & C_ID0) != 0 then
+      let end = scan_ident(d, i + 1)
+      emit(mut out, i, end, Tone.Info)
       i = end
-    else if lang == .BloodMl and b == '.' and can_var and i + 1 < n and is_upper(line.byte(i + 1)) then
-      let end = scan_word(line, i + 1, false, false)
+    else if lang == .Ruby and b == ':' and i + 1 < n and (ASCII[d[i + 1].to_u64()] & C_ID0) != 0 then
+      let end = scan_ident(d, i + 1)
       emit(mut out, i, end, Tone.Constant)
       i = end
-    else if lang == .Ruby and b == ':' and i + 1 < n and is_ident_start(line.byte(i + 1)) then
-      let end = scan_word(line, i + 1, false, false)
-      emit(mut out, i, end, Tone.Constant)
-      i = end
-    else if lang == .Ruby and (b == '@' or b == '$') and i + 1 < n and (is_ident_start(line.byte(i + 1)) or line.byte(i + 1) == '@') then
-      let p = if line.byte(i + 1) == '@' then i + 2 else i + 1
-      let end = scan_word(line, p, false, false)
+    else if lang == .Ruby and (b == '@' or b == '$') and i + 1 < n and ((ASCII[d[i + 1].to_u64()] & C_ID0) != 0 or d[i + 1] == '@') then
+      let p = if d[i + 1] == '@' then i + 2 else i + 1
+      let end = scan_ident(d, p)
       emit(mut out, i, end, Tone.Property)
       i = end
-    else if is_digit(b) then
-      let end = scan_number(line, i)
+    else if (c & C_DIGIT) != 0 then
+      let end = scan_number(d, i)
       emit(mut out, i, end, Tone.Number)
       i = end
-    else if is_ident_start(b) then
-      let end = scan_word(line, i, lang == .Nix, false)
-      if lang == .Ruby and end < n and (line.byte(end) == '?' or line.byte(end) == '!') then end += 1
+    else if (c & C_ID0) != 0 then
+      let end = if lang == .Nix then scan_word(d, i, true, false) else scan_ident(d, i)
+      if lang == .Ruby and end < n and (d[end] == '?' or d[end] == '!') then end += 1
       else if lang == .Haskell then
-        while end < n and line.byte(end) == '\''
+        while end < n and d[end] == '\''
           end += 1
-      let is_c_prim = cfg.c_types and in_words(line, i, end, "void bool char short int long float double byte string bytes", false)
+      let is_c_prim = cfg.c_types and in_words(d, i, end, "void bool char short int long float double byte string bytes", false)
       let tone : Tone =
-        if in_words(line, i, end, cfg.keywords, false) then Tone.Keyword
-        else if in_words(line, i, end, cfg.consts, false) then Tone.Constant
-        else if is_c_prim or in_words(line, i, end, cfg.prim_types, false) then Tone.Type
-        else if cfg.all_caps and is_all_caps_ident(line, i, end) then Tone.Constant
-        else if cfg.upper_type and is_upper(b) then Tone.Type
-        else if cfg.call_fn and end < n and line.byte(end) == '(' then Tone.Function
+        if in_words(d, i, end, cfg.keywords, false) then Tone.Keyword
+        else if in_words(d, i, end, cfg.consts, false) then Tone.Constant
+        else if is_c_prim or in_words(d, i, end, cfg.prim_types, false) then Tone.Type
+        else if cfg.all_caps and is_all_caps(d, i, end) then Tone.Constant
+        else if cfg.upper_type and (c & C_UPPER) != 0 then Tone.Type
+        else if cfg.call_fn and end < n and d[end] == '(' then Tone.Function
         else if cfg.dot_prop and was_dot then Tone.Property
-        else if lang == .Nix and next_non_ws_is(line, end, '=') then Tone.Property
+        else if lang == .Nix and next_non_ws_is(d, end, '=') then Tone.Property
         else Tone.Plain
       emit(mut out, i, end, tone)
       i = end
-    else if is_op(b) or (lang == .Lua and b == '#') or (lang == .Haskell and (b == '$' or b == '@')) then
+    else if (c & C_OP) != 0 or (lang == .Lua and b == '#') or (lang == .Haskell and (b == '$' or b == '@')) then
       emit(mut out, i, i + 1, Tone.Operator)
       i += 1
-      allow_variant = true
-    else if is_punct(b) then
+    else if (c & C_PUNCT) != 0 then
       emit(mut out, i, i + 1, Tone.Punctuation)
       prev_dot = b == '.' or (lang == .Lua and b == ':')
-      allow_variant = b == '(' or b == '[' or b == '{' or b == ',' or b == ':'
       i += 1
-    else i = scan_tail(line, i, mut out)
+    else i = scan_tail(d, i, mut out)
 
 -- ---------------------------------------------------------------------------
 -- Config, Build & Web markup lexers: Dockerfile, Makefile, Yaml, Toml, Html, Css, Markdown
 -- ---------------------------------------------------------------------------
 
-def lex_dockerfile(line : str, mut out : Vec Span) =
-  let n = line.len()
-  let i = skip_ws(line, 0, mut out)
+@overflow(wrap)
+def lex_dockerfile(d : [u8], mut out : Vec Span) =
+  let n = d.len
+  let i = skip_ws(d, 0)
   if i >= n then return
-  if line.byte(i) == '#' then
+  if d[i] == '#' then
     emit(mut out, i, n, Tone.Comment)
     return
-  if is_ident_start(line.byte(i)) then
-    let end = scan_word(line, i, false, false)
-    if in_words(line, i, end, "FROM RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD STOPSIGNAL HEALTHCHECK SHELL MAINTAINER", true) then
+  if (ASCII[d[i].to_u64()] & C_ID0) != 0 then
+    let end = scan_ident(d, i)
+    if in_words(d, i, end, "FROM RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD STOPSIGNAL HEALTHCHECK SHELL MAINTAINER", true) then
       emit(mut out, i, end, Tone.Keyword)
       i = end
   while i < n
-    let b = line.byte(i)
-    if is_ws(b) then i = skip_ws(line, i, mut out)
+    let b = d[i]
+    let c = ASCII[b.to_u64()]
+    if (c & C_WS) != 0 then i = skip_ws(d, i)
     else if b == '#' then
       emit(mut out, i, n, Tone.Comment)
       return
     else if b == '"' or b == '\'' then
-      let end = scan_quoted(line, i, b)
+      let end = scan_quoted(d, i, b)
       emit(mut out, i, end, Tone.StringLit)
       i = end
     else if b == '$' then
-      let end = if i + 1 < n and line.byte(i + 1) == '{' then
-        let close = find_byte(line, i + 2, n, '}')
+      let end = if i + 1 < n and d[i + 1] == '{' then
+        let close = find_byte(d, i + 2, n, '}')
         if close < n then close + 1 else n
-      else scan_word(line, i + 1, false, false)
+      else scan_ident(d, i + 1)
       emit(mut out, i, end, Tone.Variable)
       i = end
-    else if b == '-' and i + 1 < n and line.byte(i + 1) == '-' then
-      let end = scan_word(line, i + 2, true, false)
+    else if b == '-' and i + 1 < n and d[i + 1] == '-' then
+      let end = scan_word(d, i + 2, true, false)
       emit(mut out, i, end, Tone.Property)
       i = end
-    else if is_ident_start(b) then
-      let end = scan_word(line, i, false, false)
-      emit(mut out, i, end, if eq_ignore_ascii_case(line, i, end, "AS") then Tone.Keyword else Tone.Plain)
+    else if (c & C_ID0) != 0 then
+      let end = scan_ident(d, i)
+      emit(mut out, i, end, if eq_ignore_ascii_case(d, i, end, "AS") then Tone.Keyword else Tone.Plain)
       i = end
-    else if is_digit(b) then
-      let end = scan_number(line, i)
+    else if (c & C_DIGIT) != 0 then
+      let end = scan_number(d, i)
       emit(mut out, i, end, Tone.Number)
       i = end
-    else i = scan_tail(line, i, mut out)
+    else i = scan_tail(d, i, mut out)
 
-def lex_makefile(line : str, mut out : Vec Span) =
-  let n = line.len()
+@overflow(wrap)
+def lex_makefile(d : [u8], mut out : Vec Span) =
+  let n = d.len
   if n == 0 then return
-  let starts_at_zero = not is_ws(line.byte(0))
-  let i = skip_ws(line, 0, mut out)
+  let starts_at_zero = (ASCII[d[0].to_u64()] & C_WS) == 0
+  let i = skip_ws(d, 0)
   if i >= n then return
-  if line.byte(i) == '#' then
+  if d[i] == '#' then
     emit(mut out, i, n, Tone.Comment)
     return
-  if starts_at_zero and line.byte(0) != '.' then
-    let colon = find_byte(line, 0, n, ':')
-    let eq = find_byte(line, 0, n, '=')
-    if colon < n and (eq >= n or colon < eq) and (colon + 1 >= n or line.byte(colon + 1) != '=') then
+  if starts_at_zero and d[0] != '.' then
+    let colon = find_byte(d, 0, n, ':')
+    let eq = find_byte(d, 0, n, '=')
+    if colon < n and (eq >= n or colon < eq) and (colon + 1 >= n or d[colon + 1] != '=') then
       emit(mut out, 0, colon, Tone.Function)
       emit(mut out, colon, colon + 1, Tone.Punctuation)
       i = colon + 1
     else if eq < n and eq > 0 then
       let name_end = eq
-      let prev = line.byte(name_end - 1)
+      let prev = d[name_end - 1]
       if prev == ':' or prev == '?' or prev == '+' then name_end -= 1
       let trim_end = name_end
-      while trim_end > 0 and is_ws(line.byte(trim_end - 1))
+      while trim_end > 0 and (ASCII[d[trim_end - 1].to_u64()] & C_WS) != 0
         trim_end -= 1
       if trim_end > 0 then
         emit(mut out, 0, trim_end, Tone.Property)
-        emit(mut out, trim_end, name_end, Tone.Space)
         emit(mut out, name_end, eq + 1, Tone.Operator)
         i = eq + 1
   while i < n
-    let b = line.byte(i)
-    if is_ws(b) then i = skip_ws(line, i, mut out)
+    let b = d[i]
+    let c = ASCII[b.to_u64()]
+    if (c & C_WS) != 0 then i = skip_ws(d, i)
     else if b == '#' then
       emit(mut out, i, n, Tone.Comment)
       return
     else if b == '$' and i + 1 < n then
-      let nxt = line.byte(i + 1)
+      let nxt = d[i + 1]
       let end = if nxt == '(' or nxt == '{' then
-        let close = find_byte(line, i + 2, n, if nxt == '(' then ')' else '}')
+        let close = find_byte(d, i + 2, n, if nxt == '(' then ')' else '}')
         if close < n then close + 1 else n
       else i + 2
       emit(mut out, i, end, Tone.Variable)
       i = end
     else if b == '"' or b == '\'' then
-      let end = scan_quoted(line, i, b)
+      let end = scan_quoted(d, i, b)
       emit(mut out, i, end, Tone.StringLit)
       i = end
-    else if is_ident_start(b) or b == '.' then
-      let end = scan_word(line, i + 1, true, false)
-      let is_kw = in_words(line, i, end, "include -include ifeq ifneq ifdef ifndef else endif export unexport override define endef vpath .PHONY .DEFAULT .SUFFIXES", false)
+    else if (c & C_ID0) != 0 or b == '.' then
+      let end = scan_word(d, i + 1, true, false)
+      let is_kw = in_words(d, i, end, "include -include ifeq ifneq ifdef ifndef else endif export unexport override define endef vpath .PHONY .DEFAULT .SUFFIXES", false)
       emit(mut out, i, end, if is_kw then Tone.Keyword else Tone.Plain)
       i = end
-    else i = scan_tail(line, i, mut out)
+    else i = scan_tail(d, i, mut out)
 
-def lex_yaml(line : str, mut out : Vec Span) =
-  let n = line.len()
-  let i = skip_ws(line, 0, mut out)
+@overflow(wrap)
+def lex_yaml(d : [u8], mut out : Vec Span) =
+  let n = d.len
+  let i = skip_ws(d, 0)
   if i >= n then return
-  if line.byte(i) == '#' then
+  if d[i] == '#' then
     emit(mut out, i, n, Tone.Comment)
     return
-  if n - i == 3 and (bytes_eq(line[i..n], "---") or bytes_eq(line[i..n], "...")) then
+  if n - i == 3 and (bytes_eq(d[i..n], b"---") or bytes_eq(d[i..n], b"...")) then
     emit(mut out, i, n, Tone.Punctuation)
     return
-  if line.byte(i) == '-' and (i + 1 == n or line.byte(i + 1) == ' ') then
+  if d[i] == '-' and (i + 1 == n or d[i + 1] == ' ') then
     emit(mut out, i, i + 1, Tone.Punctuation)
-    i = skip_ws(line, i + 1, mut out)
-  if i < n and line.byte(i) != '"' and line.byte(i) != '\'' and line.byte(i) != '#' then
-    let c = find_byte(line, i, n, ':')
-    if c > i and c < n and (c + 1 == n or line.byte(c + 1) == ' ' or line.byte(c + 1) == '\t') then
+    i = skip_ws(d, i + 1)
+  if i < n and d[i] != '"' and d[i] != '\'' and d[i] != '#' then
+    let c = find_byte(d, i, n, ':')
+    if c > i and c < n and (c + 1 == n or d[c + 1] == ' ' or d[c + 1] == '\t') then
       emit(mut out, i, c, Tone.Property)
       emit(mut out, c, c + 1, Tone.Punctuation)
       i = c + 1
   while i < n
-    let b = line.byte(i)
-    if is_ws(b) then i = skip_ws(line, i, mut out)
+    let b = d[i]
+    if (ASCII[b.to_u64()] & C_WS) != 0 then i = skip_ws(d, i)
     else if b == '#' then
       emit(mut out, i, n, Tone.Comment)
       return
     else if b == '"' or b == '\'' then
-      let end = scan_quoted(line, i, b)
+      let end = scan_quoted(d, i, b)
       emit(mut out, i, end, Tone.StringLit)
       i = end
-    else if (b == '&' or b == '*') and i + 1 < n and is_ident_start(line.byte(i + 1)) then
-      let end = scan_word(line, i + 1, false, false)
+    else if (b == '&' or b == '*') and i + 1 < n and (ASCII[d[i + 1].to_u64()] & C_ID0) != 0 then
+      let end = scan_ident(d, i + 1)
       emit(mut out, i, end, Tone.Constant)
       i = end
     else if b == '!' and i + 1 < n then
       let s0 = i
       i += 1
-      while i < n and not is_ws(line.byte(i))
-        i = advance_char(line, i)
+      while i < n and (ASCII[d[i].to_u64()] & C_WS) == 0
+        i = advance_char(d, i)
       emit(mut out, s0, i, Tone.Type)
     else if b == '[' or b == ']' or b == '{' or b == '}' or b == ',' or b == ':' then
       emit(mut out, i, i + 1, Tone.Punctuation)
       i += 1
     else
       let s0 = i
-      while i < n and not is_ws(line.byte(i)) and line.byte(i) != ',' and line.byte(i) != ']' and line.byte(i) != '}' and line.byte(i) != '#'
-        i = advance_char(line, i)
-      let num0 = if s0 < i and (line.byte(s0) == '-' or line.byte(s0) == '+') then s0 + 1 else s0
+      while i < n and (ASCII[d[i].to_u64()] & C_WS) == 0 and d[i] != ',' and d[i] != ']' and d[i] != '}' and d[i] != '#'
+        i = advance_char(d, i)
+      let num0 = if s0 < i and (d[s0] == '-' or d[s0] == '+') then s0 + 1 else s0
       let tone : Tone =
-        if in_words(line, s0, i, "true false null yes no ~", true) then Tone.Constant
-        else if num0 < i and is_digit(line.byte(num0)) and scan_number(line, num0) == i then Tone.Number
+        if in_words(d, s0, i, "true false null yes no ~", true) then Tone.Constant
+        else if num0 < i and (ASCII[d[num0].to_u64()] & C_DIGIT) != 0 and scan_number(d, num0) == i then Tone.Number
         else Tone.StringLit
       emit(mut out, s0, i, tone)
 
-def lex_toml(mut state : LexState, line : str, mut out : Vec Span) =
-  let n = line.len()
+@overflow(wrap)
+def lex_toml(mut state : LexState, d : [u8], mut out : Vec Span) =
+  let n = d.len
   let i : u64 = 0
   if state.mode == .TripleDouble or state.mode == .TripleSingle then
     let cur_mode = state.mode
-    let delim = if cur_mode == .TripleDouble then "\"\"\"" else "'''"
-    i = scan_block(line, 0, delim, Tone.StringLit, cur_mode, false, true, mut state, mut out)
+    let delim = if cur_mode == .TripleDouble then b"\"\"\"" else b"'''"
+    i = scan_block(d, 0, delim, Tone.StringLit, cur_mode, false, true, mut state, mut out)
   let lead0 = i
-  i = skip_ws(line, i, mut out)
+  i = skip_ws(d, i)
   if i >= n then return
-  if line.byte(i) == '#' then
+  if d[i] == '#' then
     emit(mut out, i, n, Tone.Comment)
     return
-  if lead0 == 0 and line.byte(i) == '[' then
-    let close = find_byte(line, i, n, ']')
+  if lead0 == 0 and d[i] == '[' then
+    let close = find_byte(d, i, n, ']')
     if close < n then
-      let end = if close + 1 < n and line.byte(close + 1) == ']' then close + 2 else close + 1
+      let end = if close + 1 < n and d[close + 1] == ']' then close + 2 else close + 1
       emit(mut out, i, end, Tone.Type)
       i = end
   else if lead0 == 0 then
-    let eq = find_byte(line, i, n, '=')
+    let eq = find_byte(d, i, n, '=')
     if eq > i and eq < n then
       let k_end = eq
-      while k_end > i and is_ws(line.byte(k_end - 1))
+      while k_end > i and (ASCII[d[k_end - 1].to_u64()] & C_WS) != 0
         k_end -= 1
       emit(mut out, i, k_end, Tone.Property)
-      emit(mut out, k_end, eq, Tone.Space)
       emit(mut out, eq, eq + 1, Tone.Operator)
       i = eq + 1
   while i < n
-    let b = line.byte(i)
-    if is_ws(b) then i = skip_ws(line, i, mut out)
+    let b = d[i]
+    let c = ASCII[b.to_u64()]
+    if (c & C_WS) != 0 then i = skip_ws(d, i)
     else if b == '#' then
       emit(mut out, i, n, Tone.Comment)
       return
-    else if (b == '"' or b == '\'') and i + 2 < n and line.byte(i + 1) == b and line.byte(i + 2) == b then
+    else if (b == '"' or b == '\'') and i + 2 < n and d[i + 1] == b and d[i + 2] == b then
       emit(mut out, i, i + 3, Tone.StringLit)
-      let delim = if b == '"' then "\"\"\"" else "'''"
+      let delim = if b == '"' then b"\"\"\"" else b"'''"
       let mode = if b == '"' then BlockMode.TripleDouble else BlockMode.TripleSingle
-      i = scan_block(line, i + 3, delim, Tone.StringLit, mode, false, true, mut state, mut out)
+      i = scan_block(d, i + 3, delim, Tone.StringLit, mode, false, true, mut state, mut out)
     else if b == '"' or b == '\'' then
-      let end = scan_quoted(line, i, b)
+      let end = scan_quoted(d, i, b)
       emit(mut out, i, end, Tone.StringLit)
       i = end
-    else if is_digit(b) or ((b == '-' or b == '+') and i + 1 < n and is_digit(line.byte(i + 1))) then
+    else if (c & C_DIGIT) != 0 or ((b == '-' or b == '+') and i + 1 < n and (ASCII[d[i + 1].to_u64()] & C_DIGIT) != 0) then
       let s0 = i
       if b == '-' or b == '+' then i += 1
-      i = scan_number(line, i)
-      while i < n and (is_digit(line.byte(i)) or line.byte(i) == '-' or line.byte(i) == ':' or line.byte(i) == 'T' or line.byte(i) == 'Z' or line.byte(i) == '.')
+      i = scan_number(d, i)
+      while i < n and ((ASCII[d[i].to_u64()] & C_DIGIT) != 0 or d[i] == '-' or d[i] == ':' or d[i] == 'T' or d[i] == 'Z' or d[i] == '.')
         i += 1
       emit(mut out, s0, i, Tone.Number)
-    else if is_ident_start(b) then
-      let end = scan_word(line, i, false, false)
+    else if (c & C_ID0) != 0 then
+      let end = scan_ident(d, i)
       let tone =
-        if in_words(line, i, end, "true false", false) then Tone.Constant
-        else if next_non_ws_is(line, end, '=') then Tone.Property
+        if (end - i == 4 and bytes_eq(d[i..end], b"true")) or (end - i == 5 and bytes_eq(d[i..end], b"false")) then
+          Tone.Constant
+        else if next_non_ws_is(d, end, '=') then Tone.Property
         else Tone.Plain
       emit(mut out, i, end, tone)
       i = end
-    else i = scan_tail(line, i, mut out)
+    else i = scan_tail(d, i, mut out)
 
-def lex_html(mut state : LexState, line : str, mut out : Vec Span) =
-  let n = line.len()
+@overflow(wrap)
+def lex_html(mut state : LexState, d : [u8], mut out : Vec Span) =
+  let n = d.len
   let i : u64 = 0
   if state.mode == .HtmlComment then
-    i = scan_block(line, 0, "-->", Tone.Comment, .HtmlComment, false, false, mut state, mut out)
+    i = scan_block(d, 0, b"-->", Tone.Comment, .HtmlComment, false, false, mut state, mut out)
   while i < n
-    let b = line.byte(i)
+    let b = d[i]
     if b == '<' then
-      if i + 3 < n and bytes_eq(line[i..(i + 4)], "<!--") then
-        emit(mut out, i, i + 4, Tone.Comment)
-        i = scan_block(line, i + 4, "-->", Tone.Comment, .HtmlComment, false, false, mut state, mut out)
-      else if i + 1 < n and line.byte(i + 1) == '!' then
-        let close = find_byte(line, i + 2, n, '>')
+      if i + 3 < n and d[i + 1] == '!' and d[i + 2] == '-' and d[i + 3] == '-' then
+        let at = find(d, i + 4, n, b"-->")
+        if at < n then
+          out.push(Span { start = i, end = at + 3, tone = Tone.Comment })
+          i = at + 3
+        else
+          out.push(Span { start = i, end = n, tone = Tone.Comment })
+          state.mode = .HtmlComment
+          return
+      else if i + 1 < n and d[i + 1] == '!' then
+        let close = find_byte(d, i + 2, n, '>')
         let end = if close < n then close + 1 else n
-        emit(mut out, i, end, Tone.Info)
+        out.push(Span { start = i, end, tone = Tone.Info })
         i = end
       else
         let tag_open = i
         i += 1
-        if i < n and line.byte(i) == '/' then i += 1
-        emit(mut out, tag_open, i, Tone.Punctuation)
-        let name_end = scan_word(line, i, true, true)
+        if i < n and d[i] == '/' then i += 1
+        out.push(Span { start = tag_open, end = i, tone = Tone.Punctuation })
+        let name_end = scan_word(d, i, true, true)
         emit(mut out, i, name_end, Tone.Keyword)
         i = name_end
         while i < n
-          let tb = line.byte(i)
+          let tb = d[i]
           if tb == '>' then
-            emit(mut out, i, i + 1, Tone.Punctuation)
+            out.push(Span { start = i, end = i + 1, tone = Tone.Punctuation })
             i += 1
             break
-          else if tb == '/' and i + 1 < n and line.byte(i + 1) == '>' then
-            emit(mut out, i, i + 2, Tone.Punctuation)
+          else if tb == '/' and i + 1 < n and d[i + 1] == '>' then
+            out.push(Span { start = i, end = i + 2, tone = Tone.Punctuation })
             i += 2
             break
-          else if is_ws(tb) then i = skip_ws(line, i, mut out)
+          else if (ASCII[tb.to_u64()] & C_WS) != 0 then i = skip_ws(d, i)
           else if tb == '"' or tb == '\'' then
-            let end = scan_quoted(line, i, tb)
-            emit(mut out, i, end, Tone.StringLit)
+            let end = scan_quoted(d, i, tb)
+            out.push(Span { start = i, end, tone = Tone.StringLit })
             i = end
           else if tb == '=' then
-            emit(mut out, i, i + 1, Tone.Operator)
+            out.push(Span { start = i, end = i + 1, tone = Tone.Operator })
             i += 1
-          else if is_ident_start(tb) or tb == '@' or tb == ':' then
-            let end = scan_word(line, i + 1, true, true)
-            emit(mut out, i, end, Tone.Property)
+          else if (ASCII[tb.to_u64()] & C_ID0) != 0 or tb == '@' or tb == ':' then
+            let end = scan_word(d, i + 1, true, true)
+            out.push(Span { start = i, end, tone = Tone.Property })
             i = end
           else
-            let nxt = advance_char(line, i)
-            emit(mut out, i, nxt, Tone.Plain)
+            let nxt = advance_char(d, i)
+            out.push(Span { start = i, end = nxt, tone = Tone.Plain })
             i = nxt
     else if b == '&' then
-      let semi = find_byte(line, i + 1, n, ';')
+      let semi = find_byte(d, i + 1, n, ';')
       if semi < n and semi - i <= 12 then
-        emit(mut out, i, semi + 1, Tone.Constant)
+        out.push(Span { start = i, end = semi + 1, tone = Tone.Constant })
         i = semi + 1
       else
-        emit(mut out, i, i + 1, Tone.Plain)
+        out.push(Span { start = i, end = i + 1, tone = Tone.Plain })
         i += 1
     else
-      let nxt = advance_char(line, i)
-      emit(mut out, i, nxt, Tone.Plain)
-      i = nxt
+      let hit = find_byte2(d, i + 1, n, '<', '&')
+      out.push(Span { start = i, end = hit, tone = Tone.Plain })
+      i = hit
 
-def lex_css(mut state : LexState, line : str, mut out : Vec Span) =
-  let n = line.len()
+@overflow(wrap)
+def lex_css(mut state : LexState, d : [u8], mut out : Vec Span) =
+  let n = d.len
   let i : u64 = 0
   if state.mode == .BlockComment then
-    i = scan_block(line, 0, "*/", Tone.Comment, .BlockComment, false, false, mut state, mut out)
+    i = scan_block(d, 0, b"*/", Tone.Comment, .BlockComment, false, false, mut state, mut out)
   while i < n
-    let b = line.byte(i)
-    if is_ws(b) then i = skip_ws(line, i, mut out)
-    else if b == '/' and i + 1 < n and line.byte(i + 1) == '*' then
-      emit(mut out, i, i + 2, Tone.Comment)
-      i = scan_block(line, i + 2, "*/", Tone.Comment, .BlockComment, false, false, mut state, mut out)
-    else if b == '/' and i + 1 < n and line.byte(i + 1) == '/' then
-      emit(mut out, i, n, Tone.Comment)
-      return
-    else if b == '"' or b == '\'' then
-      let end = scan_quoted(line, i, b)
-      emit(mut out, i, end, Tone.StringLit)
+    let b = d[i]
+    let c = ASCII[b.to_u64()]
+    if (c & C_WS) != 0 then
+      i += 1
+      while i < n and (ASCII[d[i].to_u64()] & C_WS) != 0
+        i += 1
+    else if (c & C_ID0) != 0 or (b == '-' and i + 1 < n and ((ASCII[d[i + 1].to_u64()] & C_ID0) != 0 or d[i + 1] == '-')) then
+      let end = scan_word(d, i + 1, true, false)
+      let tone : Tone =
+        if next_non_ws_is(d, end, ':') then Tone.Property
+        else if end < n and d[end] == '(' then Tone.Function
+        else Tone.Plain
+      out.push(Span { start = i, end, tone })
       i = end
-    else if (b == '@' or b == '.') and i + 1 < n and is_ident_start(line.byte(i + 1)) then
-      let end = scan_word(line, i + 1, true, false)
-      emit(mut out, i, end, if b == '@' then Tone.Keyword else Tone.Type)
+    else if (c & C_DIGIT) != 0 then
+      let end = scan_number(d, i)
+      if end < n and d[end] == '%' then end += 1
+      out.push(Span { start = i, end, tone = Tone.Number })
       i = end
-    else if b == '#' and i + 1 < n and is_hex(line.byte(i + 1)) then
-      let end = scan_word(line, i + 1, true, false)
+    else if b == '#' and i + 1 < n and (ASCII[d[i + 1].to_u64()] & C_HEX) != 0 then
+      let end = scan_word(d, i + 1, true, false)
       let len = end - (i + 1)
       let all_hex = true
-      for k in (i + 1)..end
-        if not is_hex(line.byte(k)) then all_hex = false
+      let k = i + 1
+      while k < end
+        if (ASCII[d[k].to_u64()] & C_HEX) == 0 then
+          all_hex = false
+          break
+        k += 1
       let tone = if all_hex and (len == 3 or len == 4 or len == 6 or len == 8) then Tone.Constant else Tone.Type
-      emit(mut out, i, end, tone)
+      out.push(Span { start = i, end, tone })
       i = end
-    else if is_digit(b) then
-      let end = scan_number(line, i)
-      if end < n and line.byte(end) == '%' then end += 1
-      emit(mut out, i, end, Tone.Number)
+    else if (b == '@' or b == '.') and i + 1 < n and (ASCII[d[i + 1].to_u64()] & C_ID0) != 0 then
+      let end = scan_word(d, i + 1, true, false)
+      out.push(Span { start = i, end, tone = if b == '@' then Tone.Keyword else Tone.Type })
       i = end
-    else if is_ident_start(b) or (b == '-' and i + 1 < n and (is_ident_start(line.byte(i + 1)) or line.byte(i + 1) == '-')) then
-      let end = scan_word(line, i + 1, true, false)
-      let tone : Tone =
-        if next_non_ws_is(line, end, ':') then Tone.Property
-        else if end < n and line.byte(end) == '(' then Tone.Function
-        else Tone.Plain
-      emit(mut out, i, end, tone)
+    else if b == '"' or b == '\'' then
+      let end = scan_quoted(d, i, b)
+      out.push(Span { start = i, end, tone = Tone.StringLit })
       i = end
-    else i = scan_tail(line, i, mut out)
+    else if b == '/' and i + 1 < n and (d[i + 1] == '*' or d[i + 1] == '/') then
+      if d[i + 1] == '/' then
+        out.push(Span { start = i, end = n, tone = Tone.Comment })
+        return
+      let at = find(d, i + 2, n, b"*/")
+      if at < n then
+        out.push(Span { start = i, end = at + 2, tone = Tone.Comment })
+        i = at + 2
+      else
+        out.push(Span { start = i, end = n, tone = Tone.Comment })
+        state.mode = .BlockComment
+        return
+    else if (c & (C_OP | C_PUNCT)) != 0 then
+      out.push(Span { start = i, end = i + 1, tone = if (c & C_OP) != 0 then Tone.Operator else Tone.Punctuation })
+      i += 1
+    else
+      let nxt = advance_char(d, i)
+      out.push(Span { start = i, end = nxt, tone = Tone.Plain })
+      i = nxt
 
-def is_fence_opener(line : str, start : u64) -> Option u8 =
-  if start + 3 > line.len() then return .None
-  let ch = line.byte(start)
-  if (ch == '`' or ch == '~') and line.byte(start + 1) == ch and line.byte(start + 2) == ch then
-    .Some(ch)
+def is_fence_opener(d : [u8], start : u64) -> Option u8 =
+  if start + 3 > d.len then return .None
+  let ch = d[start]
+  if (ch == '`' or ch == '~') and d[start + 1] == ch and d[start + 2] == ch then .Some(ch)
   else .None
 
-def lex_markdown(mut state : LexState, line : str, mut out : Vec Span) =
-  let n = line.len()
-  let i = skip_ws(line, 0, mut out)
+@overflow(wrap)
+def lex_markdown(mut state : LexState, d : [u8], mut out : Vec Span) =
+  let n = d.len
+  let i = skip_ws(d, 0)
   if i >= n then return
   if state.mode == .MarkdownFence then
-    if is_fence_opener(line, i) == .Some(state.fence_char) then
+    if is_fence_opener(d, i) == .Some(state.fence_char) then
       emit(mut out, i, n, Tone.StringLit)
       state.mode = .Normal
       state.fence_char = 0
     else emit(mut out, i, n, Tone.Info)
     return
-  if is_fence_opener(line, i) is .Some(fc) then
+  if is_fence_opener(d, i) is .Some(fc) then
     emit(mut out, i, n, Tone.StringLit)
     state.mode = .MarkdownFence
     state.fence_char = fc
     return
-  if line.byte(i) == '#' then
+  if d[i] == '#' then
     let h = i
-    while h < n and line.byte(h) == '#'
+    while h < n and d[h] == '#'
       h += 1
-    if h == n or line.byte(h) == ' ' then
+    if h == n or d[h] == ' ' then
       emit(mut out, i, n, Tone.Keyword)
       return
-  if line.byte(i) == '>' then
+  if d[i] == '>' then
     emit(mut out, i, n, Tone.Comment)
     return
-  if (line.byte(i) == '-' or line.byte(i) == '*' or line.byte(i) == '+') and i + 1 < n and line.byte(i + 1) == ' ' then
+  if (d[i] == '-' or d[i] == '*' or d[i] == '+') and i + 1 < n and d[i + 1] == ' ' then
     emit(mut out, i, i + 1, Tone.Punctuation)
     i += 1
   while i < n
-    let b = line.byte(i)
+    let b = d[i]
     if b == '`' then
-      let close = find_byte(line, i + 1, n, '`')
+      let close = find_byte(d, i + 1, n, '`')
       let end = if close < n then close + 1 else n
       emit(mut out, i, end, Tone.StringLit)
       i = end
-    else if (b == '*' or b == '_') and i + 1 < n and line.byte(i + 1) == b then
-      case find_lit(line, i + 2, if b == '*' then "**" else "__", false) of
-        .Some(at) ->
-          emit(mut out, i, at + 2, Tone.Constant)
-          i = at + 2
-        .None ->
-          emit(mut out, i, i + 2, Tone.Plain)
-          i += 2
+    else if (b == '*' or b == '_') and i + 1 < n and d[i + 1] == b then
+      let pat = if b == '*' then b"**" else b"__"
+      let at = find(d, i + 2, n, pat)
+      if at < n then
+        emit(mut out, i, at + 2, Tone.Constant)
+        i = at + 2
+      else
+        emit(mut out, i, i + 2, Tone.Plain)
+        i += 2
     else if b == '[' then
-      let close_br = find_byte(line, i + 1, n, ']')
-      if close_br + 1 < n and line.byte(close_br + 1) == '(' then
-        let close_p = find_byte(line, close_br + 2, n, ')')
+      let close_br = find_byte(d, i + 1, n, ']')
+      if close_br + 1 < n and d[close_br + 1] == '(' then
+        let close_p = find_byte(d, close_br + 2, n, ')')
         if close_p < n then
           emit(mut out, i, close_br + 1, Tone.Function)
           emit(mut out, close_br + 1, close_p + 1, Tone.Info)
@@ -1054,9 +1774,10 @@ def lex_markdown(mut state : LexState, line : str, mut out : Vec Span) =
       emit(mut out, i, i + 1, Tone.Plain)
       i += 1
     else
-      let nxt = advance_char(line, i)
-      emit(mut out, i, nxt, Tone.Plain)
-      i = nxt
+      let hit1 = find_byte3(d, i + 1, n, '`', '*', '[')
+      let hit = find_byte(d, i + 1, hit1, '_')
+      emit(mut out, i, hit, Tone.Plain)
+      i = hit
 
 -- ---------------------------------------------------------------------------
 -- Top-level stateful dispatch
@@ -1064,16 +1785,13 @@ def lex_markdown(mut state : LexState, line : str, mut out : Vec Span) =
 
 def native_syntax_key(lang : LangId) -> Option str =
   case lang of
-    .Blood     -> .Some("blood")
-    .Rust      -> .Some("rust")
-    .WebScript -> .Some("tsx")
-    .Python    -> .Some("python")
-    .Shell     -> .Some("sh")
-    .Json      -> .Some("json")
-    .C         -> .Some("c")
-    .Sql       -> .Some("sql")
-    .Diff      -> .Some("diff")
-    _          -> .None
+    .Blood  -> .Some("blood")
+    .Python -> .Some("python")
+    .Shell  -> .Some("sh")
+    .C      -> .Some("c")
+    .Sql    -> .Some("sql")
+    .Diff   -> .Some("diff")
+    _       -> .None
 
 --- Lexes one physical line of `lang`, mutating `state` for multi-line persistence and appending
 --- half-open UTF-8 byte spans into `out`.
@@ -1086,12 +1804,17 @@ pub def lex_line(lang : LangId, mut state : LexState, line : str, mut out : Vec 
       state.native_ready = true
     syntax_lex_line(mut state.native, line, mut out)
     return
+  let d : [u8] = line
   case lang of
-    .Dockerfile -> lex_dockerfile(line, mut out)
-    .Makefile   -> lex_makefile(line, mut out)
-    .Yaml       -> lex_yaml(line, mut out)
-    .Toml       -> lex_toml(mut state, line, mut out)
-    .Html       -> lex_html(mut state, line, mut out)
-    .Css        -> lex_css(mut state, line, mut out)
-    .Markdown   -> lex_markdown(mut state, line, mut out)
-    _           -> lex_code(lang, mut state, line, mut out)
+    .Json       -> lex_json(mut state, d, mut out)
+    .WebScript  -> lex_webscript(mut state, d, mut out)
+    .Rust       -> lex_rust(mut state, d, mut out)
+    .BloodMl    -> lex_blood_ml(mut state, d, mut out)
+    .Html       -> lex_html(mut state, d, mut out)
+    .Css        -> lex_css(mut state, d, mut out)
+    .Dockerfile -> lex_dockerfile(d, mut out)
+    .Makefile   -> lex_makefile(d, mut out)
+    .Yaml       -> lex_yaml(d, mut out)
+    .Toml       -> lex_toml(mut state, d, mut out)
+    .Markdown   -> lex_markdown(mut state, d, mut out)
+    _           -> lex_code(lang, mut state, d, mut out)

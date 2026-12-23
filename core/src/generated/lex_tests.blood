@@ -153,3 +153,39 @@ test "YAML, TOML, HTML, CSS, Markdown, Dockerfile, and Makefile lexers emit stru
     assert has_token(mk1, spans, "build", syntax.Tone.Function)
     assert has_token(mk1, spans, "$$(SRCS)", syntax.Tone.Variable)
 }
+
+test "SIMD JSON/JSONC, TypeScript, and Rust lexers preserve full token and multiline state fidelity" {
+    let spans: Vec<syntax.Span> = []
+    let jst = pdiff_core.lex.LexState.initial()
+    let j1 = "  \"msg\": \"hi \\\"ok\\\"\", \"n\": -4.5, \"ok\": true, \"x\": null /* cmt"
+    pdiff_core.lex.lex_line(.Json, mut jst, j1, mut spans)
+    assert spans_valid(j1, spans) && jst.mode == pdiff_core.lex.BlockMode.BlockComment
+    assert has_token(j1, spans, "\"msg\"", syntax.Tone.Property)
+    assert has_token(j1, spans, "\"hi \\\"ok\\\"\"", syntax.Tone.StringLit)
+    assert has_token(j1, spans, "-4.5", syntax.Tone.Number)
+    assert has_token(j1, spans, "true", syntax.Tone.Constant)
+    assert has_token(j1, spans, "null", syntax.Tone.Constant)
+    pdiff_core.lex.lex_line(.Json, mut jst, "end */ // tail", mut spans)
+    assert jst.mode == pdiff_core.lex.BlockMode.Normal && has_token("end */ // tail", spans, "// tail", syntax.Tone.Comment)
+    let tst = pdiff_core.lex.LexState.initial()
+    let t1 = "export async function f(x: number): Promise<void> { return `hi $${x}"
+    pdiff_core.lex.lex_line(.WebScript, mut tst, t1, mut spans)
+    assert spans_valid(t1, spans) && tst.mode == pdiff_core.lex.BlockMode.BacktickStr
+    assert has_token(t1, spans, "export", syntax.Tone.Keyword)
+    assert has_token(t1, spans, "async", syntax.Tone.Keyword)
+    assert has_token(t1, spans, "number", syntax.Tone.Type)
+    assert has_token(t1, spans, "Promise", syntax.Tone.Type)
+    assert has_token(t1, spans, "x", syntax.Tone.Variable)
+    pdiff_core.lex.lex_line(.WebScript, mut tst, "done`; }", mut spans)
+    assert tst.mode == pdiff_core.lex.BlockMode.Normal
+    let rst = pdiff_core.lex.LexState.initial()
+    let r1 = "#[inline] pub fn f<'a>(s: &'a str) { let r = r#\"raw \"q\"\"#; vec!(1); /* open"
+    pdiff_core.lex.lex_line(.Rust, mut rst, r1, mut spans)
+    assert spans_valid(r1, spans) && rst.mode == pdiff_core.lex.BlockMode.BlockComment
+    assert has_token(r1, spans, "#[inline]", syntax.Tone.Info)
+    assert has_token(r1, spans, "'a", syntax.Tone.Info)
+    assert has_token(r1, spans, "r#\"raw \"q\"\"#", syntax.Tone.StringLit)
+    assert has_token(r1, spans, "vec", syntax.Tone.Function)
+    pdiff_core.lex.lex_line(.Rust, mut rst, "close */", mut spans)
+    assert rst.mode == pdiff_core.lex.BlockMode.Normal
+}

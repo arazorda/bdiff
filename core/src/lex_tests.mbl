@@ -153,3 +153,41 @@ test "YAML, TOML, HTML, CSS, Markdown, Dockerfile, and Makefile lexers emit stru
   lex_line(.Makefile, mut mkst, mk1, mut spans)
   assert has_token(mk1, spans, "build", Tone.Function)
   assert has_token(mk1, spans, "$$(SRCS)", Tone.Variable)
+
+test "SIMD JSON/JSONC, TypeScript, and Rust lexers preserve full token and multiline state fidelity" =
+  let spans : Vec Span = []
+  -- JSON + JSONC comments, keys, escaped strings, numbers, bool/null
+  let jst = LexState.initial()
+  let j1 = "  \"msg\": \"hi \\\"ok\\\"\", \"n\": -4.5, \"ok\": true, \"x\": null /* cmt"
+  lex_line(.Json, mut jst, j1, mut spans)
+  assert spans_valid(j1, spans) and jst.mode == BlockMode.BlockComment
+  assert has_token(j1, spans, "\"msg\"", Tone.Property)
+  assert has_token(j1, spans, "\"hi \\\"ok\\\"\"", Tone.StringLit)
+  assert has_token(j1, spans, "-4.5", Tone.Number)
+  assert has_token(j1, spans, "true", Tone.Constant)
+  assert has_token(j1, spans, "null", Tone.Constant)
+  lex_line(.Json, mut jst, "end */ // tail", mut spans)
+  assert jst.mode == BlockMode.Normal and has_token("end */ // tail", spans, "// tail", Tone.Comment)
+  -- TypeScript keywords, types, decorators, multiline template literal + interpolation
+  let tst = LexState.initial()
+  let t1 = "export async function f(x: number): Promise<void> { return `hi $${x}"
+  lex_line(.WebScript, mut tst, t1, mut spans)
+  assert spans_valid(t1, spans) and tst.mode == BlockMode.BacktickStr
+  assert has_token(t1, spans, "export", Tone.Keyword)
+  assert has_token(t1, spans, "async", Tone.Keyword)
+  assert has_token(t1, spans, "number", Tone.Type)
+  assert has_token(t1, spans, "Promise", Tone.Type)
+  assert has_token(t1, spans, "x", Tone.Variable)
+  lex_line(.WebScript, mut tst, "done`; }", mut spans)
+  assert tst.mode == BlockMode.Normal
+  -- Rust attributes, lifetimes, raw strings, macros, and multiline block comments
+  let rst = LexState.initial()
+  let r1 = "#[inline] pub fn f<'a>(s: &'a str) { let r = r#\"raw \"q\"\"#; vec!(1); /* open"
+  lex_line(.Rust, mut rst, r1, mut spans)
+  assert spans_valid(r1, spans) and rst.mode == BlockMode.BlockComment
+  assert has_token(r1, spans, "#[inline]", Tone.Info)
+  assert has_token(r1, spans, "'a", Tone.Info)
+  assert has_token(r1, spans, "r#\"raw \"q\"\"#", Tone.StringLit)
+  assert has_token(r1, spans, "vec", Tone.Function)
+  lex_line(.Rust, mut rst, "close */", mut spans)
+  assert rst.mode == BlockMode.Normal
