@@ -418,7 +418,7 @@ test "session totals and status badges" {
     assert s.total_deleted() == 3
 }
 
-test "v0.02 split, gap, and intraline helpers" {
+test "v0.0.2 split, gap, and intraline helpers" {
     let g = ContextGap { old_start: 5, old_end: 19, new_start: 5, new_end: 19 }
     assert g.hidden_lines() == 14
     let empty_g = ContextGap { old_start: 10, old_end: 10, new_start: 10, new_end: 10 }
@@ -436,7 +436,7 @@ test "v0.02 split, gap, and intraline helpers" {
     assert ViewMode.Unified != ViewMode.Split
 }
 
-test "v0.03 overlay, search, and command model types" {
+test "v0.0.3 overlay, search, and command model types" {
     let hit = FuzzyHit { idx: 2, score: 42 }
     assert hit.idx == 2 && hit.score == 42
     let m = SearchMatch { row_idx: 5, split_row_idx: 3, side: .Right, start: 4, end: 9 }
@@ -447,7 +447,7 @@ test "v0.03 overlay, search, and command model types" {
     assert cmd.id == .ToggleSplit && cmd.shortcut == "s"
 }
 
-test "v0.04 patch, rename, merge-base, and diff option model types" {
+test "v0.0.4 patch, rename, merge-base, and diff option model types" {
     assert FileStatus.Renamed.badge() == "R"
     assert FileStatus.Renamed.label() == "renamed"
     assert FileStatus.Copied.badge() == "C"
@@ -464,7 +464,7 @@ test "v0.04 patch, rename, merge-base, and diff option model types" {
     assert CommandId.ToggleIgnoreWhitespace != CommandId.ToggleDiffAlgorithm
 }
 
-test "v0.05 theme command ids and loaded diff lang_name" {
+test "v0.0.5 theme command ids and loaded diff lang_name" {
     let d = LoadedFileDiff { path: "src/model.mbl", lang_name: "blood-ml" }
     assert d.lang_name == "blood-ml"
     let n = LoadedFileDiff.notice("a.txt", "No text differences")
