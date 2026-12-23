@@ -1,0 +1,204 @@
+--- Tests for `pdiff_core.lex` (30-language detection, shebangs, and stateful line lexing).
+module pdiff_core.lex_tests
+
+import pdiff_core.lex (
+  BlockMode, LangId, LexState, detect_lang_id, detect_lang_with_shebang, lang_name, lex_line,
+)
+
+import syntax (Span, Tone)
+
+def has_token(line : str, spans : Vec Span, text : str, tone : Tone) -> bool =
+  for sp in spans
+    if sp.tone == tone and sp.end <= line.len() and line[sp.start..sp.end] == text then
+      return true
+  false
+
+def spans_valid(line : str, spans : Vec Span) -> bool =
+  let prev_end : u64 = 0
+  for sp in spans
+    if sp.start > sp.end or sp.end > line.len() or sp.start < prev_end then return false
+    prev_end = sp.end
+  true
+
+test "detect_lang_id recognizes extensions and special filenames across 30 languages" =
+  assert detect_lang_id("core/src/lex.mbl") == LangId.BloodMl
+  assert lang_name(.BloodMl) == "blood-ml"
+  assert detect_lang_id("main.blood") == LangId.Blood
+  assert detect_lang_id("package.lock") == LangId.Blood
+  assert detect_lang_id("Cargo.lock") == LangId.Toml
+  assert detect_lang_id("src/lib.rs") == LangId.Rust
+  assert detect_lang_id("src/app.tsx") == LangId.WebScript
+  assert lang_name(.WebScript) == "ts/js"
+  assert detect_lang_id("server.go") == LangId.Go
+  assert detect_lang_id("build.zig") == LangId.Zig
+  assert detect_lang_id("engine.cpp") == LangId.Cpp
+  assert lang_name(.Cpp) == "c++"
+  assert detect_lang_id("App.java") == LangId.Java
+  assert detect_lang_id("Main.kt") == LangId.Kotlin
+  assert detect_lang_id("View.swift") == LangId.Swift
+  assert detect_lang_id("Program.cs") == LangId.CSharp
+  assert lang_name(.CSharp) == "c#"
+  assert detect_lang_id("Gemfile") == LangId.Ruby
+  assert detect_lang_id("init.lua") == LangId.Lua
+  assert detect_lang_id("Parser.hs") == LangId.Haskell
+  assert detect_lang_id("config.yaml") == LangId.Yaml
+  assert detect_lang_id("Cargo.toml") == LangId.Toml
+  assert detect_lang_id("README.md") == LangId.Markdown
+  assert detect_lang_id("index.html") == LangId.Html
+  assert detect_lang_id("styles.scss") == LangId.Css
+  assert detect_lang_id("schema.sql") == LangId.Sql
+  assert detect_lang_id("deploy/Dockerfile.prod") == LangId.Dockerfile
+  assert detect_lang_id("GNUmakefile") == LangId.Makefile
+  assert detect_lang_id("flake.nix") == LangId.Nix
+  assert detect_lang_id("api.proto") == LangId.Proto
+  assert detect_lang_id("fix.patch") == LangId.Diff
+  assert detect_lang_id(".env.local") == LangId.Shell
+  assert detect_lang_id("unknown_file") == LangId.Plain
+
+test "detect_lang_with_shebang falls back to shebang for extensionless scripts" =
+  assert detect_lang_with_shebang("bin/tool", "#!/usr/bin/env python3") == LangId.Python
+  assert detect_lang_with_shebang("bin/run", "#!/bin/bash") == LangId.Shell
+  assert detect_lang_with_shebang("bin/cli", "#!/usr/bin/env -S deno run") == LangId.WebScript
+  assert detect_lang_with_shebang("bin/rb", "#!/usr/bin/env ruby") == LangId.Ruby
+  assert detect_lang_with_shebang("bin/script", "#!/usr/bin/env lua") == LangId.Lua
+  -- Explicit extension wins over shebang
+  assert detect_lang_with_shebang("script.mbl", "#!/bin/sh") == LangId.BloodMl
+
+test "BloodMl lexer highlights keywords, types, variants, attributes, comments, and strings" =
+  let st = LexState.initial()
+  let spans : Vec Span = []
+  let l1 = "pub def greet(name : str) -> Option u64 = .Some(42) -- note"
+  lex_line(.BloodMl, mut st, l1, mut spans)
+  assert spans_valid(l1, spans)
+  assert has_token(l1, spans, "pub", Tone.Keyword)
+  assert has_token(l1, spans, "def", Tone.Keyword)
+  assert has_token(l1, spans, "greet", Tone.Function)
+  assert has_token(l1, spans, "str", Tone.Type)
+  assert has_token(l1, spans, "Option", Tone.Type)
+  assert has_token(l1, spans, "u64", Tone.Type)
+  assert has_token(l1, spans, ".Some", Tone.Constant)
+  assert has_token(l1, spans, "42", Tone.Number)
+  assert has_token(l1, spans, "-- note", Tone.Comment)
+  let l2 = "@inline let msg = \"hi $${user}\" |> r\"raw\""
+  lex_line(.BloodMl, mut st, l2, mut spans)
+  assert spans_valid(l2, spans)
+  assert has_token(l2, spans, "@inline", Tone.Info)
+  assert has_token(l2, spans, "user", Tone.Variable)
+  assert has_token(l2, spans, "r\"raw\"", Tone.StringLit)
+  -- Multiline triple-quoted string persists across lines
+  lex_line(.BloodMl, mut st, "let doc = \"\"\"hello", mut spans)
+  assert st.mode == BlockMode.TripleDouble
+  lex_line(.BloodMl, mut st, "still inside", mut spans)
+  assert st.mode == BlockMode.TripleDouble
+  assert spans[0].tone == Tone.StringLit
+  lex_line(.BloodMl, mut st, "end\"\"\" + 1", mut spans)
+  assert st.mode == BlockMode.Normal
+  assert has_token("end\"\"\" + 1", spans, "1", Tone.Number)
+
+test "C-family lexers handle Go, Zig, and C++ with multi-line block comments and raw strings" =
+  let st = LexState.initial()
+  let spans : Vec Span = []
+  let go1 = "func Serve(port int) error { /* start"
+  lex_line(.Go, mut st, go1, mut spans)
+  assert st.mode == BlockMode.BlockComment
+  assert has_token(go1, spans, "func", Tone.Keyword)
+  assert has_token(go1, spans, "int", Tone.Type)
+  lex_line(.Go, mut st, "middle comment", mut spans)
+  assert st.mode == BlockMode.BlockComment
+  assert spans[0].tone == Tone.Comment
+  lex_line(.Go, mut st, "end */ return nil }", mut spans)
+  assert st.mode == BlockMode.Normal
+  assert has_token("end */ return nil }", spans, "return", Tone.Keyword)
+  assert has_token("end */ return nil }", spans, "nil", Tone.Constant)
+  -- Zig comptime + @import + multiline \\ string
+  let zst = LexState.initial()
+  let zig1 = "const std = @import(\"std\");"
+  lex_line(.Zig, mut zst, zig1, mut spans)
+  assert has_token(zig1, spans, "const", Tone.Keyword)
+  assert has_token(zig1, spans, "@import", Tone.Info)
+  assert has_token(zig1, spans, "\"std\"", Tone.StringLit)
+  lex_line(.Zig, mut zst, "    \\\\raw zig line", mut spans)
+  assert has_token("    \\\\raw zig line", spans, "\\\\raw zig line", Tone.StringLit)
+  -- C++ preprocessor + keywords
+  let cst = LexState.initial()
+  let cpp1 = "#include <vector>"
+  lex_line(.Cpp, mut cst, cpp1, mut spans)
+  assert has_token(cpp1, spans, "#include", Tone.Info)
+
+test "Haskell nested comments and Lua multi-line comments persist state accurately" =
+  let hst = LexState.initial()
+  let spans : Vec Span = []
+  lex_line(.Haskell, mut hst, "foo {- outer {- inner -}", mut spans)
+  assert hst.mode == BlockMode.HaskellComment
+  assert hst.depth == 1
+  lex_line(.Haskell, mut hst, "still commented -} where", mut spans)
+  assert hst.mode == BlockMode.Normal
+  assert has_token("still commented -} where", spans, "where", Tone.Keyword)
+  let lst = LexState.initial()
+  lex_line(.Lua, mut lst, "local x = 1 --[[ block", mut spans)
+  assert lst.mode == BlockMode.LuaComment
+  lex_line(.Lua, mut lst, "end ]] return x", mut spans)
+  assert lst.mode == BlockMode.Normal
+  assert has_token("end ]] return x", spans, "return", Tone.Keyword)
+
+test "YAML, TOML, HTML, CSS, Markdown, Dockerfile, and Makefile lexers emit structured tones" =
+  let spans : Vec Span = []
+  let yst = LexState.initial()
+  let y1 = "  timeout: 30 # seconds"
+  lex_line(.Yaml, mut yst, y1, mut spans)
+  assert has_token(y1, spans, "timeout", Tone.Property)
+  assert has_token(y1, spans, "30", Tone.Number)
+  assert has_token(y1, spans, "# seconds", Tone.Comment)
+  let tst = LexState.initial()
+  lex_line(.Toml, mut tst, "[package]", mut spans)
+  assert has_token("[package]", spans, "[package]", Tone.Type)
+  lex_line(.Toml, mut tst, "enabled = true", mut spans)
+  assert has_token("enabled = true", spans, "enabled", Tone.Property)
+  assert has_token("enabled = true", spans, "true", Tone.Constant)
+  let hst = LexState.initial()
+  let h1 = "<div class=\"card\"><!-- open"
+  lex_line(.Html, mut hst, h1, mut spans)
+  assert hst.mode == BlockMode.HtmlComment
+  assert has_token(h1, spans, "div", Tone.Keyword)
+  assert has_token(h1, spans, "class", Tone.Property)
+  assert has_token(h1, spans, "\"card\"", Tone.StringLit)
+  lex_line(.Html, mut hst, "close --><span>&amp;</span>", mut spans)
+  assert hst.mode == BlockMode.Normal
+  assert has_token("close --><span>&amp;</span>", spans, "&amp;", Tone.Constant)
+  let cst = LexState.initial()
+  let c1 = "  color: #58a6ff; /* accent */"
+  lex_line(.Css, mut cst, c1, mut spans)
+  assert has_token(c1, spans, "color", Tone.Property)
+  assert has_token(c1, spans, "#58a6ff", Tone.Constant)
+  let mst = LexState.initial()
+  lex_line(.Markdown, mut mst, "# Heading", mut spans)
+  assert has_token("# Heading", spans, "# Heading", Tone.Keyword)
+  lex_line(.Markdown, mut mst, "```rust", mut spans)
+  assert mst.mode == BlockMode.MarkdownFence
+  lex_line(.Markdown, mut mst, "fn main() {}", mut spans)
+  assert spans[0].tone == Tone.Info
+  lex_line(.Markdown, mut mst, "```", mut spans)
+  assert mst.mode == BlockMode.Normal
+  let dst = LexState.initial()
+  lex_line(.Dockerfile, mut dst, "FROM rust:1.80 AS builder", mut spans)
+  assert has_token("FROM rust:1.80 AS builder", spans, "FROM", Tone.Keyword)
+  assert has_token("FROM rust:1.80 AS builder", spans, "AS", Tone.Keyword)
+  let mkst = LexState.initial()
+  let mk1 = "build: $$(SRCS)"
+  lex_line(.Makefile, mut mkst, mk1, mut spans)
+  assert has_token(mk1, spans, "build", Tone.Function)
+  assert has_token(mk1, spans, "$$(SRCS)", Tone.Variable)
+
+test "native pkg/syntax delegation and non-ASCII UTF-8 safety work cleanly" =
+  let rst = LexState.initial()
+  let spans : Vec Span = []
+  let rline = "pub fn café() -> i32 { 42 } // résumé"
+  lex_line(.Rust, mut rst, rline, mut spans)
+  assert spans_valid(rline, spans)
+  assert has_token(rline, spans, "pub", Tone.Keyword)
+  let mbl_st = LexState.initial()
+  let mline = "let café = \"héllo 世界\" -- 日本語"
+  lex_line(.BloodMl, mut mbl_st, mline, mut spans)
+  assert spans_valid(mline, spans)
+  assert has_token(mline, spans, "\"héllo 世界\"", Tone.StringLit)
+  assert has_token(mline, spans, "-- 日本語", Tone.Comment)
