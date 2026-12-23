@@ -29,7 +29,7 @@ pub fn sync_vlist(mut vl: tui.VList, row_count: u64) {
     }
 }
 
-/// Renders the full `pdiff` v0.05 interface using a retained `tui.VList` for virtualized scrolling.
+/// Renders the full `pdiff` v0.0.6 interface using a retained `tui.VList` for virtualized scrolling.
 pub fn draw_with_vlist(mut s: pdiff_core.state.AppState, mut vl: tui.VList, chord: pdiff_tui.keys.KeyBuffer, mut v: tui.View<UiMsg>) {
     let term_cols = v.width().to_u64()
     let term_rows = v.height().to_u64()
@@ -68,11 +68,13 @@ priv fn draw_header(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme
     let accent = rgba_to_tui(th.accent)
     let add_fg = rgba_to_tui(th.status_added)
     let del_fg = rgba_to_tui(th.status_deleted)
+    let viewed_fg = rgba_to_tui(th.viewed_fg)
+    let note_fg = rgba_to_tui(th.note_border)
     let hunk_fg = rgba_to_tui(th.hunk_fg)
     v.row_keyed("header", width: .Fill, height: .fixed(1), background: header_bg, padding: tui.Insets.x(1), gap: 1) { mut v =>
         v.rich(tui.TextOptions { foreground: fg, background: header_bg }, { mut v =>
             v.span("pdiff", tui.Style { foreground: accent, bold: true })
-            v.span(" v0.05", tui.Style { foreground: muted })
+            v.span(" v0.0.6", tui.Style { foreground: muted })
         })
         if term_cols >= 60 && s.session.title.len() > 0 {
             let safe_title = sanitize_single_line(s.session.title)
@@ -97,6 +99,13 @@ priv fn draw_header(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme
                         }
                         v.span("  hunk ${h_num}/${h_total}", tui.Style { foreground: hunk_fg })
                     }
+                    let v_cnt = pdiff_core.state.viewed_count(s)
+                    if v_cnt > 0 {
+                        v.span("  ✓ ${v_cnt}/${s.session.files.len()}", tui.Style { foreground: viewed_fg, bold: true })
+                    }
+                    if !s.notes.is_empty() {
+                        v.span("  notes:${s.notes.len()}", tui.Style { foreground: note_fg, bold: true })
+                    }
                 })
             }
             .None => {
@@ -117,6 +126,8 @@ priv fn draw_sidebar(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Them
     let dir_fg = rgba_to_tui(th.tree_dir_fg)
     let add_fg = rgba_to_tui(th.status_added)
     let del_fg = rgba_to_tui(th.status_deleted)
+    let viewed_fg = rgba_to_tui(th.viewed_fg)
+    let note_fg = rgba_to_tui(th.note_border)
     let file_n = s.session.files.len()
     let vis_n = s.tree.visible_len()
     let list_rows: u64 = if vp_rows > 0 { vp_rows } else { 1 }
@@ -151,33 +162,47 @@ priv fn draw_sidebar(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Them
                 let indent = repeat_spaces(indent_n)
                 let is_cursor = vrow == s.tree_cursor && s.focus == .Sidebar
                 let is_selected = !is_dir && s.tree.file_idx[node_idx] == .Some(s.selected_file)
+                let is_viewed = match s.tree.file_idx[node_idx] {
+                    .Some(fi) => fi < s.session.files.len() && s.session.files[fi].viewed,
+                    .None => false,
+                }
+                let file_notes: u64 = match s.tree.file_idx[node_idx] {
+                    .Some(fi) => {
+                        if fi < s.session.files.len() { pdiff_core.state.notes_count_for_file(s, s.session.files[fi].path) } else { 0 }
+                    }
+                    .None => 0,
+                }
                 let row_bg = if is_cursor { sel_bg } else if is_selected { surface_alt } else { surface }
-                let row_fg = if is_dir { dir_fg } else if is_cursor || is_selected { fg } else { muted }
-                let marker = if is_cursor { "▸" } else if is_selected { "│" } else { " " }
-                let marker_fg = if is_cursor || is_selected { accent } else { muted }
+                let row_fg = if is_dir { dir_fg } else if is_cursor || is_selected { fg } else if is_viewed { viewed_fg } else { muted }
+                let marker = if is_cursor { "▸" } else if is_viewed { "✓" } else if is_selected { "│" } else { " " }
+                let marker_fg = if is_cursor { accent } else if is_viewed { viewed_fg } else if is_selected { accent } else { muted }
                 let safe_label = sanitize_single_line(s.tree.label[node_idx])
                 let n_add = s.tree.added[node_idx]
                 let n_del = s.tree.deleted[node_idx]
-                let show_stats = w_u64 >= 26 && (n_add > 0 || n_del > 0)
+                let show_stats = w_u64 >= 26 && (n_add > 0 || n_del > 0 || file_notes > 0)
                 let fixed_chrome = 6 + indent_n
                 let label_cols: u64 = if w_u64 > fixed_chrome + 4 { w_u64 - fixed_chrome } else { 4 }
                 v.indexed(vrow, { mut v =>
                     v.row_keyed("tree_row", width: .Fill, height: .fixed(1), background: row_bg, hover_background: sel_bg, padding: tui.Insets.x(1), gap: 1) { mut v =>
                         v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: row_fg, background: row_bg }, { mut v =>
-                            v.span("${marker} ${indent}", tui.Style { foreground: marker_fg, bold: is_cursor })
+                            v.span("${marker} ${indent}", tui.Style { foreground: marker_fg, bold: is_cursor || is_viewed })
                             if is_dir {
                                 let chev = if s.tree.collapsed[node_idx] { "▸ " } else { "▾ " }
                                 v.span(chev, tui.Style { foreground: dir_fg, bold: true })
                                 v.span(ui.tokens.fit(safe_label, label_cols, .Right), tui.Style { foreground: dir_fg, bold: is_cursor })
                             } else {
                                 let st = s.tree.status[node_idx]
-                                let badge_fg = rgba_to_tui(pdiff_core.highlight.status_color(st, th))
+                                let badge_fg = if is_viewed { viewed_fg } else { rgba_to_tui(pdiff_core.highlight.status_color(st, th)) }
                                 v.span("${st.badge()} ", tui.Style { foreground: badge_fg, bold: true })
-                                v.span(ui.tokens.fit(safe_label, label_cols, .Left), tui.Style { foreground: row_fg, bold: is_cursor || is_selected })
+                                v.span(ui.tokens.fit(safe_label, label_cols, .Left), tui.Style { foreground: row_fg, bold: is_cursor || is_selected, dim: is_viewed && !is_cursor && !is_selected })
                             }
                         })
                         if show_stats {
                             v.rich(tui.TextOptions { foreground: muted, background: row_bg }, { mut v =>
+                                if file_notes > 0 {
+                                    v.span("·${file_notes}", tui.Style { foreground: note_fg, bold: true })
+                                    if n_add > 0 || n_del > 0 { v.span(" ", tui.Style { foreground: muted }) }
+                                }
                                 if n_add > 0 {
                                     v.span("+${n_add}", tui.Style { foreground: add_fg })
                                 }
@@ -349,8 +374,58 @@ priv fn draw_overlay(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Them
         .FilePicker => draw_file_picker(s, th, term_cols, term_rows, mut v),
         .CommandPalette => draw_command_palette(s, th, term_cols, term_rows, mut v),
         .Search => draw_search_bar(s, th, term_cols, term_rows, mut v),
-        .NoteEditor => (),
+        .NoteEditor => draw_note_editor(s, th, term_cols, term_rows, mut v),
     }
+}
+
+priv fn draw_note_editor(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme, term_cols: u64, term_rows: u64, mut v: tui.View<UiMsg>) {
+    if term_cols < 16 || term_rows < 7 { return }
+    let ov_bg = rgba_to_tui(th.overlay_bg)
+    let note_border = rgba_to_tui(th.note_border)
+    let fg = rgba_to_tui(th.fg)
+    let muted = rgba_to_tui(th.fg_muted)
+    let accent = rgba_to_tui(th.accent)
+    let modal_w = min_u64(76, if term_cols > 4 { term_cols - 4 } else { term_cols })
+    let safe_q = sanitize_single_line(s.overlay_query)
+    let target_label = note_target_label(s)
+    v.overlay("note_editor", tui.Overlay { width: .fixed(modal_w.to_u16()), height: .fixed(5u16), background: ov_bg, border: tui.Border.Rounded, border_color: note_border, padding: tui.Insets.x(1), anchor: tui.Anchor.Center, backdrop: true, trap_focus: false }, { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text(target_label, width: .Fill, foreground: note_border, bold: true, cut: .Left)
+            v.text("Enter save · empty deletes · Esc cancel", foreground: muted)
+        }
+        v.divider(foreground: note_border, background: ov_bg, border: .Single)
+        v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: fg, background: ov_bg }, { mut v =>
+            v.span("> ", tui.Style { foreground: accent, bold: true })
+            v.span(safe_q, tui.Style { foreground: fg })
+            v.span("▏", tui.Style { foreground: note_border, bold: true })
+        })
+    })
+    v.on_backdrop_click(.Act { action: .CloseOverlay })
+}
+
+priv fn note_target_label(s: pdiff_core.state.AppState) -> str {
+    let path = match pdiff_core.state.selected_summary(s) {
+        .Some(sm) => sanitize_single_line(sm.path),
+        .None => "file",
+    }
+    let line_s = match s.active_diff {
+        .Some(d) => {
+            if s.note_target_row < d.rows.len() {
+                let r = d.rows[s.note_target_row]
+                match r.new_line {
+                    .Some(n) => ":L${n}",
+                    .None => {
+                        match r.old_line {
+                            .Some(o) => ":L${o}",
+                            .None => "",
+                        }
+                    }
+                }
+            } else { "" }
+        }
+        .None => "",
+    }
+    "Review Note · ${path}${line_s}"
 }
 
 priv fn min_u64(a: u64, b: u64) -> u64 {
@@ -565,9 +640,18 @@ priv fn split_side_code_cols(col_w: u64, num_w: u64) -> u64 {
     if col_w > gutter + 4 { col_w - gutter } else { 4 }
 }
 
-priv fn sync_vlist_unified(mut vl: tui.VList, diff: pdiff_core.model.LoadedFileDiff, wrap: bool, code_cols: u64) {
+priv fn active_file_path(s: pdiff_core.state.AppState) -> str {
+    match pdiff_core.state.selected_summary(s) {
+        .Some(sm) => sm.path,
+        .None => "",
+    }
+}
+
+priv fn sync_vlist_unified(mut vl: tui.VList, s: pdiff_core.state.AppState, diff: pdiff_core.model.LoadedFileDiff, wrap: bool, code_cols: u64) {
     let n = diff.rows.len()
-    if !wrap {
+    let path = active_file_path(s)
+    let has_notes = !s.notes.is_empty() && pdiff_core.state.notes_count_for_file(s, path) > 0
+    if !wrap && !has_notes {
         sync_vlist(mut vl, n)
         return
     }
@@ -575,69 +659,122 @@ priv fn sync_vlist_unified(mut vl: tui.VList, diff: pdiff_core.model.LoadedFileD
     let i: u64 = 0
     while i < n {
         let r = diff.rows[i]
-        let h: i64 = match r.kind {
-            .HunkHeader => 1,
-            .Notice => 1,
+        let base_h: i64 = if !wrap { 1 } else { match r.kind {
+            .HunkHeader | .Notice | .ConflictMarker => 1,
             _ => wrapped_line_count(r.text, code_cols).to_i64(),
-        }
-        let _ = vl.push(h)
+        } }
+        let extra: i64 = if has_notes && (pdiff_core.state.note_at_row(s, path, i) is .Some(_)) { 1 } else { 0 }
+        let _ = vl.push(base_h + extra)
         i += 1
     }
 }
 
-priv fn sync_vlist_split(mut vl: tui.VList, diff: pdiff_core.model.LoadedFileDiff, wrap: bool, left_code_cols: u64, right_code_cols: u64) {
+priv fn sync_vlist_split(mut vl: tui.VList, s: pdiff_core.state.AppState, diff: pdiff_core.model.LoadedFileDiff, wrap: bool, left_code_cols: u64, right_code_cols: u64) {
     let n = diff.split_rows.len()
-    if !wrap {
+    let path = active_file_path(s)
+    let has_notes = !s.notes.is_empty() && pdiff_core.state.notes_count_for_file(s, path) > 0
+    if !wrap && !has_notes {
         sync_vlist(mut vl, n)
         return
     }
     vl.clear()
     let i: u64 = 0
     while i < n {
-        let h: i64 = match diff.split_rows[i] {
-            .Full { .. } => 1,
+        let (base_h, extra): (i64, i64) = match diff.split_rows[i] {
+            .Full { row_idx } => {
+                let ex: i64 = if has_notes && (pdiff_core.state.note_at_row(s, path, row_idx) is .Some(_)) { 1 } else { 0 };
+                (1, ex)
+            }
             .Pair { left, right } => {
-                let lh = match left {
+                let lh = if !wrap { 1 } else { match left {
                     .Some(li) => {
                         if li < diff.rows.len() { wrapped_line_count(diff.rows[li].text, left_code_cols) } else { 1 }
                     }
                     .None => 1,
-                }
-                let rh = match right {
+                } }
+                let rh = if !wrap { 1 } else { match right {
                     .Some(ri) => {
                         if ri < diff.rows.len() { wrapped_line_count(diff.rows[ri].text, right_code_cols) } else { 1 }
                     }
                     .None => 1,
-                }
-                if lh >= rh { lh.to_i64() } else { rh.to_i64() }
+                } }
+                let bh = if lh >= rh { lh.to_i64() } else { rh.to_i64() }
+                let ex: i64 = if has_notes && (pair_note(s, path, left, right) is .Some(_)) { 1 } else { 0 };
+                (bh, ex)
             }
         }
-        let _ = vl.push(h)
+        let _ = vl.push(base_h + extra)
         i += 1
     }
 }
 
+priv fn pair_note(s: pdiff_core.state.AppState, path: str, left: Option<u64>, right: Option<u64>) -> Option<pdiff_core.model.ReviewNote> {
+    match left {
+        .Some(li) => {
+            match pdiff_core.state.note_at_row(s, path, li) {
+                .Some(n) => return .Some(move n),
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    match right {
+        .Some(ri) => {
+            if right != left {
+                return pdiff_core.state.note_at_row(s, path, ri)
+            }
+        }
+        .None => (),
+    };
+    .None
+}
+
+priv fn draw_inline_note_row(note: pdiff_core.model.ReviewNote, num_w: u64, th: pdiff_core.highlight.Theme, mut v: tui.View<UiMsg>) {
+    let note_bg = rgba_to_tui(th.note_bg)
+    let note_border = rgba_to_tui(th.note_border)
+    let fg = rgba_to_tui(th.fg)
+    let pad = repeat_spaces(num_w * 2 + 1)
+    let safe_body = sanitize_single_line(note.body)
+    v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: fg, background: note_bg }, { mut v =>
+        v.span(" ${pad} ", tui.Style { foreground: note_border })
+        v.span("┃ ", tui.Style { foreground: note_border, bold: true })
+        v.span("note: ", tui.Style { foreground: note_border, bold: true })
+        v.span(safe_body, tui.Style { foreground: fg, italic: true })
+    })
+}
+
 priv fn draw_unified_diff(s: pdiff_core.state.AppState, diff: pdiff_core.model.LoadedFileDiff, th: pdiff_core.highlight.Theme, mut vl: tui.VList, diff_pane_w: u64, vp_rows: u64, num_w: u64, start_row: u64, mut v: tui.View<UiMsg>) {
     let code_cols = unified_code_cols(diff_pane_w, num_w)
-    sync_vlist_unified(mut vl, diff, s.wrap_lines, code_cols)
+    let path = active_file_path(s)
+    let has_notes = !s.notes.is_empty() && pdiff_core.state.notes_count_for_file(s, path) > 0
+    sync_vlist_unified(mut vl, s, diff, s.wrap_lines, code_cols)
     let vh = vp_rows.to_i64()
-    let target_y = if s.wrap_lines { vl.top(start_row) } else { start_row.to_i64() }
+    let target_y = if s.wrap_lines || has_notes { vl.top(start_row) } else { start_row.to_i64() }
     vl.scroll_to(target_y, vh)
     let vr = vl.visible_range(vh, 0)
     let emitted: u64 = 0
     let idx = vr.first
     while idx < vr.end && emitted < vp_rows {
         let row = diff.rows[idx]
-        if s.wrap_lines && !(row.kind is .HunkHeader) && !(row.kind is .Notice) {
-            let skip_sub: u64 = if idx == vr.first && vr.offset_y > vr.first_y {
-                (vr.offset_y - vr.first_y).to_u64()
-            } else {
-                0
-            }
-            emitted += draw_unified_wrapped_row(row, idx, s.search_matches, s.active_match, th, num_w, code_cols, skip_sub, vp_rows - emitted, mut v)
+        let skip_sub: u64 = if idx == vr.first && vr.offset_y > vr.first_y {
+            (vr.offset_y - vr.first_y).to_u64()
         } else {
+            0
+        }
+        if s.wrap_lines && !(row.kind is .HunkHeader) && !(row.kind is .Notice) && !(row.kind is .ConflictMarker) {
+            emitted += draw_unified_wrapped_row(row, idx, s.search_matches, s.active_match, th, num_w, code_cols, skip_sub, vp_rows - emitted, mut v)
+        } else if skip_sub == 0 {
             draw_unified_row(row, idx, diff, s.search_matches, s.active_match, th, num_w, s.scroll_x, mut v)
             emitted += 1
+        }
+        if has_notes && emitted < vp_rows {
+            match pdiff_core.state.note_at_row(s, path, idx) {
+                .Some(note) => {
+                    draw_inline_note_row(note, num_w, th, mut v)
+                    emitted += 1
+                }
+                .None => (),
+            }
         }
         idx += 1
     }
@@ -647,32 +784,54 @@ priv fn draw_split_diff(s: pdiff_core.state.AppState, diff: pdiff_core.model.Loa
     let (left_w, right_w) = split_col_widths(diff_pane_w)
     let left_code_cols = split_side_code_cols(left_w.to_u64(), num_w)
     let right_code_cols = split_side_code_cols(right_w.to_u64(), num_w)
-    sync_vlist_split(mut vl, diff, s.wrap_lines, left_code_cols, right_code_cols)
+    let path = active_file_path(s)
+    let has_notes = !s.notes.is_empty() && pdiff_core.state.notes_count_for_file(s, path) > 0
+    sync_vlist_split(mut vl, s, diff, s.wrap_lines, left_code_cols, right_code_cols)
     let vh = vp_rows.to_i64()
-    let target_y = if s.wrap_lines { vl.top(s.scroll_y) } else { s.scroll_y.to_i64() }
+    let target_y = if s.wrap_lines || has_notes { vl.top(s.scroll_y) } else { s.scroll_y.to_i64() }
     vl.scroll_to(target_y, vh)
     let vr = vl.visible_range(vh, 0)
     let emitted: u64 = 0
     let si = vr.first
     while si < vr.end && emitted < vp_rows {
+        let skip_sub: u64 = if si == vr.first && vr.offset_y > vr.first_y {
+            (vr.offset_y - vr.first_y).to_u64()
+        } else {
+            0
+        }
         match diff.split_rows[si] {
             .Full { row_idx } => {
                 if row_idx < diff.rows.len() {
-                    draw_unified_row(diff.rows[row_idx], row_idx, diff, s.search_matches, s.active_match, th, num_w, 0, mut v)
-                    emitted += 1
+                    if skip_sub == 0 {
+                        draw_unified_row(diff.rows[row_idx], row_idx, diff, s.search_matches, s.active_match, th, num_w, 0, mut v)
+                        emitted += 1
+                    }
+                    if has_notes && emitted < vp_rows {
+                        match pdiff_core.state.note_at_row(s, path, row_idx) {
+                            .Some(note) => {
+                                draw_inline_note_row(note, num_w, th, mut v)
+                                emitted += 1
+                            }
+                            .None => (),
+                        }
+                    }
                 }
             }
             .Pair { left, right } => {
                 if s.wrap_lines {
-                    let skip_sub: u64 = if si == vr.first && vr.offset_y > vr.first_y {
-                        (vr.offset_y - vr.first_y).to_u64()
-                    } else {
-                        0
-                    }
                     emitted += draw_split_wrapped_pair(diff, left, right, s.search_matches, s.active_match, th, left_w, right_w, num_w, left_code_cols, right_code_cols, skip_sub, vp_rows - emitted, mut v)
-                } else {
+                } else if skip_sub == 0 {
                     draw_split_pair(diff, left, right, s.search_matches, s.active_match, th, left_w, right_w, num_w, s.scroll_x, mut v)
                     emitted += 1
+                }
+                if has_notes && emitted < vp_rows {
+                    match pair_note(s, path, left, right) {
+                        .Some(note) => {
+                            draw_inline_note_row(note, num_w, th, mut v)
+                            emitted += 1
+                        }
+                        .None => (),
+                    }
                 }
             }
         }
@@ -680,19 +839,27 @@ priv fn draw_split_diff(s: pdiff_core.state.AppState, diff: pdiff_core.model.Loa
     }
 }
 
+priv fn is_conflict_start_row(diff: pdiff_core.model.LoadedFileDiff, row_idx: u64) -> bool {
+    for c in diff.conflicts {
+        if c.start_row == row_idx { return true }
+    }
+    false
+}
+
 priv fn row_colors(row: pdiff_core.model.DiffRow, th: pdiff_core.highlight.Theme) -> (tui.Color, tui.Color, tui.Color) {
     let row_bg = match row.kind {
         .Added => rgba_to_tui(th.add_bg),
         .Deleted => rgba_to_tui(th.del_bg),
         .HunkHeader => rgba_to_tui(th.hunk_bg),
-        .ConflictMarker => rgba_to_tui(th.hunk_bg),
-        .ConflictOurs => rgba_to_tui(th.add_bg),
-        .ConflictTheirs => rgba_to_tui(th.del_bg),
+        .ConflictMarker => rgba_to_tui(th.conflict_marker_bg),
+        .ConflictOurs => rgba_to_tui(th.conflict_ours_bg),
+        .ConflictTheirs => rgba_to_tui(th.conflict_theirs_bg),
         .Context => rgba_to_tui(th.bg),
         .Notice => rgba_to_tui(th.bg),
     }
     let default_fg = match row.kind {
         .HunkHeader => rgba_to_tui(th.hunk_fg),
+        .ConflictMarker => rgba_to_tui(th.status_conflict),
         .Notice => rgba_to_tui(th.notice_fg),
         _ => rgba_to_tui(th.fg),
     }
@@ -700,6 +867,9 @@ priv fn row_colors(row: pdiff_core.model.DiffRow, th: pdiff_core.highlight.Theme
         .Added => rgba_to_tui(th.add_gutter_fg),
         .Deleted => rgba_to_tui(th.del_gutter_fg),
         .HunkHeader => rgba_to_tui(th.hunk_fg),
+        .ConflictMarker => rgba_to_tui(th.status_conflict),
+        .ConflictOurs => rgba_to_tui(th.accent),
+        .ConflictTheirs => rgba_to_tui(th.status_renamed),
         _ => rgba_to_tui(th.fg_muted),
     };
     (row_bg, default_fg, gutter_fg)
@@ -763,7 +933,25 @@ priv fn draw_unified_row(row: pdiff_core.model.DiffRow, row_idx: u64, diff: pdif
                 v.span("- ", tui.Style { foreground: gutter_fg, bold: true })
                 emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
             }
-            .Context | .ConflictMarker | .ConflictOurs | .ConflictTheirs => {
+            .ConflictMarker => {
+                let pad = repeat_spaces(num_w * 2 + 1)
+                v.span(" ${pad} ! ", tui.Style { foreground: gutter_fg, bold: true })
+                emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, 0, mut v)
+                if is_conflict_start_row(diff, row_idx) {
+                    v.span("  [1 ours · 2 theirs · 3 both]", tui.Style { foreground: expand_fg, bold: true })
+                }
+            }
+            .ConflictOurs => {
+                v.span(" ${old_col} ${new_col} ", tui.Style { foreground: gutter_fg, dim: true })
+                v.span("< ", tui.Style { foreground: gutter_fg, bold: true })
+                emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
+            }
+            .ConflictTheirs => {
+                v.span(" ${old_col} ${new_col} ", tui.Style { foreground: gutter_fg, dim: true })
+                v.span("> ", tui.Style { foreground: gutter_fg, bold: true })
+                emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
+            }
+            .Context => {
                 v.span(" ${old_col} ${new_col} ", tui.Style { foreground: gutter_fg, dim: true })
                 v.span("  ", tui.Style { foreground: gutter_fg })
                 emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
@@ -786,6 +974,8 @@ priv fn draw_unified_wrapped_row(row: pdiff_core.model.DiffRow, row_idx: u64, ma
     let sign = match row.kind {
         .Added => "+ ",
         .Deleted => "- ",
+        .ConflictOurs => "< ",
+        .ConflictTheirs => "> ",
         _ => "  ",
     }
     let emitted: u64 = 0
@@ -1201,18 +1391,16 @@ priv fn draw_footer(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme
             v.span(" cmds  ", lbl_st)
             v.span("/", key_st)
             v.span(" search  ", lbl_st)
+            v.span("v", key_st)
+            v.span(" viewed  ", lbl_st)
+            v.span("c", key_st)
+            v.span(" note  ", lbl_st)
+            v.span("a/x", key_st)
+            v.span(" stage  ", lbl_st)
             v.span("t", key_st)
             v.span(" theme  ", lbl_st)
-            v.span("y", key_st)
-            v.span(" copy  ", lbl_st)
             v.span("s", key_st)
             v.span(" split  ", lbl_st)
-            v.span("w", key_st)
-            v.span(" wrap  ", lbl_st)
-            v.span("e/E", key_st)
-            v.span(" expand  ", lbl_st)
-            v.span("]c/[c", key_st)
-            v.span(" hunk  ", lbl_st)
             v.span("q", key_st)
             v.span(" quit", lbl_st)
         })

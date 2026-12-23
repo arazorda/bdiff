@@ -7,6 +7,7 @@ import pdiff_core.highlight (Theme, status_color)
 import pdiff_core.model (
   DiffRow,
   LoadedFileDiff,
+  ReviewNote,
   SearchMatch,
   SpanStyle,
   StyledSpan,
@@ -23,9 +24,12 @@ import pdiff_core.state (
   active_hunk_header,
   current_hunk_index,
   hunk_count,
+  note_at_row,
+  notes_count_for_file,
   selected_summary,
   total_rows,
   update,
+  viewed_count,
 )
 
 import pdiff_tui.keys (KeyBuffer, diff_viewport_rows)
@@ -58,7 +62,7 @@ pub def sync_vlist(mut vl : VList, row_count : u64) =
     let _ = vl.push(1i64)
     i += 1
 
---- Renders the full `pdiff` v0.05 interface using a retained `tui.VList` for virtualized scrolling.
+--- Renders the full `pdiff` v0.0.6 interface using a retained `tui.VList` for virtualized scrolling.
 pub def draw_with_vlist(mut s : AppState, mut vl : VList, chord : KeyBuffer, mut v : View UiMsg) =
   let term_cols = v.width().to_u64()
   let term_rows = v.height().to_u64()
@@ -91,6 +95,8 @@ def draw_header(s : AppState, th : Theme, term_cols : u64, mut v : View UiMsg) =
   let accent = rgba_to_tui(th.accent)
   let add_fg = rgba_to_tui(th.status_added)
   let del_fg = rgba_to_tui(th.status_deleted)
+  let viewed_fg = rgba_to_tui(th.viewed_fg)
+  let note_fg = rgba_to_tui(th.note_border)
   let hunk_fg = rgba_to_tui(th.hunk_fg)
   v.row_keyed(
     "header",
@@ -102,7 +108,7 @@ def draw_header(s : AppState, th : Theme, term_cols : u64, mut v : View UiMsg) =
   ) \(mut v) ->
     v.rich(TextOptions { foreground = fg, background = header_bg }) \(mut v) ->
       v.span("pdiff", Style { foreground = accent, bold = true })
-      v.span(" v0.05", Style { foreground = muted })
+      v.span(" v0.0.6", Style { foreground = muted })
     if term_cols >= 60 and s.session.title.len() > 0 then
       let safe_title = sanitize_single_line(s.session.title)
       let shown_title = fit(safe_title, 24, .Right)
@@ -123,6 +129,11 @@ def draw_header(s : AppState, th : Theme, term_cols : u64, mut v : View UiMsg) =
               .Some(i) -> i + 1
               .None    -> 1
             v.span("  hunk ${h_num}/${h_total}", Style { foreground = hunk_fg })
+          let v_cnt = viewed_count(s)
+          if v_cnt > 0 then
+            v.span("  ✓ ${v_cnt}/${s.session.files.len()}", Style { foreground = viewed_fg, bold = true })
+          if not s.notes.is_empty() then
+            v.span("  notes:${s.notes.len()}", Style { foreground = note_fg, bold = true })
       .None ->
         v.spacer(.Fill, .fixed(1))
         v.text("0 files", foreground = muted)
@@ -137,6 +148,8 @@ def draw_sidebar(s : AppState, th : Theme, width : u16, vp_rows : u64, mut v : V
   let dir_fg = rgba_to_tui(th.tree_dir_fg)
   let add_fg = rgba_to_tui(th.status_added)
   let del_fg = rgba_to_tui(th.status_deleted)
+  let viewed_fg = rgba_to_tui(th.viewed_fg)
+  let note_fg = rgba_to_tui(th.note_border)
   let file_n = s.session.files.len()
   let vis_n = s.tree.visible_len()
   -- Sidebar occupies `body` (`vp_rows + 1` total rows): 1 header row + `vp_rows` list rows.
@@ -180,14 +193,25 @@ def draw_sidebar(s : AppState, th : Theme, width : u16, vp_rows : u64, mut v : V
         let indent = repeat_spaces(indent_n)
         let is_cursor = vrow == s.tree_cursor and s.focus == .Sidebar
         let is_selected = not is_dir and (s.tree.file_idx[node_idx] == .Some(s.selected_file))
+        let is_viewed = case s.tree.file_idx[node_idx] of
+          .Some(fi) -> fi < s.session.files.len() and s.session.files[fi].viewed
+          .None     -> false
+        let file_notes : u64 = case s.tree.file_idx[node_idx] of
+          .Some(fi) ->
+            if fi < s.session.files.len() then notes_count_for_file(s, s.session.files[fi].path)
+            else 0
+          .None -> 0
         let row_bg = if is_cursor then sel_bg else if is_selected then surface_alt else surface
-        let row_fg = if is_dir then dir_fg else if is_cursor or is_selected then fg else muted
-        let marker = if is_cursor then "▸" else if is_selected then "│" else " "
-        let marker_fg = if is_cursor or is_selected then accent else muted
+        let row_fg = if is_dir then dir_fg
+        else if is_cursor or is_selected then fg
+        else if is_viewed then viewed_fg
+        else muted
+        let marker = if is_cursor then "▸" else if is_viewed then "✓" else if is_selected then "│" else " "
+        let marker_fg = if is_cursor then accent else if is_viewed then viewed_fg else if is_selected then accent else muted
         let safe_label = sanitize_single_line(s.tree.label[node_idx])
         let n_add = s.tree.added[node_idx]
         let n_del = s.tree.deleted[node_idx]
-        let show_stats = w_u64 >= 26 and (n_add > 0 or n_del > 0)
+        let show_stats = w_u64 >= 26 and (n_add > 0 or n_del > 0 or file_notes > 0)
         -- Reserve padding (2) + marker/sp (2) + indent + badge/chevron (2) + stats.
         let fixed_chrome = 6 + indent_n
         let label_cols : u64 = if w_u64 > fixed_chrome + 4 then w_u64 - fixed_chrome else 4
@@ -202,18 +226,24 @@ def draw_sidebar(s : AppState, th : Theme, width : u16, vp_rows : u64, mut v : V
             gap = 1,
           ) \(mut v) ->
             v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = row_fg, background = row_bg }) \(mut v) ->
-              v.span("${marker} ${indent}", Style { foreground = marker_fg, bold = is_cursor })
+              v.span("${marker} ${indent}", Style { foreground = marker_fg, bold = is_cursor or is_viewed })
               if is_dir then
                 let chev = if s.tree.collapsed[node_idx] then "▸ " else "▾ "
                 v.span(chev, Style { foreground = dir_fg, bold = true })
                 v.span(fit(safe_label, label_cols, .Right), Style { foreground = dir_fg, bold = is_cursor })
               else
                 let st = s.tree.status[node_idx]
-                let badge_fg = rgba_to_tui(status_color(st, th))
+                let badge_fg = if is_viewed then viewed_fg else rgba_to_tui(status_color(st, th))
                 v.span("${st.badge()} ", Style { foreground = badge_fg, bold = true })
-                v.span(fit(safe_label, label_cols, .Left), Style { foreground = row_fg, bold = is_cursor or is_selected })
+                v.span(
+                  fit(safe_label, label_cols, .Left),
+                  Style { foreground = row_fg, bold = is_cursor or is_selected, dim = is_viewed and not is_cursor and not is_selected },
+                )
             if show_stats then
               v.rich(TextOptions { foreground = muted, background = row_bg }) \(mut v) ->
+                if file_notes > 0 then
+                  v.span("·${file_notes}", Style { foreground = note_fg, bold = true })
+                  if n_add > 0 or n_del > 0 then v.span(" ", Style { foreground = muted })
                 if n_add > 0 then
                   v.span("+${n_add}", Style { foreground = add_fg })
                 if n_add > 0 and n_del > 0 then
@@ -347,7 +377,59 @@ def draw_overlay(s : AppState, th : Theme, term_cols, term_rows : u64, mut v : V
     .FilePicker     -> draw_file_picker(s, th, term_cols, term_rows, mut v)
     .CommandPalette -> draw_command_palette(s, th, term_cols, term_rows, mut v)
     .Search         -> draw_search_bar(s, th, term_cols, term_rows, mut v)
-    .NoteEditor     -> ()
+    .NoteEditor     -> draw_note_editor(s, th, term_cols, term_rows, mut v)
+
+def draw_note_editor(s : AppState, th : Theme, term_cols, term_rows : u64, mut v : View UiMsg) =
+  if term_cols < 16 or term_rows < 7 then return
+  let ov_bg = rgba_to_tui(th.overlay_bg)
+  let note_border = rgba_to_tui(th.note_border)
+  let fg = rgba_to_tui(th.fg)
+  let muted = rgba_to_tui(th.fg_muted)
+  let accent = rgba_to_tui(th.accent)
+  let modal_w = min_u64(76, if term_cols > 4 then term_cols - 4 else term_cols)
+  let safe_q = sanitize_single_line(s.overlay_query)
+  let target_label = note_target_label(s)
+  v.overlay(
+    "note_editor",
+    Overlay {
+      width = .fixed(modal_w.to_u16()),
+      height = .fixed(5u16),
+      background = ov_bg,
+      border = Border.Rounded,
+      border_color = note_border,
+      padding = Insets.x(1),
+      anchor = Anchor.Center,
+      backdrop = true,
+      trap_focus = false,
+    },
+  ) \(mut v) ->
+    v.row(width = .Fill, height = .fixed(1), gap = 1) \(mut v) ->
+      v.text(target_label, width = .Fill, foreground = note_border, bold = true, cut = .Left)
+      v.text("Enter save · empty deletes · Esc cancel", foreground = muted)
+    v.divider(foreground = note_border, background = ov_bg, border = .Single)
+    v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = fg, background = ov_bg }) \(mut v) ->
+      v.span("> ", Style { foreground = accent, bold = true })
+      v.span(safe_q, Style { foreground = fg })
+      v.span("▏", Style { foreground = note_border, bold = true })
+  v.on_backdrop_click(.Act { action = .CloseOverlay })
+
+def note_target_label(s : AppState) -> str =
+  let path = case selected_summary(s) of
+    .Some(sm) -> sanitize_single_line(sm.path)
+    .None     -> "file"
+  let line_s = case s.active_diff of
+    .Some(d) ->
+      if s.note_target_row < d.rows.len() then
+        let r = d.rows[s.note_target_row]
+        case r.new_line of
+          .Some(n) -> ":L${n}"
+          .None ->
+            case r.old_line of
+              .Some(o) -> ":L${o}"
+              .None    -> ""
+      else ""
+    .None -> ""
+  "Review Note · ${path}${line_s}"
 
 def min_u64(a, b : u64) -> u64 =
   if a < b then a else b
@@ -576,44 +658,84 @@ def split_side_code_cols(col_w, num_w : u64) -> u64 =
   let gutter = num_w + 4
   if col_w > gutter + 4 then col_w - gutter else 4
 
-def sync_vlist_unified(mut vl : VList, diff : LoadedFileDiff, wrap : bool, code_cols : u64) =
+def active_file_path(s : AppState) -> str =
+  case selected_summary(s) of
+    .Some(sm) -> sm.path
+    .None     -> ""
+
+def sync_vlist_unified(mut vl : VList, s : AppState, diff : LoadedFileDiff, wrap : bool, code_cols : u64) =
   let n = diff.rows.len()
-  if not wrap then
+  let path = active_file_path(s)
+  let has_notes = not s.notes.is_empty() and notes_count_for_file(s, path) > 0
+  if not wrap and not has_notes then
     sync_vlist(mut vl, n)
     return
   vl.clear()
   let i : u64 = 0
   while i < n
     let r = diff.rows[i]
-    let h : i64 = case r.kind of
-      .HunkHeader -> 1
-      .Notice     -> 1
-      _           -> wrapped_line_count(r.text, code_cols).to_i64()
-    let _ = vl.push(h)
+    let base_h : i64 = if not wrap then 1
+    else case r.kind of
+      .HunkHeader | .Notice | .ConflictMarker -> 1
+      _ -> wrapped_line_count(r.text, code_cols).to_i64()
+    let extra : i64 = if has_notes and (note_at_row(s, path, i) is .Some(_)) then 1 else 0
+    let _ = vl.push(base_h + extra)
     i += 1
 
-def sync_vlist_split(mut vl : VList, diff : LoadedFileDiff, wrap : bool, left_code_cols, right_code_cols : u64) =
+def sync_vlist_split(mut vl : VList, s : AppState, diff : LoadedFileDiff, wrap : bool, left_code_cols, right_code_cols : u64) =
   let n = diff.split_rows.len()
-  if not wrap then
+  let path = active_file_path(s)
+  let has_notes = not s.notes.is_empty() and notes_count_for_file(s, path) > 0
+  if not wrap and not has_notes then
     sync_vlist(mut vl, n)
     return
   vl.clear()
   let i : u64 = 0
   while i < n
-    let h : i64 = case diff.split_rows[i] of
-      .Full { .. } -> 1
+    let (base_h, extra) : (i64, i64) = case diff.split_rows[i] of
+      .Full { row_idx } ->
+        let ex : i64 = if has_notes and (note_at_row(s, path, row_idx) is .Some(_)) then 1 else 0
+        (1, ex)
       .Pair { left, right } ->
-        let lh = case left of
+        let lh = if not wrap then 1 else case left of
           .Some(li) ->
             if li < diff.rows.len() then wrapped_line_count(diff.rows[li].text, left_code_cols) else 1
           .None -> 1
-        let rh = case right of
+        let rh = if not wrap then 1 else case right of
           .Some(ri) ->
             if ri < diff.rows.len() then wrapped_line_count(diff.rows[ri].text, right_code_cols) else 1
           .None -> 1
-        if lh >= rh then lh.to_i64() else rh.to_i64()
-    let _ = vl.push(h)
+        let bh = if lh >= rh then lh.to_i64() else rh.to_i64()
+        let ex : i64 = if has_notes and (pair_note(s, path, left, right) is .Some(_)) then 1 else 0
+        (bh, ex)
+    let _ = vl.push(base_h + extra)
     i += 1
+
+def pair_note(s : AppState, path : str, left, right : Option u64) -> Option ReviewNote =
+  case left of
+    .Some(li) ->
+      case note_at_row(s, path, li) of
+        .Some(n) -> return .Some(move n)
+        .None    -> ()
+    .None -> ()
+  case right of
+    .Some(ri) ->
+      if right != left then
+        return note_at_row(s, path, ri)
+    .None -> ()
+  .None
+
+def draw_inline_note_row(note : ReviewNote, num_w : u64, th : Theme, mut v : View UiMsg) =
+  let note_bg = rgba_to_tui(th.note_bg)
+  let note_border = rgba_to_tui(th.note_border)
+  let fg = rgba_to_tui(th.fg)
+  let pad = repeat_spaces(num_w * 2 + 1)
+  let safe_body = sanitize_single_line(note.body)
+  v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = fg, background = note_bg }) \(mut v) ->
+    v.span(" ${pad} ", Style { foreground = note_border })
+    v.span("┃ ", Style { foreground = note_border, bold = true })
+    v.span("note: ", Style { foreground = note_border, bold = true })
+    v.span(safe_body, Style { foreground = fg, italic = true })
 
 def draw_unified_diff(
   s : AppState,
@@ -627,20 +749,22 @@ def draw_unified_diff(
   mut v : View UiMsg,
 ) =
   let code_cols = unified_code_cols(diff_pane_w, num_w)
-  sync_vlist_unified(mut vl, diff, s.wrap_lines, code_cols)
+  let path = active_file_path(s)
+  let has_notes = not s.notes.is_empty() and notes_count_for_file(s, path) > 0
+  sync_vlist_unified(mut vl, s, diff, s.wrap_lines, code_cols)
   let vh = vp_rows.to_i64()
-  let target_y = if s.wrap_lines then vl.top(start_row) else start_row.to_i64()
+  let target_y = if s.wrap_lines or has_notes then vl.top(start_row) else start_row.to_i64()
   vl.scroll_to(target_y, vh)
   let vr = vl.visible_range(vh, 0)
   let emitted : u64 = 0
   let idx = vr.first
   while idx < vr.end and emitted < vp_rows
     let row = diff.rows[idx]
-    if s.wrap_lines and not (row.kind is .HunkHeader) and not (row.kind is .Notice) then
-      let skip_sub : u64 = if idx == vr.first and vr.offset_y > vr.first_y then
-        (vr.offset_y - vr.first_y).to_u64()
-      else
-        0
+    let skip_sub : u64 = if idx == vr.first and vr.offset_y > vr.first_y then
+      (vr.offset_y - vr.first_y).to_u64()
+    else
+      0
+    if s.wrap_lines and not (row.kind is .HunkHeader) and not (row.kind is .Notice) and not (row.kind is .ConflictMarker) then
       emitted += draw_unified_wrapped_row(
         row,
         idx,
@@ -653,9 +777,15 @@ def draw_unified_diff(
         vp_rows - emitted,
         mut v,
       )
-    else
+    else if skip_sub == 0 then
       draw_unified_row(row, idx, diff, s.search_matches, s.active_match, th, num_w, s.scroll_x, mut v)
       emitted += 1
+    if has_notes and emitted < vp_rows then
+      case note_at_row(s, path, idx) of
+        .Some(note) ->
+          draw_inline_note_row(note, num_w, th, mut v)
+          emitted += 1
+        .None -> ()
     idx += 1
 
 def draw_split_diff(
@@ -671,35 +801,44 @@ def draw_split_diff(
   let (left_w, right_w) = split_col_widths(diff_pane_w)
   let left_code_cols = split_side_code_cols(left_w.to_u64(), num_w)
   let right_code_cols = split_side_code_cols(right_w.to_u64(), num_w)
-  sync_vlist_split(mut vl, diff, s.wrap_lines, left_code_cols, right_code_cols)
+  let path = active_file_path(s)
+  let has_notes = not s.notes.is_empty() and notes_count_for_file(s, path) > 0
+  sync_vlist_split(mut vl, s, diff, s.wrap_lines, left_code_cols, right_code_cols)
   let vh = vp_rows.to_i64()
-  let target_y = if s.wrap_lines then vl.top(s.scroll_y) else s.scroll_y.to_i64()
+  let target_y = if s.wrap_lines or has_notes then vl.top(s.scroll_y) else s.scroll_y.to_i64()
   vl.scroll_to(target_y, vh)
   let vr = vl.visible_range(vh, 0)
   let emitted : u64 = 0
   let si = vr.first
   while si < vr.end and emitted < vp_rows
+    let skip_sub : u64 = if si == vr.first and vr.offset_y > vr.first_y then
+      (vr.offset_y - vr.first_y).to_u64()
+    else
+      0
     case diff.split_rows[si] of
       .Full { row_idx } ->
         if row_idx < diff.rows.len() then
-          draw_unified_row(
-            diff.rows[row_idx],
-            row_idx,
-            diff,
-            s.search_matches,
-            s.active_match,
-            th,
-            num_w,
-            0,
-            mut v,
-          )
-          emitted += 1
+          if skip_sub == 0 then
+            draw_unified_row(
+              diff.rows[row_idx],
+              row_idx,
+              diff,
+              s.search_matches,
+              s.active_match,
+              th,
+              num_w,
+              0,
+              mut v,
+            )
+            emitted += 1
+          if has_notes and emitted < vp_rows then
+            case note_at_row(s, path, row_idx) of
+              .Some(note) ->
+                draw_inline_note_row(note, num_w, th, mut v)
+                emitted += 1
+              .None -> ()
       .Pair { left, right } ->
         if s.wrap_lines then
-          let skip_sub : u64 = if si == vr.first and vr.offset_y > vr.first_y then
-            (vr.offset_y - vr.first_y).to_u64()
-          else
-            0
           emitted += draw_split_wrapped_pair(
             diff,
             left,
@@ -716,7 +855,7 @@ def draw_split_diff(
             vp_rows - emitted,
             mut v,
           )
-        else
+        else if skip_sub == 0 then
           draw_split_pair(
             diff,
             left,
@@ -731,27 +870,42 @@ def draw_split_diff(
             mut v,
           )
           emitted += 1
+        if has_notes and emitted < vp_rows then
+          case pair_note(s, path, left, right) of
+            .Some(note) ->
+              draw_inline_note_row(note, num_w, th, mut v)
+              emitted += 1
+            .None -> ()
     si += 1
+
+def is_conflict_start_row(diff : LoadedFileDiff, row_idx : u64) -> bool =
+  for c in diff.conflicts
+    if c.start_row == row_idx then return true
+  false
 
 def row_colors(row : DiffRow, th : Theme) -> (Color, Color, Color) =
   let row_bg = case row.kind of
     .Added          -> rgba_to_tui(th.add_bg)
     .Deleted        -> rgba_to_tui(th.del_bg)
     .HunkHeader     -> rgba_to_tui(th.hunk_bg)
-    .ConflictMarker -> rgba_to_tui(th.hunk_bg)
-    .ConflictOurs   -> rgba_to_tui(th.add_bg)
-    .ConflictTheirs -> rgba_to_tui(th.del_bg)
+    .ConflictMarker -> rgba_to_tui(th.conflict_marker_bg)
+    .ConflictOurs   -> rgba_to_tui(th.conflict_ours_bg)
+    .ConflictTheirs -> rgba_to_tui(th.conflict_theirs_bg)
     .Context        -> rgba_to_tui(th.bg)
     .Notice         -> rgba_to_tui(th.bg)
   let default_fg = case row.kind of
     .HunkHeader -> rgba_to_tui(th.hunk_fg)
-    .Notice     -> rgba_to_tui(th.notice_fg)
-    _           -> rgba_to_tui(th.fg)
+    .ConflictMarker -> rgba_to_tui(th.status_conflict)
+    .Notice -> rgba_to_tui(th.notice_fg)
+    _ -> rgba_to_tui(th.fg)
   let gutter_fg = case row.kind of
-    .Added      -> rgba_to_tui(th.add_gutter_fg)
-    .Deleted    -> rgba_to_tui(th.del_gutter_fg)
+    .Added -> rgba_to_tui(th.add_gutter_fg)
+    .Deleted -> rgba_to_tui(th.del_gutter_fg)
     .HunkHeader -> rgba_to_tui(th.hunk_fg)
-    _           -> rgba_to_tui(th.fg_muted)
+    .ConflictMarker -> rgba_to_tui(th.status_conflict)
+    .ConflictOurs -> rgba_to_tui(th.accent)
+    .ConflictTheirs -> rgba_to_tui(th.status_renamed)
+    _ -> rgba_to_tui(th.fg_muted)
   (row_bg, default_fg, gutter_fg)
 
 def gap_expand_prompt(diff : LoadedFileDiff, gap_idx : Option u64) -> Option (u64, str) =
@@ -810,7 +964,21 @@ def draw_unified_row(
         v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
         v.span("- ", Style { foreground = gutter_fg, bold = true })
         emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
-      .Context | .ConflictMarker | .ConflictOurs | .ConflictTheirs ->
+      .ConflictMarker ->
+        let pad = repeat_spaces(num_w * 2 + 1)
+        v.span(" ${pad} ! ", Style { foreground = gutter_fg, bold = true })
+        emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, 0, mut v)
+        if is_conflict_start_row(diff, row_idx) then
+          v.span("  [1 ours · 2 theirs · 3 both]", Style { foreground = expand_fg, bold = true })
+      .ConflictOurs ->
+        v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
+        v.span("< ", Style { foreground = gutter_fg, bold = true })
+        emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
+      .ConflictTheirs ->
+        v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
+        v.span("> ", Style { foreground = gutter_fg, bold = true })
+        emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
+      .Context ->
         v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
         v.span("  ", Style { foreground = gutter_fg })
         emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
@@ -837,9 +1005,11 @@ def draw_unified_wrapped_row(
   let new_col = fmt_line_num(row.new_line, num_w)
   let cont_pad = repeat_spaces(num_w * 2 + 1)
   let sign = case row.kind of
-    .Added   -> "+ "
+    .Added -> "+ "
     .Deleted -> "- "
-    _        -> "  "
+    .ConflictOurs -> "< "
+    .ConflictTheirs -> "> "
+    _ -> "  "
   let emitted : u64 = 0
   let k = skip_sub
   while k < segs.len() and emitted < max_emit
@@ -1294,18 +1464,16 @@ def draw_footer(s : AppState, th : Theme, chord : KeyBuffer, mut v : View UiMsg)
       v.span(" cmds  ", lbl_st)
       v.span("/", key_st)
       v.span(" search  ", lbl_st)
+      v.span("v", key_st)
+      v.span(" viewed  ", lbl_st)
+      v.span("c", key_st)
+      v.span(" note  ", lbl_st)
+      v.span("a/x", key_st)
+      v.span(" stage  ", lbl_st)
       v.span("t", key_st)
       v.span(" theme  ", lbl_st)
-      v.span("y", key_st)
-      v.span(" copy  ", lbl_st)
       v.span("s", key_st)
       v.span(" split  ", lbl_st)
-      v.span("w", key_st)
-      v.span(" wrap  ", lbl_st)
-      v.span("e/E", key_st)
-      v.span(" expand  ", lbl_st)
-      v.span("]c/[c", key_st)
-      v.span(" hunk  ", lbl_st)
       v.span("q", key_st)
       v.span(" quit", lbl_st)
     if s.status_msg.len() > 0 then

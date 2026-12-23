@@ -15,6 +15,7 @@ import pdiff_core.source (
 import pdiff_core.state (Action, AppState, Effect, apply_loaded_diff, apply_session, set_theme, update)
 import pdiff_core.theme (ThemeError, builtin_theme, builtin_theme_names, parse_vscode_theme)
 import pdiff_tui.draw (UiMsg, draw_with_vlist, sanitize_single_line)
+import pdiff_tui.git_ops (GitOpError, PatchApplyRequest, apply_patch, resolve_conflict_file)
 import pdiff_tui.keys (KeyBuffer, map_event)
 import pdiff_tui.watcher (run_watcher_loop)
 import std.bytes (Bytes)
@@ -27,10 +28,10 @@ import terminal (Event, HostSys, Mux, TermWakeCtlSys, TermWakeSys, WakeChannel, 
 import tui (Action as TuiAction, RunConfig, Runtime, VList, run as tui_run)
 import ui.tokens (Theme as TokenTheme)
 
-pub const VERSION : str = "0.0.5"
+pub const VERSION : str = "0.0.6"
 
 const USAGE : str = """
-  pdiff — terminal diff viewer (v0.05)
+  pdiff — terminal diff viewer (v0.0.6)
 
   usage:
     pdiff [OPTIONS]                   diff working tree (or read piped diff on stdin)
@@ -63,6 +64,10 @@ const USAGE : str = """
     Space / :               command palette
     /                       search inside active diff (n / N jump, Esc clears)
     t                       cycle color theme (pierre-dark/light, github-dark, catppuccin-mocha)
+    v / ]v                  toggle file viewed / jump to next unviewed file
+    c / M                   add/edit inline review note / export notes as Markdown (OSC 52)
+    a / x                   stage current hunk (working tree) / unstage hunk (--staged)
+    1 / 2 / 3               resolve active merge conflict (ours / theirs / both)
     y / Y                   copy active file path / current hunk (OSC 52)
     j / k, Down / Up        scroll diff (or move cursor in file tree)
     h / l, Left / Right     horizontal scroll (when wrap is off); 0 resets
@@ -439,8 +444,20 @@ def load_file_into_state(mut sh : ShellState, idx : u64)
       apply_loaded_diff(mut sh.app, idx, LoadedFileDiff.notice(path, msg))
       sh.app.status_msg = msg
 
+def reload_session_with_msg(mut sh : ShellState, ok_msg : str)
+  needs Fs =
+  case try load_session(sh.cwd, sh.app.session.target) of
+    .Ok(new_session) ->
+      let next_eff = apply_session(mut sh.app, move new_session)
+      case move next_eff of
+        .LoadFile { idx } -> load_file_into_state(mut sh, idx)
+        _ -> ()
+      sh.app.status_msg = ok_msg.clone()
+    .Err(err) ->
+      sh.app.status_msg = "Reload failed: ${err.describe()}"
+
 def run_effect(mut sh : ShellState, move eff : Effect) -> TuiAction
-  needs Fs, Stdio =
+  needs Fs, Stdio, Process =
   case move eff of
     .None -> TuiAction.Redraw
     .Quit -> TuiAction.Quit
@@ -451,20 +468,27 @@ def run_effect(mut sh : ShellState, move eff : Effect) -> TuiAction
       if not emit_osc52(text, sh.mux) then
         sh.app.status_msg = "Copy failed (payload too large or write error)"
       TuiAction.Redraw
-    .Reload ->
-      case try load_session(sh.cwd, sh.app.session.target) of
-        .Ok(new_session) ->
-          let next_eff = apply_session(mut sh.app, move new_session)
-          case move next_eff of
-            .LoadFile { idx } -> load_file_into_state(mut sh, idx)
-            _ -> ()
-          sh.app.status_msg = "Reloaded"
+    .GitApplyPatch { repo_root, patch, cached, reverse, label = _ } ->
+      let req = PatchApplyRequest { repo_root, patch, cached, reverse }
+      case try apply_patch(req) of
+        .Ok(msg) -> reload_session_with_msg(mut sh, msg)
         .Err(err) ->
-          sh.app.status_msg = "Reload failed: ${err.describe()}"
+          case err of
+            GitOpError.Failed { message } -> sh.app.status_msg = message
+      TuiAction.Redraw
+    .ResolveConflict { file_idx, block_idx, choice } ->
+      case try resolve_conflict_file(sh.app.session, file_idx, block_idx, choice) of
+        .Ok(msg) -> reload_session_with_msg(mut sh, msg)
+        .Err(err) ->
+          case err of
+            GitOpError.Failed { message } -> sh.app.status_msg = message
+      TuiAction.Redraw
+    .Reload ->
+      reload_session_with_msg(mut sh, "Reloaded")
       TuiAction.Redraw
 
 def launch_tui(mut sh : ShellState, options : CliOptions, enable_watch : bool) -> u8
-  needs Fs, Env, Stdio, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
+  needs Fs, Env, Stdio, Process, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
   let _ = update(mut sh.app, .SetViewMode { mode = options.view_mode })
   let _ = update(mut sh.app, .SetWrap { wrap = options.wrap_lines })
   let _ = update(mut sh.app, .SetWatching { on = enable_watch })
@@ -499,7 +523,7 @@ def run_tui_loop(
   wch : WakeChannel,
   rx_ch : Channel UiMsg,
 ) -> i32
-  needs Fs, Stdio, HostSys, TermWakeCtlSys, Libc, ExitCleanup =
+  needs Fs, Stdio, Process, HostSys, TermWakeCtlSys, Libc, ExitCleanup =
   tui_run(
     mut rt,
     mut sh,
@@ -544,7 +568,7 @@ def run_tui_loop(
   )
 
 def run_patch_parsed(move parsed : ParsedPatch, options : CliOptions, move theme : Theme, auto_theme : bool, cwd : str) -> u8
-  needs Fs, Env, Stdio, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
+  needs Fs, Env, Stdio, Process, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
   let app = AppState.from_patch(move parsed.session, move parsed.diffs)
   if theme.name != app.theme.name or theme.bg != app.theme.bg then
     set_theme(mut app, move theme)
@@ -553,7 +577,7 @@ def run_patch_parsed(move parsed : ParsedPatch, options : CliOptions, move theme
   launch_tui(mut sh, options, false)
 
 def run_cli(args : Vec str) -> u8
-  needs Fs, Env, Stdio, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
+  needs Fs, Env, Stdio, Process, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
   case parse_args(args) of
     .Help       -> write_stdout(USAGE)
     .Version    -> write_stdout("pdiff ${VERSION}\n")

@@ -121,6 +121,7 @@ def map_normal_key(
       if prev == 93 then
         if code == 99 then return .Some(.NextHunk)
         if code == 102 then return .Some(.NextFile)
+        if code == 118 then return .Some(.NextUnviewedFile)
       else if prev == 91 then
         if code == 99 then return .Some(.PrevHunk)
         if code == 102 then return .Some(.PrevFile)
@@ -149,6 +150,15 @@ def map_normal_key(
   if code == 47 then return .Some(.OpenSearch)
   if code == 121 then return .Some(.CopyFilePath)
   if code == 89 then return .Some(.CopyCurrentHunk)
+  -- Review workflow: viewed, inline notes, hunk staging, and conflict resolution.
+  if code == 118 then return .Some(.ToggleViewed)
+  if code == 99 then return .Some(.OpenNoteEditor)
+  if code == 77 then return .Some(.ExportNotesMarkdown)
+  if code == 97 then return .Some(.StageCurrentHunk)
+  if code == 120 then return .Some(.UnstageCurrentHunk)
+  if code == 49 then return .Some(.ResolveActiveConflict { choice = .Ours })
+  if code == 50 then return .Some(.ResolveActiveConflict { choice = .Theirs })
+  if code == 51 then return .Some(.ResolveActiveConflict { choice = .Both })
   -- Single-key navigation and commands.
   if code == 106 or code == KEY_DOWN then
     case focus of

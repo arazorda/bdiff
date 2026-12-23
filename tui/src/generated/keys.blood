@@ -87,6 +87,7 @@ priv fn map_normal_key(mut r#buf: KeyBuffer, code: u32, mods: u8, kind: u8, focu
             if prev == 93 {
                 if code == 99 { return .Some(.NextHunk) }
                 if code == 102 { return .Some(.NextFile) }
+                if code == 118 { return .Some(.NextUnviewedFile) }
             } else if prev == 91 {
                 if code == 99 { return .Some(.PrevHunk) }
                 if code == 102 { return .Some(.PrevFile) }
@@ -117,6 +118,14 @@ priv fn map_normal_key(mut r#buf: KeyBuffer, code: u32, mods: u8, kind: u8, focu
     if code == 47 { return .Some(.OpenSearch) }
     if code == 121 { return .Some(.CopyFilePath) }
     if code == 89 { return .Some(.CopyCurrentHunk) }
+    if code == 118 { return .Some(.ToggleViewed) }
+    if code == 99 { return .Some(.OpenNoteEditor) }
+    if code == 77 { return .Some(.ExportNotesMarkdown) }
+    if code == 97 { return .Some(.StageCurrentHunk) }
+    if code == 120 { return .Some(.UnstageCurrentHunk) }
+    if code == 49 { return .Some(.ResolveActiveConflict { choice: .Ours }) }
+    if code == 50 { return .Some(.ResolveActiveConflict { choice: .Theirs }) }
+    if code == 51 { return .Some(.ResolveActiveConflict { choice: .Both }) }
     if code == 106 || code == terminal.KEY_DOWN {
         match focus {
             .Sidebar => .Some(.SidebarDown),
