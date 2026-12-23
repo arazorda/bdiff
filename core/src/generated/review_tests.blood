@@ -32,15 +32,6 @@ test "build_hunk_patch emits /dev/null headers for whole-file added and deleted 
     assert del_patch.contains("deleted file mode 100644\n--- a/old.mbl\n+++ /dev/null\n")
 }
 
-test "format_notes_markdown groups notes by file preserving first-seen order" {
-    assert pdiff_core.review.format_notes_markdown([], "Working tree") == ""
-    let notes: Vec<pdiff_core.model.ReviewNote> = [pdiff_core.model.ReviewNote { file_path: "core/src/a.mbl", new_line: .Some(12), row_idx: 4, body: "check bounds" }, pdiff_core.model.ReviewNote { file_path: "app/src/draw.mbl", old_line: .Some(8), row_idx: 2, body: "why removed?" }, pdiff_core.model.ReviewNote { file_path: "core/src/a.mbl", new_line: .Some(30), row_idx: 9, body: "add test" }]
-    let md = pdiff_core.review.format_notes_markdown(notes, "Working tree (main)")
-    assert md.contains("# Review Notes — Working tree (main)\n")
-    assert md.contains("## `core/src/a.mbl`\n\n- **L12**: check bounds\n- **L30**: add test\n")
-    assert md.contains("## `app/src/draw.mbl`\n\n- **L8 (old)**: why removed?\n")
-}
-
 test "parse_conflict_file parses standard and diff3 blocks with split pairing and hunk anchors" {
     let raw = "top\n<<<<<<< HEAD\nlet x = 1\n=======\nlet x = 2\nlet y = 3\n>>>>>>> feature\nmid\n<<<<<<< main\nold_a\n||||||| base\nbase_a\n=======\nnew_a\n>>>>>>> branch\nend\n"
     assert pdiff_core.review.has_conflict_markers(raw)
@@ -72,16 +63,4 @@ test "resolve_conflict_block resolves only targeted block for Ours, Theirs, and 
     let r_both = pdiff_core.review.resolve_conflict_block(content, 0, pdiff_core.model.ConflictChoice.Both) ?? ""
     assert r_both == "head\nours1\ntheirs1\nmid\n<<<<<<< HEAD\nours2\n||||||| base\nbase2\n=======\ntheirs2\n>>>>>>> feat\ntail\n"
     assert pdiff_core.review.resolve_conflict_block(content, 9, pdiff_core.model.ConflictChoice.Ours) == .None
-}
-
-test "synthesize_conflict_text produces parseable 3-way conflict markers" {
-    let base = "line1\nvalue = 0\nline3\n"
-    let ours = "line1\nvalue = 1\nline3\n"
-    let theirs = "line1\nvalue = 2\nline3\n"
-    let text = pdiff_core.review.synthesize_conflict_text(base, ours, theirs, "cfg.mbl")
-    assert pdiff_core.review.has_conflict_markers(text)
-    let parsed = pdiff_core.review.parse_conflict_file("cfg.mbl", text)
-    assert parsed.conflicts.len() == 1
-    let resolved = pdiff_core.review.resolve_conflict_block(text, 0, pdiff_core.model.ConflictChoice.Theirs) ?? ""
-    assert resolved == theirs
 }

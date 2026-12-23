@@ -1,11 +1,9 @@
 --- Scale and stress tests for `pdiff_core` (1,000-file trees, 10,000-line diffs, minified lines).
 module pdiff_core.perf_tests
 
-import pdiff_core.diff_view (EXPAND_STEP, build_file_diff, expand_gap)
+import pdiff_core.diff_view (EXPAND_STEP, build_file_diff, compute_intraline, expand_gap, search_diff)
 import pdiff_core.highlight (Theme, highlight_file_diff)
-import pdiff_core.intraline (compute_intraline)
 import pdiff_core.model (FileStatus, FileSummary, SplitRow)
-import pdiff_core.search (search_diff)
 import pdiff_core.tree (FileTree, fuzzy_filter_files)
 import std.bytes (Bytes)
 
@@ -27,14 +25,12 @@ test "scale: 1,000-file deeply nested FileTree builds, compacts, toggles, reveal
     })
   let tree = FileTree.build(files)
   assert tree.visible_len() > 1000
-  -- Verify single-child compaction chain on file 999
   let rev_row = tree.reveal_file(999) ?? 0
   let node_999 = tree.visible_node(rev_row) ?? 0
   assert tree.label[node_999] == "final_file_999.mbl"
   let parent_999 = tree.parent[node_999] ?? 0
   assert tree.label[parent_999] == "deep/chain/only/single/path"
   assert tree.is_dir[parent_999]
-  -- Collapsing all dirs leaves only top-level roots, then reveal_file(999) re-expands its chain
   let full_len = tree.visible_len()
   tree.set_all_collapsed(true)
   assert tree.visible_len() < full_len
@@ -42,7 +38,6 @@ test "scale: 1,000-file deeply nested FileTree builds, compacts, toggles, reveal
   assert revealed is .Some(_)
   assert tree.toggle_dir(parent_999)
   assert tree.toggle_dir(parent_999)
-  -- Fuzzy filter over 1,000 paths locates target file at rank 0
   let hits = fuzzy_filter_files(files, "final_file_999")
   assert not hits.is_empty()
   assert hits[0].idx == 999
@@ -63,7 +58,6 @@ test "scale: 10,000-line multi-hunk diff pipeline (diff, highlight, search, expa
   assert loaded.deleted == 5
   assert loaded.hunks.len() == 5
   assert loaded.gaps.len() == 6
-  -- Verify every HunkAnchor split_row_idx points to its corresponding Full split row
   for h in loaded.hunks
     assert loaded.split_rows[h.split_row_idx] == SplitRow.Full { row_idx = h.row_idx }
   highlight_file_diff(mut loaded, Theme.pierre_dark())

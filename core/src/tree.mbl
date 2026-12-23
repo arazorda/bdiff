@@ -9,7 +9,6 @@ import pdiff_core.model (CommandSpec, FileStatus, FileSummary, FuzzyHit)
 --- plus a cached flat pre-order `visible` index list for O(1) virtualized sidebar rendering.
 pub record FileTree
   pub label        : Vec str = []
-  pub full_path    : Vec str = []
   pub parent       : Vec (Option u64) = []
   pub first_child  : Vec (Option u64) = []
   pub next_sibling : Vec (Option u64) = []
@@ -25,16 +24,14 @@ pub record FileTree
   deriving Eq, Show
 
 record BuildNode
-  label     : str
-  full_path : str
-  is_dir    : bool
-  file_idx  : Option u64 = .None
-  status    : FileStatus = .Modified
-  added     : u64 = 0
-  deleted   : u64 = 0
-  children  : Vec u64 = []
+  label    : str
+  is_dir   : bool
+  file_idx : Option u64 = .None
+  status   : FileStatus = .Modified
+  added    : u64 = 0
+  deleted  : u64 = 0
+  children : Vec u64 = []
 
---- Splits `path` into `(dir_segments, leaf_name)`, preserving trailing slash on leaf if present.
 def split_path_parts(path : str) -> (Vec str, str) =
   let dirs : Vec str = []
   let n = path.len()
@@ -44,38 +41,30 @@ def split_path_parts(path : str) -> (Vec str, str) =
   while pos < effective_end
     let sl = std.bytes.find_byte(path, pos, effective_end, '/')
     if sl < effective_end then
-      if sl > pos then
-        dirs.push(path[pos..sl].clone())
+      if sl > pos then dirs.push(path[pos..sl].clone())
       pos = sl + 1
-    else
-      return (dirs, path[pos..n].clone())
+    else return (dirs, path[pos..n].clone())
   (dirs, path.clone())
 
 def find_child_dir(nodes : Vec BuildNode, parent_id : u64, seg : str) -> Option u64 =
   for cid in nodes[parent_id].children
-    if nodes[cid].is_dir and nodes[cid].label == seg then
-      return .Some(cid)
+    if nodes[cid].is_dir and nodes[cid].label == seg then return .Some(cid)
   .None
 
 def cmp_build_nodes(nodes : Vec BuildNode, a, b : u64) -> std.Ordering =
   let da = nodes[a].is_dir
   let db = nodes[b].is_dir
-  if da and not db then return .Less
-  if not da and db then return .Greater
+  if da != db then return if da then .Less else .Greater
   let ord = nodes[a].label.cmp(nodes[b].label)
   if not (ord is .Equal) then return ord
   let fa = nodes[a].file_idx ?? 0
   let fb = nodes[b].file_idx ?? 0
-  if fa < fb then .Less
-  else if fa > fb then .Greater
-  else .Equal
+  if fa < fb then .Less else if fa > fb then .Greater else .Equal
 
---- Sorts every directory's children (dirs before files, alphabetical) and aggregates stats upward.
 def sort_and_aggregate(mut nodes : Vec BuildNode, u : u64) =
   let child_ids = nodes[u].children.clone()
   for cid in child_ids
-    if nodes[cid].is_dir then
-      sort_and_aggregate(mut nodes, cid)
+    if nodes[cid].is_dir then sort_and_aggregate(mut nodes, cid)
   child_ids.sort_by \(a, b : u64) : std.Ordering -> cmp_build_nodes(nodes, a, b)
   let total_a : u64 = 0
   let total_d : u64 = 0
@@ -87,21 +76,17 @@ def sort_and_aggregate(mut nodes : Vec BuildNode, u : u64) =
     nodes[u].added = total_a
     nodes[u].deleted = total_d
 
---- Compacts single-child directory chains (`a` -> `b` -> `c` becomes `a/b/c`).
 def compact_dirs(mut nodes : Vec BuildNode, u : u64) =
   while nodes[u].is_dir and nodes[u].children.len() == 1
     let only = nodes[u].children[0]
     if not nodes[only].is_dir then break
     let next_label = "${nodes[u].label}/${nodes[only].label}"
-    let next_path = nodes[only].full_path.clone()
     let next_children = nodes[only].children.clone()
     nodes[u].label = next_label
-    nodes[u].full_path = next_path
     nodes[u].children = next_children
   let kids = nodes[u].children.clone()
   for cid in kids
-    if nodes[cid].is_dir then
-      compact_dirs(mut nodes, cid)
+    if nodes[cid].is_dir then compact_dirs(mut nodes, cid)
 
 def emit_soa_subtree(
   nodes : Vec BuildNode,
@@ -112,7 +97,6 @@ def emit_soa_subtree(
 ) -> u64 =
   let idx = tree.label.len()
   tree.label.push(nodes[src_id].label.clone())
-  tree.full_path.push(nodes[src_id].full_path.clone())
   tree.parent.push(parent_soa)
   tree.first_child.push(.None)
   tree.next_sibling.push(.None)
@@ -133,8 +117,6 @@ def emit_soa_subtree(
     prev_child = .Some(emitted)
   idx
 
---- Recomputes the flat pre-order `visible` index list from `roots`, `first_child`, `next_sibling`,
---- and `collapsed`.
 def rebuild_visible(mut t : FileTree) =
   t.visible.clear()
   let stack : Vec u64 = []
@@ -163,53 +145,33 @@ def rebuild_visible(mut t : FileTree) =
 pub def FileTree.build(files : Vec FileSummary) -> FileTree =
   let tree = FileTree {}
   if files.is_empty() then return tree
-  let nodes : Vec BuildNode = [BuildNode { label = "", full_path = "", is_dir = true }]
+  let nodes : Vec BuildNode = [BuildNode { label = "", is_dir = true }]
   for fidx in 0u64..files.len()
     let f = files[fidx]
     let (dirs, leaf) = split_path_parts(f.path)
     let cur : u64 = 0
-    let prefix = ""
     for seg in dirs
-      prefix = if prefix.is_empty() then seg.clone() else "${prefix}/${seg}"
       case find_child_dir(nodes, cur, seg) of
         .Some(cid) -> cur = cid
         .None ->
           let new_id = nodes.len()
-          nodes.push(BuildNode {
-            label = seg.clone(),
-            full_path = prefix.clone(),
-            is_dir = true,
-          })
+          nodes.push(BuildNode { label = seg.clone(), is_dir = true })
           nodes[cur].children.push(new_id)
           cur = new_id
     let leaf_id = nodes.len()
-    nodes.push(BuildNode {
-      label = leaf,
-      full_path = f.path.clone(),
-      is_dir = false,
-      file_idx = .Some(fidx),
-      status = f.status,
-      added = f.added,
-      deleted = f.deleted,
-    })
+    nodes.push(BuildNode { label = leaf, is_dir = false, file_idx = .Some(fidx), status = f.status, added = f.added, deleted = f.deleted })
     nodes[cur].children.push(leaf_id)
   sort_and_aggregate(mut nodes, 0)
-  let root_kids = nodes[0].children.clone()
-  for cid in root_kids
-    if nodes[cid].is_dir then
-      compact_dirs(mut nodes, cid)
+  for cid in nodes[0].children.clone()
+    if nodes[cid].is_dir then compact_dirs(mut nodes, cid)
   let prev_root : Option u64 = .None
   for cid in nodes[0].children
     let emitted = emit_soa_subtree(nodes, cid, .None, 0u16, mut tree)
     tree.roots.push(emitted)
-    if prev_root is .Some(pr) then
-      tree.next_sibling[pr] = .Some(emitted)
+    if prev_root is .Some(pr) then tree.next_sibling[pr] = .Some(emitted)
     prev_root = .Some(emitted)
   rebuild_visible(mut tree)
   tree
-
---- Total number of compacted nodes (directories + files) in `t`.
-pub def FileTree.node_count(t : FileTree) -> u64 = t.label.len()
 
 --- Number of currently visible rows (respecting collapsed directories).
 pub def FileTree.visible_len(t : FileTree) -> u64 = t.visible.len()
@@ -219,7 +181,6 @@ pub def FileTree.visible_node(t : FileTree, row : u64) -> Option u64 =
   if row < t.visible.len() then .Some(t.visible[row]) else .None
 
 --- Toggles the collapsed state of directory `node_idx` and rebuilds `visible`.
---- Returns `false` if `node_idx` is out of range or is a file node.
 pub def FileTree.toggle_dir(mut t : FileTree, node_idx : u64) -> bool =
   if node_idx >= t.is_dir.len() or not t.is_dir[node_idx] then return false
   t.collapsed[node_idx] = not t.collapsed[node_idx]
@@ -229,8 +190,7 @@ pub def FileTree.toggle_dir(mut t : FileTree, node_idx : u64) -> bool =
 --- Collapses (`collapse = true`) or expands (`collapse = false`) every directory in `t`.
 pub def FileTree.set_all_collapsed(mut t : FileTree, collapse : bool) =
   for i in 0u64..t.is_dir.len()
-    if t.is_dir[i] then
-      t.collapsed[i] = collapse
+    if t.is_dir[i] then t.collapsed[i] = collapse
   rebuild_visible(mut t)
 
 def find_file_node(t : FileTree, fidx : u64) -> Option u64 =
@@ -238,8 +198,7 @@ def find_file_node(t : FileTree, fidx : u64) -> Option u64 =
     if t.file_idx[i] == .Some(fidx) then return .Some(i)
   .None
 
---- Expands any collapsed ancestor directories of file `fidx`, rebuilds `visible` if needed,
---- and returns the file's visible row index.
+--- Expands collapsed ancestor directories of file `fidx` and returns its visible row index.
 pub def FileTree.reveal_file(mut t : FileTree, fidx : u64) -> Option u64 =
   let node = case find_file_node(t, fidx) of
     .Some(u) -> u
@@ -251,8 +210,7 @@ pub def FileTree.reveal_file(mut t : FileTree, fidx : u64) -> Option u64 =
       t.collapsed[p] = false
       changed = true
     cur = t.parent[p]
-  if changed then
-    rebuild_visible(mut t)
+  if changed then rebuild_visible(mut t)
   for row in 0u64..t.visible.len()
     if t.visible[row] == node then return .Some(row)
   .None
@@ -278,18 +236,12 @@ pub def FileTree.update_file_stats(mut t : FileTree, fidx, added, deleted : u64)
     t.deleted[p] = sum_d
     cur = t.parent[p]
 
---- Fuzzy-filters `files` by path using `pkg/fuzzy` smart-case ranking.
---- An empty/whitespace-only query returns all files `0..len` in original order.
-pub def fuzzy_filter_files(files : Vec FileSummary, query : str) -> Vec FuzzyHit =
-  let n = files.len()
+def fuzzy_rank(lines : Vec str, query : str) -> Vec FuzzyHit =
   if query.trim().is_empty() then
-    let out : Vec FuzzyHit = Vec.with_capacity @FuzzyHit(n)
-    for i in 0u64..n
+    let out : Vec FuzzyHit = Vec.with_capacity @FuzzyHit(lines.len())
+    for i in 0u64..lines.len()
       out.push(FuzzyHit { idx = i, score = 0 })
     return out
-  let lines : Vec str = Vec.with_capacity @str(n)
-  for f in files
-    lines.push(f.path.clone())
   let m = Matcher.new(CaseMode.Smart)
   let ranked = m.rank_lines(query, lines.view_of(), 0, QueryMode.Fuzzy)
   let out : Vec FuzzyHit = Vec.with_capacity @FuzzyHit(ranked.len())
@@ -297,21 +249,16 @@ pub def fuzzy_filter_files(files : Vec FileSummary, query : str) -> Vec FuzzyHit
     out.push(FuzzyHit { idx = r.index, score = r.score })
   out
 
+--- Fuzzy-filters `files` by path using `pkg/fuzzy` smart-case ranking.
+pub def fuzzy_filter_files(files : Vec FileSummary, query : str) -> Vec FuzzyHit =
+  let lines : Vec str = Vec.with_capacity @str(files.len())
+  for f in files
+    lines.push(f.path.clone())
+  fuzzy_rank(lines, query)
+
 --- Fuzzy-filters `cmds` by `"${title} ${category} ${shortcut}"` using `pkg/fuzzy`.
---- An empty/whitespace-only query returns all commands `0..len` in original order.
 pub def fuzzy_filter_commands(cmds : Vec CommandSpec, query : str) -> Vec FuzzyHit =
-  let n = cmds.len()
-  if query.trim().is_empty() then
-    let out : Vec FuzzyHit = Vec.with_capacity @FuzzyHit(n)
-    for i in 0u64..n
-      out.push(FuzzyHit { idx = i, score = 0 })
-    return out
-  let lines : Vec str = Vec.with_capacity @str(n)
+  let lines : Vec str = Vec.with_capacity @str(cmds.len())
   for c in cmds
     lines.push("${c.title} ${c.category} ${c.shortcut}")
-  let m = Matcher.new(CaseMode.Smart)
-  let ranked = m.rank_lines(query, lines.view_of(), 0, QueryMode.Fuzzy)
-  let out : Vec FuzzyHit = Vec.with_capacity @FuzzyHit(ranked.len())
-  for r in ranked
-    out.push(FuzzyHit { idx = r.index, score = r.score })
-  out
+  fuzzy_rank(lines, query)

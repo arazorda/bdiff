@@ -3,8 +3,7 @@
 module pdiff_core.patch
 
 import diff (PatchRow, patch_rows)
-import pdiff_core.diff_view (format_hunk_header)
-import pdiff_core.intraline (apply_intraline, build_split_rows)
+import pdiff_core.diff_view (build_split_rows, format_hunk_header)
 
 import pdiff_core.model (
   DiffRow, DiffSession, DiffTarget, FileStatus, FileSummary, HunkAnchor, LoadedFileDiff, ParsedPatch,
@@ -15,154 +14,111 @@ import std.text (from_utf8_lossy)
 
 const MODE_KIND_MASK : u32 = 0xF000
 
-def starts_with_bytes(data, prefix : [u8]) -> bool =
+def starts_with(data, prefix : [u8]) -> bool =
   data.len >= prefix.len and bytes_eq(data[0..prefix.len], prefix)
 
-def ends_with_bytes(data, suffix : [u8]) -> bool =
+def ends_with(data, suffix : [u8]) -> bool =
   data.len >= suffix.len and bytes_eq(data[data.len - suffix.len..data.len], suffix)
 
-def is_octal_digit(b : u8) -> bool = b >= '0' and b <= '7'
+def is_octal(b : u8) -> bool = b >= '0' and b <= '7'
+
+def parse_radix(raw : [u8], base, max_val : u64) -> u64 =
+  let val : u64 = 0
+  for i in 0u64..raw.len
+    let b = raw[i]
+    if b < '0' or (b - '0').to_u64() >= base then break
+    val = val * base + (b - '0').to_u64()
+    if max_val > 0 and val > max_val then return max_val
+  val
 
 --- Unescapes a Git C-quoted path (`"..."`) or decodes raw path bytes lossily.
 def unescape_git_path(raw : [u8]) -> str =
-  if raw.len >= 2 and raw[0] == '"' and raw[raw.len - 1] == '"' then
-    let out = Bytes.with_capacity(raw.len)
-    let i : u64 = 1
-    let end = raw.len - 1
-    while i < end
-      let b = raw[i]
-      if b == '\\' and i + 1 < end then
-        let nxt = raw[i + 1]
-        if is_octal_digit(nxt) then
-          let val : u32 = (nxt - '0').to_u32()
-          let step : u64 = 2
-          if i + 2 < end and is_octal_digit(raw[i + 2]) then
-            val = (val << 3) | (raw[i + 2] - '0').to_u32()
-            step = 3
-            if i + 3 < end and is_octal_digit(raw[i + 3]) then
-              val = (val << 3) | (raw[i + 3] - '0').to_u32()
-              step = 4
-          out.push_byte((val & 0xFF).to_u8())
-          i += step
-        else
-          let ch : u8 = case nxt of
-            'n'  -> '\n'
-            'r'  -> '\r'
-            't'  -> '\t'
-            '\\' -> '\\'
-            '"'  -> '"'
-            'a'  -> 7u8
-            'b'  -> 8u8
-            'f'  -> 12u8
-            'v'  -> 11u8
-            _    -> nxt
-          out.push_byte(ch)
-          i += 2
+  if raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"' then return from_utf8_lossy(raw)
+  let out = Bytes.with_capacity(raw.len)
+  let i : u64 = 1
+  let end = raw.len - 1
+  while i < end
+    let b = raw[i]
+    if b == '\\' and i + 1 < end then
+      let nxt = raw[i + 1]
+      if is_octal(nxt) then
+        let val : u32 = (nxt - '0').to_u32()
+        let step : u64 = 2
+        if i + 2 < end and is_octal(raw[i + 2]) then
+          val = (val << 3) | (raw[i + 2] - '0').to_u32()
+          step = 3
+          if i + 3 < end and is_octal(raw[i + 3]) then
+            val = (val << 3) | (raw[i + 3] - '0').to_u32()
+            step = 4
+        out.push_byte((val & 0xFF).to_u8())
+        i += step
       else
-        out.push_byte(b)
-        i += 1
-    from_utf8_lossy(out.view_of())
-  else
-    from_utf8_lossy(raw)
+        let ch : u8 = case nxt of
+          'n'  -> '\n'
+          'r'  -> '\r'
+          't'  -> '\t'
+          '\\' -> '\\'
+          '"'  -> '"'
+          'a'  -> 7u8
+          'b'  -> 8u8
+          'f'  -> 12u8
+          'v'  -> 11u8
+          _    -> nxt
+        out.push_byte(ch)
+        i += 2
+    else
+      out.push_byte(b)
+      i += 1
+  from_utf8_lossy(out.view_of())
+
+def scan_quoted_end(raw : [u8]) -> u64 =
+  let i : u64 = 1
+  while i < raw.len
+    if raw[i] == '\\' and i + 1 < raw.len then i += 2
+    else if raw[i] == '"' then return i + 1
+    else i += 1
+  raw.len
 
 --- Strips optional `\t<timestamp>` suffix from `---`/`+++` labels before unescaping.
 def parse_file_label(raw : [u8]) -> str =
-  let end = raw.len
-  if end >= 2 and raw[0] == '"' then
-    let i : u64 = 1
-    while i < end
-      if raw[i] == '\\' and i + 1 < end then
-        i += 2
-      else if raw[i] == '"' then
-        end = i + 1
-        break
-      else
-        i += 1
-  else
-    let tab = find_byte(raw, 0, end, '\t')
-    if tab < end then end = tab
+  let end =
+    if raw.len >= 2 and raw[0] == '"' then scan_quoted_end(raw)
+    else find_byte(raw, 0, raw.len, '\t')
   unescape_git_path(raw[0..end])
 
 def strip_side_prefix(path, prefix : str) -> str =
-  if path == "/dev/null" then return path.clone()
-  if path.starts_with(prefix) then
-    path[prefix.len()..path.len()].clone()
-  else
-    path.clone()
+  if path != "/dev/null" and path.starts_with(prefix) then path[prefix.len()..path.len()].clone()
+  else path.clone()
 
 --- Parses the two path tokens following `"diff --git "` (handles C-quoted and space-containing paths).
 def parse_diff_git_paths(rest : [u8]) -> (str, str) =
   let n = rest.len
   if n == 0 then return ("", "")
   if rest[0] == '"' then
-    let i : u64 = 1
-    while i < n
-      if rest[i] == '\\' and i + 1 < n then
-        i += 2
-      else if rest[i] == '"' then
-        i += 1
-        break
-      else
-        i += 1
+    let i = scan_quoted_end(rest)
     let raw_old = rest[0..i]
     while i < n and rest[i] == ' '
       i += 1
-    let raw_new = rest[i..n]
-    let old_p = strip_side_prefix(unescape_git_path(raw_old), "a/")
-    let new_p = strip_side_prefix(unescape_git_path(raw_new), "b/")
-    return (old_p, new_p)
-  -- Unquoted: prefer splitting at `" b/"` when old starts with `"a/"` (preserves spaces in filenames).
-  if starts_with_bytes(rest, b"a/") then
+    return (strip_side_prefix(unescape_git_path(raw_old), "a/"), strip_side_prefix(unescape_git_path(rest[i..n]), "b/"))
+  if starts_with(rest, b"a/") then
     let i : u64 = 2
     while i + 3 <= n
       if rest[i] == ' ' and rest[i + 1] == 'b' and rest[i + 2] == '/' then
-        let old_p = strip_side_prefix(unescape_git_path(rest[0..i]), "a/")
-        let new_p = strip_side_prefix(unescape_git_path(rest[i + 1..n]), "b/")
-        return (old_p, new_p)
+        return (strip_side_prefix(unescape_git_path(rest[0..i]), "a/"), strip_side_prefix(unescape_git_path(rest[i + 1..n]), "b/"))
       i += 1
   let sp = find_byte(rest, 0, n, ' ')
   if sp < n then
-    let old_p = strip_side_prefix(unescape_git_path(rest[0..sp]), "a/")
-    let new_p = strip_side_prefix(unescape_git_path(rest[sp + 1..n]), "b/")
-    (old_p, new_p)
+    (strip_side_prefix(unescape_git_path(rest[0..sp]), "a/"), strip_side_prefix(unescape_git_path(rest[sp + 1..n]), "b/"))
   else
     let p = strip_side_prefix(unescape_git_path(rest), "a/")
     (p.clone(), p)
 
-def parse_octal_mode(raw : [u8]) -> u32 =
-  let mode : u32 = 0
-  for i in 0u64..raw.len
-    let b = raw[i]
-    if is_octal_digit(b) then
-      mode = (mode << 3) | (b - '0').to_u32()
-    else
-      break
-  mode
-
-def parse_similarity_pct(raw : [u8]) -> u8 =
-  let val : u64 = 0
-  for i in 0u64..raw.len
-    let b = raw[i]
-    if b >= '0' and b <= '9' then
-      val = val * 10 + (b - '0').to_u64()
-      if val > 100 then return 100u8
-    else
-      break
-  val.to_u8()
-
 record FileAcc
   active         : bool = false
-  git_old_path   : str = ""
-  git_new_path   : str = ""
-  hdr_old_path   : str = ""
-  hdr_new_path   : str = ""
-  rename_from    : Option str = .None
-  rename_to      : Option str = .None
+  status         : FileStatus = .Modified
+  old_path       : str = ""
+  new_path       : str = ""
   has_old_hdr    : bool = false
-  is_new_file    : bool = false
-  is_del_file    : bool = false
-  is_rename      : bool = false
-  is_copy        : bool = false
   is_binary      : bool = false
   in_binary_body : bool = false
   similarity     : u8 = 0
@@ -173,63 +129,30 @@ record FileAcc
   rows           : Vec DiffRow = []
   hunks          : Vec HunkAnchor = []
 
-def resolve_acc_path(acc : FileAcc) -> str =
-  if acc.rename_to is .Some(p) and not p.is_empty() then return p.clone()
-  if not acc.hdr_new_path.is_empty() then return acc.hdr_new_path.clone()
-  if not acc.git_new_path.is_empty() then return acc.git_new_path.clone()
-  if not acc.hdr_old_path.is_empty() then return acc.hdr_old_path.clone()
-  acc.git_old_path.clone()
-
-def resolve_acc_old_path(acc : FileAcc, final_path : str) -> Option str =
-  if acc.rename_from is .Some(p) and not p.is_empty() then return .Some(p.clone())
-  if (acc.is_rename or acc.is_copy) and not acc.git_old_path.is_empty() and acc.git_old_path != final_path then
-    return .Some(acc.git_old_path.clone())
-  .None
-
-def resolve_acc_status(acc : FileAcc) -> FileStatus =
-  if acc.is_rename then .Renamed
-  else if acc.is_copy then .Copied
-  else if acc.is_new_file then .Added
-  else if acc.is_del_file then .Deleted
-  else if acc.old_mode != 0 and acc.new_mode != 0 and (acc.old_mode & MODE_KIND_MASK) != (acc.new_mode & MODE_KIND_MASK) then
-    .TypeChanged
-  else
-    .Modified
-
 def flush_file(move acc : FileAcc, mut summaries : Vec FileSummary, mut diffs : Vec LoadedFileDiff) =
   if not acc.active then return
-  let path = resolve_acc_path(acc)
+  let path = if not acc.new_path.is_empty() then acc.new_path.clone() else acc.old_path.clone()
   if path.is_empty() then return
-  let status = resolve_acc_status(acc)
-  let old_path = resolve_acc_old_path(acc, path)
+  let status =
+    if acc.status == .Modified and acc.old_mode != 0 and acc.new_mode != 0 and (acc.old_mode & MODE_KIND_MASK) != (acc.new_mode & MODE_KIND_MASK) then
+      FileStatus.TypeChanged
+    else acc.status
+  let old_path : Option str =
+    if (status == .Renamed or status == .Copied) and not acc.old_path.is_empty() and acc.old_path != path then
+      .Some(acc.old_path.clone())
+    else .None
   let loaded =
-    if acc.is_binary then
-      LoadedFileDiff.binary(path)
+    if acc.is_binary then LoadedFileDiff.binary(path)
     else if acc.rows.is_empty() then
-      if acc.is_rename then
-        let origin = old_path ?? ""
-        LoadedFileDiff.notice(path, "Renamed from ${origin} (${acc.similarity}% identical)")
-      else if acc.is_copy then
-        let origin = old_path ?? ""
-        LoadedFileDiff.notice(path, "Copied from ${origin} (${acc.similarity}% identical)")
-      else if acc.old_mode != 0 and acc.new_mode != 0 and acc.old_mode != acc.new_mode then
-        LoadedFileDiff.notice(path, "File mode changed")
-      else
-        LoadedFileDiff.notice(path, "No text differences")
+      if status == .Renamed then LoadedFileDiff.notice(path, "Renamed from ${old_path ?? ""} (${acc.similarity}% identical)")
+      else if status == .Copied then LoadedFileDiff.notice(path, "Copied from ${old_path ?? ""} (${acc.similarity}% identical)")
+      else if acc.old_mode != 0 and acc.new_mode != 0 and acc.old_mode != acc.new_mode then LoadedFileDiff.notice(path, "File mode changed")
+      else LoadedFileDiff.notice(path, "No text differences")
     else
       let rows = acc.rows
       let hunks = acc.hunks
-      apply_intraline(mut rows)
-      let split_rows = build_split_rows(rows, mut hunks)
-      LoadedFileDiff {
-        path = path.clone(),
-        is_binary = false,
-        added = acc.added,
-        deleted = acc.deleted,
-        rows,
-        split_rows,
-        hunks,
-      }
+      let split_rows = build_split_rows(mut rows, mut hunks)
+      LoadedFileDiff { path = path.clone(), is_binary = false, added = acc.added, deleted = acc.deleted, rows, split_rows, hunks }
   summaries.push(FileSummary {
     path,
     status,
@@ -254,41 +177,33 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
     case prow of
       PatchRow.Meta { text, .. } ->
         let line = text.slice(raw)
-        if starts_with_bytes(line, b"diff --git ") then
+        if starts_with(line, b"diff --git ") then
           flush_file(move acc, mut summaries, mut diffs)
           let (old_p, new_p) = parse_diff_git_paths(line[11..line.len])
-          acc = FileAcc {
-            active = true,
-            git_old_path = old_p,
-            git_new_path = new_p,
-          }
+          acc = FileAcc { active = true, old_path = old_p, new_path = new_p }
         else if acc.active and not acc.in_binary_body then
-          if starts_with_bytes(line, b"new file mode ") then
-            acc.is_new_file = true
-            acc.new_mode = parse_octal_mode(line[14..line.len])
-          else if starts_with_bytes(line, b"deleted file mode ") then
-            acc.is_del_file = true
-            acc.old_mode = parse_octal_mode(line[18..line.len])
-          else if starts_with_bytes(line, b"old mode ") then
-            acc.old_mode = parse_octal_mode(line[9..line.len])
-          else if starts_with_bytes(line, b"new mode ") then
-            acc.new_mode = parse_octal_mode(line[9..line.len])
-          else if starts_with_bytes(line, b"rename from ") then
-            acc.is_rename = true
-            acc.rename_from = .Some(unescape_git_path(line[12..line.len]))
-          else if starts_with_bytes(line, b"rename to ") then
-            acc.is_rename = true
-            acc.rename_to = .Some(unescape_git_path(line[10..line.len]))
-          else if starts_with_bytes(line, b"copy from ") then
-            acc.is_copy = true
-            acc.rename_from = .Some(unescape_git_path(line[10..line.len]))
-          else if starts_with_bytes(line, b"copy to ") then
-            acc.is_copy = true
-            acc.rename_to = .Some(unescape_git_path(line[8..line.len]))
-          else if starts_with_bytes(line, b"similarity index ") then
-            acc.similarity = parse_similarity_pct(line[17..line.len])
-          else if starts_with_bytes(line, b"Binary files ") and ends_with_bytes(line, b" differ") then
-            acc.is_binary = true
+          if starts_with(line, b"new file mode ") then
+            acc.status = .Added
+            acc.new_mode = parse_radix(line[14..line.len], 8, 0).to_u32()
+          else if starts_with(line, b"deleted file mode ") then
+            acc.status = .Deleted
+            acc.old_mode = parse_radix(line[18..line.len], 8, 0).to_u32()
+          else if starts_with(line, b"old mode ") then acc.old_mode = parse_radix(line[9..line.len], 8, 0).to_u32()
+          else if starts_with(line, b"new mode ") then acc.new_mode = parse_radix(line[9..line.len], 8, 0).to_u32()
+          else if starts_with(line, b"rename from ") then
+            acc.status = .Renamed
+            acc.old_path = unescape_git_path(line[12..line.len])
+          else if starts_with(line, b"rename to ") then
+            acc.status = .Renamed
+            acc.new_path = unescape_git_path(line[10..line.len])
+          else if starts_with(line, b"copy from ") then
+            acc.status = .Copied
+            acc.old_path = unescape_git_path(line[10..line.len])
+          else if starts_with(line, b"copy to ") then
+            acc.status = .Copied
+            acc.new_path = unescape_git_path(line[8..line.len])
+          else if starts_with(line, b"similarity index ") then acc.similarity = parse_radix(line[17..line.len], 10, 100).to_u8()
+          else if starts_with(line, b"Binary files ") and ends_with(line, b" differ") then acc.is_binary = true
           else if bytes_eq(line, b"GIT binary patch") then
             acc.is_binary = true
             acc.in_binary_body = true
@@ -300,68 +215,35 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
         acc.has_old_hdr = true
         acc.in_binary_body = false
         let lbl = parse_file_label(label.slice(raw))
-        if lbl == "/dev/null" then
-          acc.is_new_file = true
-        else
-          acc.hdr_old_path = strip_side_prefix(lbl, "a/")
+        if lbl == "/dev/null" then acc.status = .Added
+        else if acc.status != .Renamed and acc.status != .Copied then acc.old_path = strip_side_prefix(lbl, "a/")
       PatchRow.NewFile { label, .. } ->
-        if not acc.active then acc.active = true
+        acc.active = true
         let lbl = parse_file_label(label.slice(raw))
-        if lbl == "/dev/null" then
-          acc.is_del_file = true
-        else
-          acc.hdr_new_path = strip_side_prefix(lbl, "b/")
+        if lbl == "/dev/null" then acc.status = .Deleted
+        else acc.new_path = strip_side_prefix(lbl, "b/")
       PatchRow.HunkHeader { header, section, .. } ->
-        if not acc.active then acc.active = true
+        acc.active = true
         let base_hdr = format_hunk_header(header.a_start, header.a_count, header.b_start, header.b_count)
-        let sec_bytes = section.slice(raw)
-        let full_hdr =
-          if sec_bytes.len > 0 then
-            "${base_hdr} ${from_utf8_lossy(sec_bytes)}"
-          else
-            base_hdr
-        let row_idx = acc.rows.len()
-        acc.hunks.push(HunkAnchor {
-          row_idx,
-          header = full_hdr.clone(),
-          old_start = header.a_start,
-          new_start = header.b_start,
-        })
+        let sec = section.slice(raw)
+        let full_hdr = if sec.len > 0 then "${base_hdr} ${from_utf8_lossy(sec)}" else base_hdr
+        acc.hunks.push(HunkAnchor { row_idx = acc.rows.len(), header = full_hdr.clone(), old_start = header.a_start, new_start = header.b_start })
         acc.rows.push(DiffRow { kind = .HunkHeader, text = full_hdr })
       PatchRow.Context { old_line, new_line, text, .. } ->
         if acc.active then
-          acc.rows.push(DiffRow {
-            kind = .Context,
-            old_line = .Some(old_line),
-            new_line = .Some(new_line),
-            text = from_utf8_lossy(text.slice(raw)),
-          })
+          acc.rows.push(DiffRow { kind = .Context, old_line = .Some(old_line), new_line = .Some(new_line), text = from_utf8_lossy(text.slice(raw)) })
       PatchRow.Delete { old_line, text, .. } ->
         if acc.active then
           acc.deleted += 1
-          acc.rows.push(DiffRow {
-            kind = .Deleted,
-            old_line = .Some(old_line),
-            text = from_utf8_lossy(text.slice(raw)),
-          })
+          acc.rows.push(DiffRow { kind = .Deleted, old_line = .Some(old_line), text = from_utf8_lossy(text.slice(raw)) })
       PatchRow.Add { new_line, text, .. } ->
         if acc.active then
           acc.added += 1
-          acc.rows.push(DiffRow {
-            kind = .Added,
-            new_line = .Some(new_line),
-            text = from_utf8_lossy(text.slice(raw)),
-          })
+          acc.rows.push(DiffRow { kind = .Added, new_line = .Some(new_line), text = from_utf8_lossy(text.slice(raw)) })
       PatchRow.NoNewline { .. } -> ()
   flush_file(move acc, mut summaries, mut diffs)
-  let target : DiffTarget =
-    if title == "stdin" then .PatchStdin else .PatchFile { path = title.clone() }
+  let target : DiffTarget = if title == "stdin" then .PatchStdin else .PatchFile { path = title.clone() }
   ParsedPatch {
-    session = DiffSession {
-      title = title.clone(),
-      repo_root = "",
-      target,
-      files = summaries,
-    },
+    session = DiffSession { title = title.clone(), repo_root = "", target, files = summaries },
     diffs,
   }

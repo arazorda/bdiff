@@ -38,49 +38,22 @@ pub fn SourceError.describe(err: SourceError) -> str {
     }
 }
 
-priv fn io_kind_label(kind: std.sys.IoKind) -> str {
-    match kind {
-        std.sys.IoKind.NotFound => "not found",
-        std.sys.IoKind.Denied => "permission denied",
-        std.sys.IoKind.Exists => "already exists",
-        std.sys.IoKind.NotDir => "not a directory",
-        std.sys.IoKind.IsDir => "is a directory",
-        std.sys.IoKind.Invalid => "invalid path or size limit exceeded",
-        std.sys.IoKind.NotEmpty => "directory not empty",
-        std.sys.IoKind.TimedOut => "timed out",
-        std.sys.IoKind.BrokenPipe => "broken pipe",
-        std.sys.IoKind.UnexpectedEof => "unexpected EOF",
-        std.sys.IoKind.WouldBlock => "would block",
-        std.sys.IoKind.Other { code } => "os error ${code}",
-    }
-}
-
 priv fn io_err(err: std.sys.IoError) -> SourceError {
-    let label = io_kind_label(err.kind)
-    if err.path.len() > 0 {
-        SourceError.Io { message: "${err.path}: ${label}" }
-    } else {
-        SourceError.Io { message: label }
-    }
-}
-
-priv fn git_err(err: git.Error) -> SourceError {
-    SourceError.Git { message: "${err}" }
-}
-
-priv fn index_err(err: git.index.Error) -> SourceError {
-    SourceError.Git { message: "index error: ${err}" }
+    let label = err.kind.message()
+    SourceError.Io { message: if err.path.len() > 0 { "${err.path}: ${label}" } else { label } }
 }
 
 priv fn resolve_local_path(base: str, raw_path: str) -> str {
     let flavor = std.path.host_flavor()
-    if raw_path.len() == 0 || std.path.is_abs_in(flavor, raw_path) {
-        raw_path.clone()
-    } else if base.len() == 0 || base == "." {
+    if raw_path.len() == 0 || std.path.is_abs_in(flavor, raw_path) || base.len() == 0 || base == "." {
         raw_path.clone()
     } else {
         std.path.join_in(flavor, base, raw_path)
     }
+}
+
+priv fn is_null_device(path: str) -> bool {
+    path == "/dev/null" || path == "NUL"
 }
 
 priv fn status_from_delta(kind: git.diff.DeltaKind) -> pdiff_core.model.FileStatus {
@@ -98,182 +71,53 @@ priv fn status_from_worktree(wt: git.status.WorktreeState) -> pdiff_core.model.F
         git.status.WorktreeState.Deleted => .Deleted,
         git.status.WorktreeState.Modified => .Modified,
         git.status.WorktreeState.TypeChanged => .TypeChanged,
-        git.status.WorktreeState.Untracked => .Untracked,
-        git.status.WorktreeState.Ignored => .Untracked,
+        git.status.WorktreeState.Untracked | git.status.WorktreeState.Ignored => .Untracked,
         git.status.WorktreeState.Unchanged => .Modified,
     }
 }
 
-priv fn summary_from_delta(fd: git.diff.FileDiff, staged: bool) -> pdiff_core.model.FileSummary {
-    pdiff_core.model.FileSummary { path: fd.path.clone(), status: status_from_delta(fd.kind), staged, old_mode: fd.old_mode, new_mode: fd.new_mode, old_oid: fd.old_oid, new_oid: fd.new_oid }
-}
-
-priv fn open_repo(cwd: str) -> git.Repo needs { std.sys.Fs } fails { SourceError } {
-    try {
-        git.open(cwd)?
-    } catch {
-        git.Error.NotARepo => fail SourceError.NotAGitRepo { path: cwd.clone() },
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        e => fail git_err(e),
+priv fn stat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } | std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => .None,
+        e => fail e,
     }
 }
 
-priv fn open_store(repo: git.Repo) -> git.object.Store needs { std.sys.Fs } fails { SourceError } {
-    try {
-        git.object.Store.open(repo)?
-    } catch {
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        e => fail git_err(e),
-    }
-}
-
-priv fn read_index(repo: git.Repo) -> git.index.Index needs { std.sys.Fs } fails { SourceError } {
-    try {
-        git.index.read_with(repo.git_dir, git.index.Options.with_oids())?
-    } catch {
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        git.index.Error.NotARepo => fail SourceError.NotAGitRepo { path: repo.git_dir.clone() },
-        e => fail index_err(e),
-    }
-}
-
-priv fn resolve_head_tree(repo: git.Repo, mut store: git.object.Store) -> Option<git.Oid> needs { std.sys.Fs } fails { SourceError } {
-    let head_oid = try {
-        git.refs.resolve_head_fmt(repo, store.format)?
-    } catch {
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        e => fail git_err(e),
-    }
-    match head_oid {
-        .None => .None,
-        .Some(hid) => {
-            let tid = try {
-                store.peel_to_tree(hid)?
-            } catch {
-                std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-                e => fail git_err(e),
-            };
-            .Some(tid)
-        }
-    }
-}
-
-priv fn resolve_rev(repo: git.Repo, mut store: git.object.Store, rev: str) -> git.Oid needs { std.sys.Fs } fails { SourceError } {
-    try {
-        git.rev.rev_parse(repo, mut store, rev)?
-    } catch {
+priv fn resolve_rev(repo: git.Repo, mut store: git.object.Store, rev: str) -> git.Oid needs { std.sys.Fs } fails { SourceError, git.Error, std.sys.IoError } {
+    try { git.rev.rev_parse(repo, mut store, rev)? } catch {
         git.Error.BadRevSpec | git.Error.RefNotFound | git.Error.ObjectNotFound | git.Error.AmbiguousPrefix | git.Error.InvalidOid => {
             fail SourceError.BadRevision { rev: rev.clone() }
         }
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        e => fail git_err(e),
+        _ => ?,
     }
 }
 
-priv fn peel_rev_commit(mut store: git.object.Store, oid: git.Oid, rev: str) -> (git.Oid, git.object.Commit) needs { std.sys.Fs } fails { SourceError } {
-    try {
-        store.peel_to_commit(oid)?
-    } catch {
-        git.Error.BadRevSpec | git.Error.ObjectNotFound => {
-            fail SourceError.BadRevision { rev: rev.clone() }
-        }
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        e => fail git_err(e),
+priv fn peel_rev_tree(mut store: git.object.Store, oid: git.Oid, rev: str) -> git.Oid needs { std.sys.Fs } fails { SourceError, git.Error, std.sys.IoError } {
+    try { store.peel_to_tree(oid)? } catch {
+        git.Error.BadRevSpec | git.Error.ObjectNotFound => fail SourceError.BadRevision { rev: rev.clone() },
+        _ => ?,
     }
 }
 
-priv fn peel_rev_tree(mut store: git.object.Store, oid: git.Oid, rev: str) -> git.Oid needs { std.sys.Fs } fails { SourceError } {
-    try {
-        store.peel_to_tree(oid)?
-    } catch {
-        git.Error.BadRevSpec | git.Error.ObjectNotFound => {
-            fail SourceError.BadRevision { rev: rev.clone() }
-        }
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        e => fail git_err(e),
-    }
-}
-
-priv fn merge_base_checked(mut store: git.object.Store, a: git.Oid, b: git.Oid, rev_label: str) -> Option<git.Oid> needs { std.sys.Fs } fails { SourceError } {
-    try {
-        git.rev.merge_base(mut store, a, b)?
-    } catch {
-        git.Error.BadRevSpec | git.Error.ObjectNotFound => {
-            fail SourceError.BadRevision { rev: rev_label.clone() }
-        }
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        e => fail git_err(e),
-    }
-}
-
-priv fn read_commit_tree(mut store: git.object.Store, oid: git.Oid) -> git.Oid needs { std.sys.Fs } fails { SourceError } {
-    let c = try {
-        store.read_commit(oid)?
-    } catch {
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        e => fail git_err(e),
-    }
-    c.tree
-}
-
-priv fn diff_trees_checked(mut store: git.object.Store, old_tree: Option<git.Oid>, new_tree: Option<git.Oid>) -> Vec<git.diff.FileDiff> needs { std.sys.Fs } fails { SourceError } {
-    try {
-        git.diff.diff_trees(mut store, old_tree, new_tree, git.diff.TreeDiffOptions.default())?
-    } catch {
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        e => fail git_err(e),
-    }
-}
-
-priv fn diff_tree_to_index_checked(mut store: git.object.Store, tree: Option<git.Oid>, ix: git.index.Index) -> Vec<git.diff.FileDiff> needs { std.sys.Fs } fails { SourceError } {
-    try {
-        git.diff.diff_tree_to_index(mut store, tree, ix, git.diff.TreeDiffOptions.default())?
-    } catch {
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        e => fail git_err(e),
-    }
-}
-
-priv fn status_checked(repo: git.Repo) -> Vec<git.status.Entry> needs { std.sys.Fs } fails { SourceError } {
-    try {
-        git.status.status(repo, git.status.Options.default())?
-    } catch {
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        e => fail git_err(e),
-    }
-}
-
-priv fn head_branch_opt(repo: git.Repo) -> Option<str> needs { std.sys.Fs } fails { SourceError } {
-    try {
-        git.refs.head_branch(repo)?
-    } catch {
+priv fn head_branch_opt(repo: git.Repo) -> Option<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    try { git.refs.head_branch(repo)? } catch {
         git.Error.RefNotFound | git.Error.BadRef => .None,
-        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-        e => fail git_err(e),
+        _ => ?,
     }
 }
 
-priv fn lookup_tree_entry(mut store: git.object.Store, tree_opt: Option<git.Oid>, rel_path: str) -> Option<git.object.TreeEntry> needs { std.sys.Fs } fails { SourceError } {
-    match tree_opt {
+priv fn read_index(git_dir: str, opts: git.index.Options) -> git.index.Index needs { std.sys.Fs } fails { SourceError, std.sys.IoError } {
+    try { git.index.read_with(git_dir, opts)? } catch {
+        git.index.Error.NotARepo => fail SourceError.NotAGitRepo { path: git_dir.clone() },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        e => fail SourceError.Git { message: "index error: ${e}" },
+    }
+}
+
+priv fn resolve_head_tree(repo: git.Repo, mut store: git.object.Store) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    match git.refs.resolve_head_fmt(repo, store.format)? {
         .None => .None,
-        .Some(tid) => {
-            try {
-                .Some(store.read_tree_path(tid, rel_path)?)
-            } catch {
-                git.Error.PathNotFound => .None,
-                std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-                e => fail git_err(e),
-            }
-        }
-    }
-}
-
-priv fn stat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { SourceError } {
-    try {
-        .Some(std.sys.Fs.lstat(path)?)
-    } catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } | std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => .None,
-        std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
+        .Some(hid) => .Some(store.peel_to_tree(hid)?),
     }
 }
 
@@ -313,11 +157,7 @@ priv fn sorted_hash_similarity(a: Vec<u64>, b: Vec<u64>) -> u8 {
             common += 1
             i += 1
             j += 1
-        } else if a[i] < b[j] {
-            i += 1
-        } else {
-            j += 1
-        }
+        } else if a[i] < b[j] { i += 1 } else { j += 1 }
     }
     let denom = if na > nb { na } else { nb }
     let pct = common * 100 / denom
@@ -325,12 +165,9 @@ priv fn sorted_hash_similarity(a: Vec<u64>, b: Vec<u64>) -> u8 {
 }
 
 /// Computes line-hash multiset similarity percentage (0..100) between two text byte slices.
-/// Returns `0` if either input is binary or empty.
 pub fn line_similarity_pct(a: [u8], b: [u8]) -> u8 {
     if a.len == 0 || b.len == 0 || diff.is_binary(a) || diff.is_binary(b) { return 0u8 }
-    let ha = hash_lines_sorted(a)
-    let hb = hash_lines_sorted(b)
-    sorted_hash_similarity(ha, hb)
+    sorted_hash_similarity(hash_lines_sorted(a), hash_lines_sorted(b))
 }
 
 priv fn basename_of(path: str) -> str {
@@ -338,9 +175,7 @@ priv fn basename_of(path: str) -> str {
     let i = n
     while i > 0 {
         i -= 1
-        if path.byte(i) == '/' {
-            return path[(i + 1)..n].clone()
-        }
+        if path.byte(i) == '/' { return path[(i + 1)..n].clone() }
     }
     path.clone()
 }
@@ -354,111 +189,57 @@ priv struct RenamePair {
 }
 
 priv fn cmp_rename_pair(a: RenamePair, b: RenamePair) -> std.Ordering {
-    if a.pct > b.pct { return .Less }
-    if a.pct < b.pct { return .Greater }
-    if a.same_base && !b.same_base { return .Less }
-    if !a.same_base && b.same_base { return .Greater }
-    if a.di < b.di { return .Less }
-    if a.di > b.di { return .Greater }
+    if a.pct != b.pct { return if a.pct > b.pct { .Less } else { .Greater } }
+    if a.same_base != b.same_base { return if a.same_base { .Less } else { .Greater } }
+    if a.di != b.di { return if a.di < b.di { .Less } else { .Greater } }
     if a.ai < b.ai { .Less } else if a.ai > b.ai { .Greater } else { .Equal }
 }
 
-priv fn make_renamed_summary(del_f: pdiff_core.model.FileSummary, add_f: pdiff_core.model.FileSummary, similarity: u8) -> pdiff_core.model.FileSummary {
+priv fn make_renamed(del_f: pdiff_core.model.FileSummary, add_f: pdiff_core.model.FileSummary, similarity: u8) -> pdiff_core.model.FileSummary {
     pdiff_core.model.FileSummary { path: add_f.path.clone(), status: .Renamed, staged: del_f.staged || add_f.staged, old_mode: del_f.old_mode, new_mode: add_f.new_mode, old_oid: del_f.old_oid, new_oid: add_f.new_oid, old_path: .Some(del_f.path.clone()), similarity }
 }
 
-priv fn try_read_rename_blob(mut store: git.object.Store, oid_opt: Option<git.Oid>, mode: u32) -> Option<Vec<u8>> needs { std.sys.Fs } fails { SourceError } {
-    if (mode & MODE_KIND_MASK) == MODE_GITLINK { return .None }
-    match oid_opt {
-        .None => .None,
-        .Some(oid) => {
-            let hdr_ok = try {
-                let hdr = store.read_header(oid)?;
-                (hdr.kind is git.ObjectKind.Blob) && hdr.size <= RENAME_MAX_BYTES
-            } catch {
-                git.Error.ObjectNotFound | git.Error.ObjectTooLarge { .. } | git.Error.BadObject { .. } | git.Error.InvalidOid | git.Error.DecompressFailed => false,
-                std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-                e => fail git_err(e),
-            }
-            if !hdr_ok { return .None }
-            try {
-                let data = store.read_blob(oid)?
-                if diff.is_binary(data.view_of()) { .None } else { .Some(data) }
-            } catch {
-                git.Error.ObjectNotFound | git.Error.ObjectTooLarge { .. } | git.Error.BadObject { .. } | git.Error.InvalidOid | git.Error.DecompressFailed => .None,
-                std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-                e => fail git_err(e),
-            }
-        }
-    }
-}
-
-priv fn try_read_rename_disk(repo_root: str, rel_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    if repo_root.is_empty() || rel_path.is_empty() { return .None }
-    if rel_path.byte(rel_path.len() - 1) == '/' { return .None }
-    let abs = std.path.join_in(std.path.host_flavor(), repo_root, rel_path)
-    try {
-        let st = std.sys.Fs.lstat(abs)?
-        if !(st.kind is std.sys.FileKind.File) || st.len > RENAME_MAX_BYTES { return .None }
-        let raw = std.sys.Fs.read_regular_bounded(abs, RENAME_MAX_BYTES)?
-        if diff.is_binary(raw.view_of()) { .None } else { .Some(raw.into_vec()) }
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-}
-
-/// Pure Pass-1 + Pass-2 rename pairing over `files` given pre-loaded text bytes per candidate.
-pub fn pair_renames_pure(mut files: Vec<pdiff_core.model.FileSummary>, del_texts: Vec<Option<Vec<u8>>>, add_texts: Vec<Option<Vec<u8>>>, worktree_mode: bool) {
-    let fn_len = files.len()
+priv fn collect_rename_sides(files: Vec<pdiff_core.model.FileSummary>, worktree_mode: bool) -> (Vec<u64>, Vec<u64>) {
     let del_idxs: Vec<u64> = []
     let add_idxs: Vec<u64> = []
-    for i in 0u64..fn_len {
+    for i in 0u64..files.len() {
         let st = files[i].status
-        if st == pdiff_core.model.FileStatus.Deleted && (files[i].old_oid is .Some(_)) {
-            del_idxs.push(i)
-        } else if st == pdiff_core.model.FileStatus.Added || worktree_mode && st == pdiff_core.model.FileStatus.Untracked {
-            add_idxs.push(i)
-        }
-    }
-    if del_idxs.is_empty() || add_idxs.is_empty() { return }
-    let dn = del_idxs.len()
-    let an = add_idxs.len()
-    let del_used: Vec<bool> = Vec.filled<bool>(dn, false)
-    let add_used: Vec<bool> = Vec.filled<bool>(an, false)
-    let file_consumed: Vec<bool> = Vec.filled<bool>(fn_len, false)
-    let renamed: Vec<pdiff_core.model.FileSummary> = []
-    for di in 0u64..dn {
-        let d_fidx = del_idxs[di]
-        if files[d_fidx].old_oid is .Some(d_oid) {
-            for ai in 0u64..an {
-                if !add_used[ai] {
-                    let a_fidx = add_idxs[ai]
-                    if files[a_fidx].new_oid == .Some(d_oid) {
-                        del_used[di] = true
-                        add_used[ai] = true
-                        file_consumed[d_fidx] = true
-                        file_consumed[a_fidx] = true
-                        renamed.push(make_renamed_summary(files[d_fidx], files[a_fidx], 100u8))
-                        break
-                    }
+        if st == pdiff_core.model.FileStatus.Deleted && (files[i].old_oid is .Some(_)) { del_idxs.push(i) } else if st == pdiff_core.model.FileStatus.Added || worktree_mode && st == pdiff_core.model.FileStatus.Untracked { add_idxs.push(i) }
+    };
+    (del_idxs, add_idxs)
+}
+
+priv fn run_exact_rename_pass(files: Vec<pdiff_core.model.FileSummary>, del_idxs: Vec<u64>, add_idxs: Vec<u64>, mut del_used: Vec<bool>, mut add_used: Vec<bool>, mut consumed: Vec<bool>, mut renamed: Vec<pdiff_core.model.FileSummary>) -> (u64, u64) {
+    let rem_del = del_idxs.len()
+    let rem_add = add_idxs.len()
+    for di in 0u64..del_idxs.len() {
+        let df = del_idxs[di]
+        if files[df].old_oid is .Some(d_oid) {
+            for ai in 0u64..add_idxs.len() {
+                if !add_used[ai] && files[add_idxs[ai]].new_oid == .Some(d_oid) {
+                    let af = add_idxs[ai]
+                    del_used[di] = true
+                    add_used[ai] = true
+                    consumed[df] = true
+                    consumed[af] = true
+                    renamed.push(make_renamed(files[df], files[af], 100u8))
+                    rem_del -= 1
+                    rem_add -= 1
+                    break
                 }
             }
         }
-    }
-    let rem_del: u64 = 0
-    for u in del_used {
-        if !u { rem_del += 1 }
-    }
-    let rem_add: u64 = 0
-    for u in add_used {
-        if !u { rem_add += 1 }
-    }
+    };
+    (rem_del, rem_add)
+}
+
+priv fn finish_rename_passes(mut files: Vec<pdiff_core.model.FileSummary>, del_idxs: Vec<u64>, add_idxs: Vec<u64>, del_texts: Vec<Option<Vec<u8>>>, add_texts: Vec<Option<Vec<u8>>>, mut del_used: Vec<bool>, mut add_used: Vec<bool>, mut consumed: Vec<bool>, mut renamed: Vec<pdiff_core.model.FileSummary>, rem_del: u64, rem_add: u64) {
+    let dn = del_idxs.len()
+    let an = add_idxs.len()
     if rem_del > 0 && rem_add > 0 && rem_del <= RENAME_MAX_CANDIDATES && rem_add <= RENAME_MAX_CANDIDATES {
         let del_hashes: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(dn)
         for di in 0u64..dn {
-            if del_used[di] || di >= del_texts.len() {
-                del_hashes.push([])
-            } else {
+            if del_used[di] || di >= del_texts.len() { del_hashes.push([]) } else {
                 match del_texts[di] {
                     .Some(bytes) => del_hashes.push(hash_lines_sorted(bytes.view_of())),
                     .None => del_hashes.push([]),
@@ -467,9 +248,7 @@ pub fn pair_renames_pure(mut files: Vec<pdiff_core.model.FileSummary>, del_texts
         }
         let add_hashes: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(an)
         for ai in 0u64..an {
-            if add_used[ai] || ai >= add_texts.len() {
-                add_hashes.push([])
-            } else {
+            if add_used[ai] || ai >= add_texts.len() { add_hashes.push([]) } else {
                 match add_texts[ai] {
                     .Some(bytes) => add_hashes.push(hash_lines_sorted(bytes.view_of())),
                     .None => add_hashes.push([]),
@@ -484,183 +263,170 @@ pub fn pair_renames_pure(mut files: Vec<pdiff_core.model.FileSummary>, del_texts
                 if add_used[ai] || add_hashes[ai].is_empty() { continue }
                 let pct = sorted_hash_similarity(del_hashes[di], add_hashes[ai])
                 if pct >= RENAME_MIN_PCT {
-                    let a_base = basename_of(files[add_idxs[ai]].path)
-                    pairs.push(RenamePair { di, ai, pct, same_base: d_base == a_base })
+                    pairs.push(RenamePair { di, ai, pct, same_base: d_base == basename_of(files[add_idxs[ai]].path) })
                 }
             }
         }
         pairs.sort_by({ (x, y: RenamePair) -> std.Ordering => cmp_rename_pair(x, y) })
         for p in pairs {
             if !del_used[p.di] && !add_used[p.ai] {
-                let d_fidx = del_idxs[p.di]
-                let a_fidx = add_idxs[p.ai]
+                let df = del_idxs[p.di]
+                let af = add_idxs[p.ai]
                 del_used[p.di] = true
                 add_used[p.ai] = true
-                file_consumed[d_fidx] = true
-                file_consumed[a_fidx] = true
-                renamed.push(make_renamed_summary(files[d_fidx], files[a_fidx], p.pct))
+                consumed[df] = true
+                consumed[af] = true
+                renamed.push(make_renamed(files[df], files[af], p.pct))
             }
         }
     }
     if renamed.is_empty() { return }
-    let merged: Vec<pdiff_core.model.FileSummary> = Vec.with_capacity<pdiff_core.model.FileSummary>(fn_len)
-    for i in 0u64..fn_len {
-        if !file_consumed[i] {
-            merged.push(files[i].clone())
-        }
+    let merged: Vec<pdiff_core.model.FileSummary> = Vec.with_capacity<pdiff_core.model.FileSummary>(files.len())
+    for i in 0u64..files.len() {
+        if !consumed[i] { merged.push(files[i].clone()) }
     }
-    for rf in move renamed {
-        merged.push(move rf)
+    for rf in renamed {
+        merged.push(rf.clone())
     }
     merged.sort_by({ (a, b: pdiff_core.model.FileSummary) -> std.Ordering => a.path.cmp(b.path) })
     files = merged
 }
 
-/// Detects renames across Deleted + Added (and Untracked in working tree) entries in `files`.
-priv fn detect_renames(repo: git.Repo, mut store: git.object.Store, mut files: Vec<pdiff_core.model.FileSummary>, worktree_mode: bool) needs { std.sys.Fs } fails { SourceError } {
-    let del_idxs: Vec<u64> = []
-    let add_idxs: Vec<u64> = []
-    for i in 0u64..files.len() {
-        let st = files[i].status
-        if st == pdiff_core.model.FileStatus.Deleted && (files[i].old_oid is .Some(_)) {
-            del_idxs.push(i)
-        } else if st == pdiff_core.model.FileStatus.Added || worktree_mode && st == pdiff_core.model.FileStatus.Untracked {
-            add_idxs.push(i)
-        }
-    }
+/// Pure Pass-1 + Pass-2 rename pairing over `files` given pre-loaded text bytes per candidate.
+pub fn pair_renames_pure(mut files: Vec<pdiff_core.model.FileSummary>, del_texts: Vec<Option<Vec<u8>>>, add_texts: Vec<Option<Vec<u8>>>, worktree_mode: bool) {
+    let (del_idxs, add_idxs) = collect_rename_sides(files, worktree_mode)
     if del_idxs.is_empty() || add_idxs.is_empty() { return }
-    let exact_del: Vec<bool> = Vec.filled<bool>(del_idxs.len(), false)
-    let exact_add: Vec<bool> = Vec.filled<bool>(add_idxs.len(), false)
-    let rem_del: u64 = del_idxs.len()
-    let rem_add: u64 = add_idxs.len()
-    for di in 0u64..del_idxs.len() {
-        if files[del_idxs[di]].old_oid is .Some(d_oid) {
-            for ai in 0u64..add_idxs.len() {
-                if !exact_add[ai] && files[add_idxs[ai]].new_oid == .Some(d_oid) {
-                    exact_del[di] = true
-                    exact_add[ai] = true
-                    rem_del -= 1
-                    rem_add -= 1
-                    break
+    let del_used: Vec<bool> = Vec.filled<bool>(del_idxs.len(), false)
+    let add_used: Vec<bool> = Vec.filled<bool>(add_idxs.len(), false)
+    let consumed: Vec<bool> = Vec.filled<bool>(files.len(), false)
+    let renamed: Vec<pdiff_core.model.FileSummary> = []
+    let (rem_del, rem_add) = run_exact_rename_pass(files, del_idxs, add_idxs, mut del_used, mut add_used, mut consumed, mut renamed)
+    finish_rename_passes(mut files, del_idxs, add_idxs, del_texts, add_texts, mut del_used, mut add_used, mut consumed, mut renamed, rem_del, rem_add)
+}
+
+priv fn try_read_rename_blob(mut store: git.object.Store, oid_opt: Option<git.Oid>, mode: u32) -> Option<Vec<u8>> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if (mode & MODE_KIND_MASK) == MODE_GITLINK { return .None }
+    match oid_opt {
+        .None => .None,
+        .Some(oid) => {
+            try {
+                let hdr = store.read_header(oid)?
+                if !(hdr.kind is git.ObjectKind.Blob) || hdr.size > RENAME_MAX_BYTES { return .None }
+                let data = store.read_blob(oid)?
+                if diff.is_binary(data.view_of()) { .None } else { .Some(data) }
+            } catch {
+                git.Error.ObjectNotFound | git.Error.ObjectTooLarge { .. } | git.Error.BadObject { .. } | git.Error.InvalidOid | git.Error.DecompressFailed => {
+                    .None
                 }
+                _ => ?,
             }
         }
     }
+}
+
+priv fn try_read_rename_disk(repo_root: str, rel_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if repo_root.is_empty() || rel_path.is_empty() || rel_path.byte(rel_path.len() - 1) == '/' { return .None }
+    let abs = std.path.join_in(std.path.host_flavor(), repo_root, rel_path)
+    try {
+        let st = std.sys.Fs.lstat(abs)?
+        if !(st.kind is std.sys.FileKind.File) || st.len > RENAME_MAX_BYTES { return .None }
+        let raw = std.sys.Fs.read_regular_bounded(abs, RENAME_MAX_BYTES)?
+        if diff.is_binary(raw.view_of()) { .None } else { .Some(raw.into_vec()) }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn detect_renames(repo: git.Repo, mut store: git.object.Store, mut files: Vec<pdiff_core.model.FileSummary>, worktree_mode: bool) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let (del_idxs, add_idxs) = collect_rename_sides(files, worktree_mode)
+    if del_idxs.is_empty() || add_idxs.is_empty() { return }
+    let del_used: Vec<bool> = Vec.filled<bool>(del_idxs.len(), false)
+    let add_used: Vec<bool> = Vec.filled<bool>(add_idxs.len(), false)
+    let consumed: Vec<bool> = Vec.filled<bool>(files.len(), false)
+    let renamed: Vec<pdiff_core.model.FileSummary> = []
+    let (rem_del, rem_add) = run_exact_rename_pass(files, del_idxs, add_idxs, mut del_used, mut add_used, mut consumed, mut renamed)
     let del_texts: Vec<Option<Vec<u8>>> = []
     let add_texts: Vec<Option<Vec<u8>>> = []
     if rem_del > 0 && rem_add > 0 && rem_del <= RENAME_MAX_CANDIDATES && rem_add <= RENAME_MAX_CANDIDATES {
         for di in 0u64..del_idxs.len() {
-            if exact_del[di] {
-                del_texts.push(.None)
-            } else {
+            if del_used[di] { del_texts.push(.None) } else {
                 let f = files[del_idxs[di]]
                 del_texts.push(try_read_rename_blob(mut store, f.old_oid, f.old_mode)?)
             }
         }
         for ai in 0u64..add_idxs.len() {
-            if exact_add[ai] {
-                add_texts.push(.None)
-            } else {
+            if add_used[ai] { add_texts.push(.None) } else {
                 let f = files[add_idxs[ai]]
-                if worktree_mode && !repo.bare {
-                    add_texts.push(try_read_rename_disk(repo.root, f.path))
-                } else {
-                    add_texts.push(try_read_rename_blob(mut store, f.new_oid, f.new_mode)?)
-                }
+                if worktree_mode && !repo.bare { add_texts.push(try_read_rename_disk(repo.root, f.path)) } else { add_texts.push(try_read_rename_blob(mut store, f.new_oid, f.new_mode)?) }
             }
         }
     }
-    pair_renames_pure(mut files, del_texts, add_texts, worktree_mode)
+    finish_rename_passes(mut files, del_idxs, add_idxs, del_texts, add_texts, mut del_used, mut add_used, mut consumed, mut renamed, rem_del, rem_add)
 }
 
 /// Reads a multi-file `.patch` / `.diff` file from disk and parses it into a `ParsedPatch`.
 pub fn load_patch_file(path: str) -> pdiff_core.model.ParsedPatch needs { std.sys.Fs } fails { SourceError } {
-    let raw = try {
-        std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES)?
-    } catch {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES)? } catch {
         std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
     }
     pdiff_core.patch.parse_patch(path, raw.view_of())
 }
 
-priv fn is_null_device(path: str) -> bool {
-    path == "/dev/null" || path == "NUL"
+priv fn finish_tree_session(repo: git.Repo, mut store: git.object.Store, deltas: Vec<git.diff.FileDiff>, staged: bool, move title: str, move target: pdiff_core.model.DiffTarget) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let files: Vec<pdiff_core.model.FileSummary> = Vec.with_capacity<pdiff_core.model.FileSummary>(deltas.len())
+    for fd in deltas {
+        files.push(pdiff_core.model.FileSummary { path: fd.path.clone(), status: status_from_delta(fd.kind), staged, old_mode: fd.old_mode, new_mode: fd.new_mode, old_oid: fd.old_oid, new_oid: fd.new_oid })
+    }
+    detect_renames(repo, mut store, mut files, false)?
+    let root = if repo.bare { repo.git_dir.clone() } else { repo.root.clone() }
+    pdiff_core.model.DiffSession { title, repo_root: root, target, files }
 }
 
-priv fn load_file_pair_session(cwd: str, old_path: str, new_path: str) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError } {
+priv fn load_file_pair_session(cwd: str, old_path: str, new_path: str) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError, std.sys.IoError } {
     let old_null = is_null_device(old_path)
     let new_null = is_null_device(new_path)
-    if old_null && new_null {
-        fail SourceError.Io { message: "neither file exists: ${old_path}, ${new_path}" }
-    }
-    let old_st: Option<std.sys.Stat> = {
-        if old_null { .None } else { stat_optional(resolve_local_path(cwd, old_path))? }
-    }
-    let new_st: Option<std.sys.Stat> = {
-        if new_null { .None } else { stat_optional(resolve_local_path(cwd, new_path))? }
-    }
-    let status: pdiff_core.model.FileStatus = {
-        match (old_st, new_st) {
-            (.None, .None) => {
-                fail SourceError.Io { message: "neither file exists: ${old_path}, ${new_path}" }
-            }
-            (.None, .Some(nst)) => {
-                if nst.kind is std.sys.FileKind.Dir {
-                    fail SourceError.Io { message: "${new_path}: is a directory" }
-                };
-                .Added
-            }
-            (.Some(ost), .None) => {
-                if ost.kind is std.sys.FileKind.Dir {
-                    fail SourceError.Io { message: "${old_path}: is a directory" }
-                };
-                .Deleted
-            }
-            (.Some(ost), .Some(nst)) => {
-                if ost.kind is std.sys.FileKind.Dir {
-                    fail SourceError.Io { message: "${old_path}: is a directory" }
-                }
-                if nst.kind is std.sys.FileKind.Dir {
-                    fail SourceError.Io { message: "${new_path}: is a directory" }
-                };
-                .Modified
-            }
-        }
+    if old_null && new_null { fail SourceError.Io { message: "neither file exists: ${old_path}, ${new_path}" } }
+    let old_st: Option<std.sys.Stat> = if old_null { .None } else { stat_optional(resolve_local_path(cwd, old_path))? }
+    let new_st: Option<std.sys.Stat> = if new_null { .None } else { stat_optional(resolve_local_path(cwd, new_path))? }
+    if (old_st is .Some(ost)) && (ost.kind is std.sys.FileKind.Dir) { fail SourceError.Io { message: "${old_path}: is a directory" } }
+    if (new_st is .Some(nst)) && (nst.kind is std.sys.FileKind.Dir) { fail SourceError.Io { message: "${new_path}: is a directory" } }
+    let status: pdiff_core.model.FileStatus = match (old_st, new_st) {
+        (.None, .None) => fail SourceError.Io { message: "neither file exists: ${old_path}, ${new_path}" },
+        (.None, .Some(_)) => .Added,
+        (.Some(_), .None) => .Deleted,
+        (.Some(_), .Some(_)) => .Modified,
     }
     let display_path = {
-        if new_null {
-            old_path.clone()
-        } else if old_null {
-            new_path.clone()
-        } else if new_path.len() > 0 {
-            new_path.clone()
-        } else {
-            old_path.clone()
-        }
+        if new_null { old_path.clone() } else if old_null || new_path.len() > 0 { new_path.clone() } else { old_path.clone() }
     }
-    let summary = pdiff_core.model.FileSummary { path: display_path, status }
-    pdiff_core.model.DiffSession { title: "${old_path} .. ${new_path}", repo_root: cwd.clone(), target: .FilePair { old_path: old_path.clone(), new_path: new_path.clone() }, files: [summary] }
+    pdiff_core.model.DiffSession { title: "${old_path} .. ${new_path}", repo_root: cwd.clone(), target: .FilePair { old_path: old_path.clone(), new_path: new_path.clone() }, files: [pdiff_core.model.FileSummary { path: display_path, status }] }
 }
 
-priv fn load_working_tree_session(cwd: str) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError } {
-    let repo = open_repo(cwd)?
-    let root = if repo.bare { repo.git_dir.clone() } else { repo.root.clone() }
+priv fn load_working_tree_session(cwd: str) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError, git.Error, std.sys.IoError } {
+    let repo = git.open(cwd)?
     if repo.bare {
-        return pdiff_core.model.DiffSession { title: "Working tree (bare)", repo_root: root, target: .WorkingTree, files: [] }
+        return pdiff_core.model.DiffSession { title: "Working tree (bare)", repo_root: repo.git_dir.clone(), target: .WorkingTree, files: [] }
     }
-    let store = open_store(repo)?
+    let store = git.object.Store.open(repo)?
     let head_tree = resolve_head_tree(repo, mut store)?
-    let ix = read_index(repo)?
-    let staged_deltas = diff_tree_to_index_checked(mut store, head_tree, ix)?
+    let ix = read_index(repo.git_dir, git.index.Options.with_oids())?
     let staged_map: std.Map<str, git.diff.FileDiff> = std.Map.new()
-    for fd in staged_deltas {
+    for fd in git.diff.diff_tree_to_index(mut store, head_tree, ix, git.diff.TreeDiffOptions.default())? {
         staged_map.insert(fd.path.clone(), fd.clone())
     }
-    let status_entries = status_checked(repo)?
+    let status_entries = git.status.status(repo, git.status.Options.default())?
     let files: Vec<pdiff_core.model.FileSummary> = Vec.with_capacity<pdiff_core.model.FileSummary>(status_entries.len())
     for se in status_entries {
         if !(se.conflict is git.status.ConflictState.None) {
-            let head_ent = lookup_tree_entry(mut store, head_tree, se.path)?
+            let head_ent: Option<git.object.TreeEntry> = match head_tree {
+                .None => .None,
+                .Some(tid) => {
+                    try { .Some(store.read_tree_path(tid, se.path)?) } catch {
+                        git.Error.PathNotFound => .None,
+                        _ => ?,
+                    }
+                }
+            }
             let old_oid: Option<git.Oid> = match head_ent {
                 .Some(ent) => .Some(ent.oid),
                 .None => .None,
@@ -669,27 +435,19 @@ priv fn load_working_tree_session(cwd: str) -> pdiff_core.model.DiffSession need
                 .Some(ent) => ent.mode,
                 .None => 0u32,
             }
-            files.push(pdiff_core.model.FileSummary { path: se.path.clone(), status: .Conflicted, staged: false, old_mode, old_oid })
+            files.push(pdiff_core.model.FileSummary { path: se.path.clone(), status: .Conflicted, old_mode, old_oid })
         } else if (se.worktree is git.status.WorktreeState.Untracked) && (se.index is git.status.IndexState.Unchanged) {
-            files.push(pdiff_core.model.FileSummary { path: se.path.clone(), status: .Untracked, staged: false })
+            files.push(pdiff_core.model.FileSummary { path: se.path.clone(), status: .Untracked })
         } else {
             let is_staged = !(se.index is git.status.IndexState.Unchanged)
             match staged_map.get_view(se.path) {
                 .Some(sfd) => {
-                    let status = {
-                        match se.worktree {
-                            git.status.WorktreeState.Deleted => pdiff_core.model.FileStatus.Deleted,
-                            git.status.WorktreeState.TypeChanged => pdiff_core.model.FileStatus.TypeChanged,
-                            _ => status_from_delta(sfd.kind),
-                        }
+                    let status = match se.worktree {
+                        git.status.WorktreeState.Deleted => pdiff_core.model.FileStatus.Deleted,
+                        git.status.WorktreeState.TypeChanged => pdiff_core.model.FileStatus.TypeChanged,
+                        _ => status_from_delta(sfd.kind),
                     }
-                    let new_oid = {
-                        if se.worktree is git.status.WorktreeState.Deleted {
-                            Option<git.Oid>.None
-                        } else {
-                            sfd.new_oid
-                        }
-                    }
+                    let new_oid = if se.worktree is git.status.WorktreeState.Deleted { Option<git.Oid>.None } else { sfd.new_oid }
                     files.push(pdiff_core.model.FileSummary { path: se.path.clone(), status, staged: is_staged, old_mode: sfd.old_mode, new_mode: sfd.new_mode, old_oid: sfd.old_oid, new_oid })
                 }
                 .None => {
@@ -697,11 +455,9 @@ priv fn load_working_tree_session(cwd: str) -> pdiff_core.model.DiffSession need
                     let old_mode: u32 = 0
                     if ix.find(se.path) is .Some(idx) {
                         old_oid = ix.entry_oid(idx)
-                        if ix.entry(idx) is .Some(ent) {
-                            old_mode = ent.mode
-                        }
+                        if ix.entry(idx) is .Some(ent) { old_mode = ent.mode }
                     }
-                    files.push(pdiff_core.model.FileSummary { path: se.path.clone(), status: status_from_worktree(se.worktree), staged: false, old_mode, old_oid })
+                    files.push(pdiff_core.model.FileSummary { path: se.path.clone(), status: status_from_worktree(se.worktree), old_mode, old_oid })
                 }
             }
         }
@@ -712,209 +468,134 @@ priv fn load_working_tree_session(cwd: str) -> pdiff_core.model.DiffSession need
         .Some(branch) => "Working tree (${branch})",
         .None => "Working tree",
     }
-    pdiff_core.model.DiffSession { title, repo_root: root, target: .WorkingTree, files }
+    pdiff_core.model.DiffSession { title, repo_root: repo.root.clone(), target: .WorkingTree, files }
 }
 
-priv fn load_staged_session(cwd: str) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError } {
-    let repo = open_repo(cwd)?
-    let root = if repo.bare { repo.git_dir.clone() } else { repo.root.clone() }
-    let store = open_store(repo)?
-    let head_tree = resolve_head_tree(repo, mut store)?
-    let ix = read_index(repo)?
-    let deltas = diff_tree_to_index_checked(mut store, head_tree, ix)?
-    let files: Vec<pdiff_core.model.FileSummary> = Vec.with_capacity<pdiff_core.model.FileSummary>(deltas.len())
-    for fd in deltas {
-        files.push(summary_from_delta(fd, true))
-    }
-    detect_renames(repo, mut store, mut files, false)?
-    let title = match head_branch_opt(repo)? {
-        .Some(branch) => "Staged (${branch})",
-        .None => "Staged changes",
-    }
-    pdiff_core.model.DiffSession { title, repo_root: root, target: .Staged, files }
-}
-
-priv fn load_commit_session(cwd: str, rev: str) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError } {
-    let repo = open_repo(cwd)?
-    let root = if repo.bare { repo.git_dir.clone() } else { repo.root.clone() }
-    let store = open_store(repo)?
-    let raw_oid = resolve_rev(repo, mut store, rev)?
-    let (commit_oid, commit) = peel_rev_commit(mut store, raw_oid, rev)?
-    let parent_tree: Option<git.Oid> = {
-        if commit.parents.len() > 0 {
-            .Some(read_commit_tree(mut store, commit.parents[0])?)
-        } else {
-            .None
-        }
-    }
-    let deltas = diff_trees_checked(mut store, parent_tree, .Some(commit.tree))?
-    let files: Vec<pdiff_core.model.FileSummary> = Vec.with_capacity<pdiff_core.model.FileSummary>(deltas.len())
-    for fd in deltas {
-        files.push(summary_from_delta(fd, false))
-    }
-    detect_renames(repo, mut store, mut files, false)?
-    let short_id = commit_oid.short_hex(7)
-    let title = {
-        if commit.summary.len() > 0 {
-            "${short_id} ${commit.summary}"
-        } else {
-            "Commit ${short_id}"
-        }
-    }
-    pdiff_core.model.DiffSession { title, repo_root: root, target: .Commit { rev: rev.clone() }, files }
-}
-
-priv fn load_range_session(cwd: str, from_rev: str, to_rev: str) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError } {
-    let repo = open_repo(cwd)?
-    let root = if repo.bare { repo.git_dir.clone() } else { repo.root.clone() }
-    let store = open_store(repo)?
-    let from_oid = resolve_rev(repo, mut store, from_rev)?
-    let from_tree = peel_rev_tree(mut store, from_oid, from_rev)?
-    let to_oid = resolve_rev(repo, mut store, to_rev)?
-    let to_tree = peel_rev_tree(mut store, to_oid, to_rev)?
-    let deltas = diff_trees_checked(mut store, .Some(from_tree), .Some(to_tree))?
-    let files: Vec<pdiff_core.model.FileSummary> = Vec.with_capacity<pdiff_core.model.FileSummary>(deltas.len())
-    for fd in deltas {
-        files.push(summary_from_delta(fd, false))
-    }
-    detect_renames(repo, mut store, mut files, false)?
-    pdiff_core.model.DiffSession { title: "${from_rev}..${to_rev}", repo_root: root, target: .Range { from: from_rev.clone(), to: to_rev.clone() }, files }
-}
-
-priv fn load_merge_base_session(cwd: str, from_rev: str, to_rev: str) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError } {
-    let repo = open_repo(cwd)?
-    let root = if repo.bare { repo.git_dir.clone() } else { repo.root.clone() }
-    let store = open_store(repo)?
-    let from_oid = resolve_rev(repo, mut store, from_rev)?
-    let to_oid = resolve_rev(repo, mut store, to_rev)?
-    let mb_opt = merge_base_checked(mut store, from_oid, to_oid, "${from_rev}...${to_rev}")?
-    let base_tree: Option<git.Oid> = match mb_opt {
-        .Some(mb) => .Some(peel_rev_tree(mut store, mb, from_rev)?),
-        .None => .None,
-    }
-    let to_tree = peel_rev_tree(mut store, to_oid, to_rev)?
-    let deltas = diff_trees_checked(mut store, base_tree, .Some(to_tree))?
-    let files: Vec<pdiff_core.model.FileSummary> = Vec.with_capacity<pdiff_core.model.FileSummary>(deltas.len())
-    for fd in deltas {
-        files.push(summary_from_delta(fd, false))
-    }
-    detect_renames(repo, mut store, mut files, false)?
-    pdiff_core.model.DiffSession { title: "${from_rev}...${to_rev}", repo_root: root, target: .MergeBase { from: from_rev.clone(), to: to_rev.clone() }, files }
-}
-
-/// Loads session metadata and changed file list for `target` without eagerly diffing file bodies.
-pub fn load_session(cwd: str, target: pdiff_core.model.DiffTarget) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError } {
+priv fn load_session_inner(cwd: str, target: pdiff_core.model.DiffTarget) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError, git.Error, std.sys.IoError } {
     match target {
         .FilePair { old_path, new_path } => load_file_pair_session(cwd, old_path, new_path)?,
         .WorkingTree => load_working_tree_session(cwd)?,
-        .Staged => load_staged_session(cwd)?,
-        .Commit { rev } => load_commit_session(cwd, rev)?,
-        .Range { from, to } => load_range_session(cwd, from, to)?,
-        .MergeBase { from, to } => load_merge_base_session(cwd, from, to)?,
+        .Staged => {
+            let repo = git.open(cwd)?
+            let store = git.object.Store.open(repo)?
+            let head_tree = resolve_head_tree(repo, mut store)?
+            let ix = read_index(repo.git_dir, git.index.Options.with_oids())?
+            let deltas = git.diff.diff_tree_to_index(mut store, head_tree, ix, git.diff.TreeDiffOptions.default())?
+            let title = match head_branch_opt(repo)? {
+                .Some(branch) => "Staged (${branch})",
+                .None => "Staged changes",
+            }
+            finish_tree_session(repo, mut store, deltas, true, move title, .Staged)?
+        }
+        .Commit { rev } => {
+            let repo = git.open(cwd)?
+            let store = git.object.Store.open(repo)?
+            let raw_oid = resolve_rev(repo, mut store, rev)?
+            let (commit_oid, commit) = try { store.peel_to_commit(raw_oid)? } catch {
+                git.Error.BadRevSpec | git.Error.ObjectNotFound => fail SourceError.BadRevision { rev: rev.clone() },
+                _ => ?,
+            }
+            let parent_tree: Option<git.Oid> = {
+                if commit.parents.len() > 0 { .Some(store.read_commit(commit.parents[0])?.tree) } else { .None }
+            }
+            let deltas = git.diff.diff_trees(mut store, parent_tree, .Some(commit.tree), git.diff.TreeDiffOptions.default())?
+            let short_id = commit_oid.short_hex(7)
+            let title = if commit.summary.len() > 0 { "${short_id} ${commit.summary}" } else { "Commit ${short_id}" }
+            finish_tree_session(repo, mut store, deltas, false, move title, .Commit { rev: rev.clone() })?
+        }
+        .Range { from, to } => {
+            let repo = git.open(cwd)?
+            let store = git.object.Store.open(repo)?
+            let from_tree = peel_rev_tree(mut store, resolve_rev(repo, mut store, from)?, from)?
+            let to_tree = peel_rev_tree(mut store, resolve_rev(repo, mut store, to)?, to)?
+            let deltas = git.diff.diff_trees(mut store, .Some(from_tree), .Some(to_tree), git.diff.TreeDiffOptions.default())?
+            finish_tree_session(repo, mut store, deltas, false, "${from}..${to}", .Range { from: from.clone(), to: to.clone() })?
+        }
+        .MergeBase { from, to } => {
+            let repo = git.open(cwd)?
+            let store = git.object.Store.open(repo)?
+            let from_oid = resolve_rev(repo, mut store, from)?
+            let to_oid = resolve_rev(repo, mut store, to)?
+            let mb_opt = try { git.rev.merge_base(mut store, from_oid, to_oid)? } catch {
+                git.Error.BadRevSpec | git.Error.ObjectNotFound => fail SourceError.BadRevision { rev: "${from}...${to}" },
+                _ => ?,
+            }
+            let base_tree: Option<git.Oid> = match mb_opt {
+                .Some(mb) => .Some(peel_rev_tree(mut store, mb, from)?),
+                .None => .None,
+            }
+            let to_tree = peel_rev_tree(mut store, to_oid, to)?
+            let deltas = git.diff.diff_trees(mut store, base_tree, .Some(to_tree), git.diff.TreeDiffOptions.default())?
+            finish_tree_session(repo, mut store, deltas, false, "${from}...${to}", .MergeBase { from: from.clone(), to: to.clone() })?
+        }
         .PatchFile { path } => load_patch_file(resolve_local_path(cwd, path))?.session,
         .PatchStdin => fail SourceError.Io { message: "use pdiff_core.patch.parse_patch for stdin patches" },
     }
 }
 
-priv fn read_object_bytes(mut store: git.object.Store, oid_opt: Option<git.Oid>, mode: u32) -> Vec<u8> needs { std.sys.Fs } fails { SourceError } {
+/// Loads session metadata and changed file list for `target` without eagerly diffing file bodies.
+pub fn load_session(cwd: str, target: pdiff_core.model.DiffTarget) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError } {
+    try { load_session_inner(cwd, target)? } catch {
+        SourceError.NotAGitRepo { path } => fail SourceError.NotAGitRepo { path },
+        SourceError.BadRevision { rev } => fail SourceError.BadRevision { rev },
+        SourceError.Io { message } => fail SourceError.Io { message },
+        SourceError.Git { message } => fail SourceError.Git { message },
+        git.Error.NotARepo => fail SourceError.NotAGitRepo { path: cwd.clone() },
+        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
+        e => fail SourceError.Git { message: "${e}" },
+    }
+}
+
+priv fn read_object_bytes(mut store: git.object.Store, oid_opt: Option<git.Oid>, mode: u32) -> Vec<u8> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     match oid_opt {
         .None => [],
         .Some(oid) => {
             if (mode & MODE_KIND_MASK) == MODE_GITLINK {
-                let msg = "Subproject commit ${oid.to_hex()}\n"
                 let r#buf = std.bytes.Bytes.new()
-                r#buf.push_str(msg)
+                r#buf.push_str("Subproject commit ${oid.to_hex()}\n")
                 return r#buf.into_vec()
             }
-            try {
-                store.read_blob(oid)?
-            } catch {
-                std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
-                e => fail git_err(e),
-            }
+            store.read_blob(oid)?
         }
     }
 }
 
-priv enum DiskRead {
-    Content { bytes: Vec<u8> }
-    Notice { message: str }
-}
-
-priv fn read_disk_file(path: str) -> DiskRead needs { std.sys.Fs } fails { SourceError } {
-    let st_opt = stat_optional(path)?
-    match st_opt {
-        .None => .Content { bytes: [] },
+/// Reads a local file into bytes, or returns `Err(notice_message)` for dirs / special files.
+priv fn read_disk_file(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match stat_optional(path)? {
+        .None => .Ok([]),
         .Some(st) => {
             match st.kind {
-                std.sys.FileKind.Dir => .Notice { message: "Directory or submodule: ${path}" },
-                std.sys.FileKind.Other => .Notice { message: "Special file: ${path}" },
+                std.sys.FileKind.Dir => .Err("Directory or submodule: ${path}"),
+                std.sys.FileKind.Other => .Err("Special file: ${path}"),
                 std.sys.FileKind.Symlink => {
-                    let link_target = try {
-                        std.sys.Fs.read_link(path)?
-                    } catch {
-                        std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
-                    }
                     let r#buf = std.bytes.Bytes.new()
-                    r#buf.push_str(link_target);
-                    .Content { bytes: r#buf.into_vec() }
+                    r#buf.push_str(std.sys.Fs.read_link(path)?);
+                    .Ok(r#buf.into_vec())
                 }
                 std.sys.FileKind.File => {
-                    let raw = try {
-                        std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES)?
-                    } catch {
+                    let raw = try { std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES)? } catch {
                         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => std.bytes.Bytes.new(),
-                        std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
+                        e => fail e,
                     };
-                    .Content { bytes: raw.into_vec() }
+                    .Ok(raw.into_vec())
                 }
             }
         }
     }
 }
 
-priv fn load_file_pair_diff(session: pdiff_core.model.DiffSession, summary: pdiff_core.model.FileSummary, old_path: str, new_path: str, context: u64, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
-    let old_bytes: Vec<u8> = {
-        if is_null_device(old_path) {
-            []
-        } else {
-            let old_abs = resolve_local_path(session.repo_root, old_path)
-            match read_disk_file(old_abs)? {
-                .Notice { message } => return pdiff_core.model.LoadedFileDiff.notice(summary.path, message),
-                .Content { bytes } => bytes,
-            }
-        }
-    }
-    let new_bytes: Vec<u8> = {
-        if is_null_device(new_path) {
-            []
-        } else {
-            let new_abs = resolve_local_path(session.repo_root, new_path)
-            match read_disk_file(new_abs)? {
-                .Notice { message } => return pdiff_core.model.LoadedFileDiff.notice(summary.path, message),
-                .Content { bytes } => bytes,
-            }
-        }
-    }
-    pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
-}
-
-priv fn try_synthesize_index_conflict(repo: git.Repo, mut store: git.object.Store, path: str) -> Option<pdiff_core.model.LoadedFileDiff> needs { std.sys.Fs } fails { SourceError } {
-    let ix = try {
-        git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
-    } catch {
-        std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
-        git.index.Error.NotARepo => return .None,
-        e => fail index_err(e),
+priv fn try_synthesize_index_conflict(repo: git.Repo, mut store: git.object.Store, path: str) -> Option<pdiff_core.model.LoadedFileDiff> needs { std.sys.Fs } fails { SourceError, git.Error, std.sys.IoError } {
+    let ix = try { read_index(repo.git_dir, git.index.Options.all_with_oids())? } catch {
+        SourceError.NotAGitRepo { .. } => return .None,
+        _ => ?,
     }
     let base_oid: Option<git.Oid> = .None
     let ours_oid: Option<git.Oid> = .None
     let theirs_oid: Option<git.Oid> = .None
     for i in 0u64..ix.len() {
-        if ix.entry(i) is .Some(e) {
-            if e.stage != 0u8 && std.text.from_utf8_lossy(e.path(ix)) == path {
-                if e.stage == 1u8 { base_oid = ix.entry_oid(i) } else if e.stage == 2u8 { ours_oid = ix.entry_oid(i) } else if e.stage == 3u8 { theirs_oid = ix.entry_oid(i) }
-            }
+        if (ix.entry(i) is .Some(e)) && e.stage != 0u8 && std.text.from_utf8_lossy(e.path(ix)) == path {
+            if e.stage == 1u8 { base_oid = ix.entry_oid(i) } else if e.stage == 2u8 { ours_oid = ix.entry_oid(i) } else if e.stage == 3u8 { theirs_oid = ix.entry_oid(i) }
         }
     }
     if (ours_oid is .None) && (theirs_oid is .None) { return .None }
@@ -925,56 +606,65 @@ priv fn try_synthesize_index_conflict(repo: git.Repo, mut store: git.object.Stor
         return .Some(pdiff_core.model.LoadedFileDiff.binary(path))
     }
     let merged = pdiff_core.review.synthesize_conflict_text(base_bytes.view_of(), ours_bytes.view_of(), theirs_bytes.view_of(), path)
-    if pdiff_core.review.has_conflict_markers(merged) {
-        .Some(pdiff_core.review.parse_conflict_file(path, merged))
-    } else {
-        .None
-    }
+    if pdiff_core.review.has_conflict_markers(merged) { .Some(pdiff_core.review.parse_conflict_file(path, merged)) } else { .None }
 }
 
-priv fn load_working_tree_file_diff(session: pdiff_core.model.DiffSession, summary: pdiff_core.model.FileSummary, context: u64, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
-    if summary.path.len() > 0 && summary.path.byte(summary.path.len() - 1) == '/' {
-        return pdiff_core.model.LoadedFileDiff.notice(summary.path, "Nested repository or directory: ${summary.path}")
-    }
-    let repo = open_repo(session.repo_root)?
-    let store = open_store(repo)?
-    if summary.status == pdiff_core.model.FileStatus.Conflicted && !repo.bare {
-        let abs = std.path.join_in(std.path.host_flavor(), repo.root, summary.path)
-        match read_disk_file(abs)? {
-            .Notice { message } => return pdiff_core.model.LoadedFileDiff.notice(summary.path, message),
-            .Content { bytes } => {
-                if pdiff_core.review.has_conflict_markers(bytes.view_of()) {
-                    return pdiff_core.review.parse_conflict_file(summary.path, bytes.view_of())
-                }
-                if try_synthesize_index_conflict(repo, mut store, summary.path)? is .Some(synth) {
-                    return synth
+priv fn load_file_diff_inner(session: pdiff_core.model.DiffSession, summary: pdiff_core.model.FileSummary, context: u64, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError, git.Error, std.sys.IoError } {
+    match session.target {
+        .FilePair { old_path, new_path } => {
+            let old_bytes: Vec<u8> = {
+                if is_null_device(old_path) { [] } else {
+                    match read_disk_file(resolve_local_path(session.repo_root, old_path))? {
+                        .Err(msg) => return pdiff_core.model.LoadedFileDiff.notice(summary.path, msg),
+                        .Ok(bytes) => bytes,
+                    }
                 }
             }
-        }
-    }
-    let old_bytes = read_object_bytes(mut store, summary.old_oid, summary.old_mode)?
-    let new_bytes: Vec<u8> = {
-        if summary.status is .Deleted {
-            []
-        } else if repo.bare {
-            read_object_bytes(mut store, summary.new_oid, summary.new_mode)?
-        } else {
-            let abs = std.path.join_in(std.path.host_flavor(), repo.root, summary.path)
-            match read_disk_file(abs)? {
-                .Notice { message } => return pdiff_core.model.LoadedFileDiff.notice(summary.path, message),
-                .Content { bytes } => bytes,
+            let new_bytes: Vec<u8> = {
+                if is_null_device(new_path) { [] } else {
+                    match read_disk_file(resolve_local_path(session.repo_root, new_path))? {
+                        .Err(msg) => return pdiff_core.model.LoadedFileDiff.notice(summary.path, msg),
+                        .Ok(bytes) => bytes,
+                    }
+                }
             }
+            pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
         }
+        .WorkingTree => {
+            if summary.path.len() > 0 && summary.path.byte(summary.path.len() - 1) == '/' {
+                return pdiff_core.model.LoadedFileDiff.notice(summary.path, "Nested repository or directory: ${summary.path}")
+            }
+            let repo = git.open(session.repo_root)?
+            let store = git.object.Store.open(repo)?
+            if summary.status == pdiff_core.model.FileStatus.Conflicted && !repo.bare {
+                match read_disk_file(std.path.join_in(std.path.host_flavor(), repo.root, summary.path))? {
+                    .Err(msg) => return pdiff_core.model.LoadedFileDiff.notice(summary.path, msg),
+                    .Ok(bytes) => {
+                        if pdiff_core.review.has_conflict_markers(bytes.view_of()) { return pdiff_core.review.parse_conflict_file(summary.path, bytes.view_of()) }
+                        if try_synthesize_index_conflict(repo, mut store, summary.path)? is .Some(synth) { return synth }
+                    }
+                }
+            }
+            let old_bytes = read_object_bytes(mut store, summary.old_oid, summary.old_mode)?
+            let new_bytes: Vec<u8> = {
+                if summary.status is .Deleted { [] } else if repo.bare { read_object_bytes(mut store, summary.new_oid, summary.new_mode)? } else {
+                    match read_disk_file(std.path.join_in(std.path.host_flavor(), repo.root, summary.path))? {
+                        .Err(msg) => return pdiff_core.model.LoadedFileDiff.notice(summary.path, msg),
+                        .Ok(bytes) => bytes,
+                    }
+                }
+            }
+            pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
+        }
+        .Staged | .Commit { .. } | .Range { .. } | .MergeBase { .. } => {
+            let repo = git.open(session.repo_root)?
+            let store = git.object.Store.open(repo)?
+            let old_bytes = read_object_bytes(mut store, summary.old_oid, summary.old_mode)?
+            let new_bytes = read_object_bytes(mut store, summary.new_oid, summary.new_mode)?
+            pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
+        }
+        .PatchFile { .. } | .PatchStdin => pdiff_core.model.LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed"),
     }
-    pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
-}
-
-priv fn load_object_pair_diff(session: pdiff_core.model.DiffSession, summary: pdiff_core.model.FileSummary, context: u64, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
-    let repo = open_repo(session.repo_root)?
-    let store = open_store(repo)?
-    let old_bytes = read_object_bytes(mut store, summary.old_oid, summary.old_mode)?
-    let new_bytes = read_object_bytes(mut store, summary.new_oid, summary.new_mode)?
-    pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
 }
 
 /// Lazily fetches old/new bytes for `session.files[file_idx]` and builds its `LoadedFileDiff`
@@ -983,32 +673,22 @@ pub fn load_file_diff_with(session: pdiff_core.model.DiffSession, file_idx: u64,
     if file_idx >= session.files.len() {
         fail SourceError.Io { message: "file index ${file_idx} out of range (files: ${session.files.len()})" }
     }
-    let summary = session.files[file_idx]
-    match session.target {
-        .FilePair { old_path, new_path } => load_file_pair_diff(session, summary, old_path, new_path, context, opts)?,
-        .WorkingTree => load_working_tree_file_diff(session, summary, context, opts)?,
-        .Staged => load_object_pair_diff(session, summary, context, opts)?,
-        .Commit { .. } => load_object_pair_diff(session, summary, context, opts)?,
-        .Range { .. } => load_object_pair_diff(session, summary, context, opts)?,
-        .MergeBase { .. } => load_object_pair_diff(session, summary, context, opts)?,
-        .PatchFile { .. } => pdiff_core.model.LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed"),
-        .PatchStdin => pdiff_core.model.LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed"),
+    try { load_file_diff_inner(session, session.files[file_idx], context, opts)? } catch {
+        SourceError.NotAGitRepo { path } => fail SourceError.NotAGitRepo { path },
+        SourceError.BadRevision { rev } => fail SourceError.BadRevision { rev },
+        SourceError.Io { message } => fail SourceError.Io { message },
+        SourceError.Git { message } => fail SourceError.Git { message },
+        git.Error.NotARepo => fail SourceError.NotAGitRepo { path: session.repo_root.clone() },
+        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
+        e => fail SourceError.Git { message: "${e}" },
     }
 }
 
-/// Lazily fetches old/new bytes for `session.files[file_idx]` using default `DiffOpts`.
-pub fn load_file_diff(session: pdiff_core.model.DiffSession, file_idx: u64, context: u64) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
-    load_file_diff_with(session, file_idx, context, pdiff_core.model.DiffOpts {})?
-}
-
 /// Resolves the absolute on-disk path of `session.files[file_idx]` for writable working-tree targets.
-/// Returns `.None` for read-only object/patch targets or out-of-range indices.
 pub fn worktree_file_path(session: pdiff_core.model.DiffSession, file_idx: u64) -> Option<str> {
     if file_idx >= session.files.len() || session.repo_root.is_empty() { return .None }
     match session.target {
-        .WorkingTree => {
-            .Some(std.path.join_in(std.path.host_flavor(), session.repo_root, session.files[file_idx].path))
-        }
+        .WorkingTree => .Some(std.path.join_in(std.path.host_flavor(), session.repo_root, session.files[file_idx].path)),
         _ => .None,
     }
 }
@@ -1019,9 +699,7 @@ pub fn read_worktree_text(session: pdiff_core.model.DiffSession, file_idx: u64) 
         .Some(p) => p,
         .None => fail SourceError.Io { message: "file index ${file_idx} is not a writable working-tree path" },
     }
-    let raw = try {
-        std.sys.Fs.read_regular_bounded(abs, MAX_FILE_BYTES)?
-    } catch {
+    let raw = try { std.sys.Fs.read_regular_bounded(abs, MAX_FILE_BYTES)? } catch {
         std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
     }
     std.text.from_utf8_lossy(raw.view_of())

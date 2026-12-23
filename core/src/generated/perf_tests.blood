@@ -58,7 +58,7 @@ test "scale: 10,000-line multi-hunk diff pipeline (diff, highlight, search, expa
     }
     pdiff_core.highlight.highlight_file_diff(mut loaded, pdiff_core.highlight.Theme.pierre_dark())
     assert loaded.lang_name == "blood-ml"
-    let matches = pdiff_core.search.search_diff(loaded, "needle")
+    let matches = pdiff_core.diff_view.search_diff(loaded, "needle")
     assert matches.len() == 10
     let before_rows = loaded.rows.len()
     assert pdiff_core.diff_view.expand_gap(mut loaded, 1, pdiff_core.diff_view.EXPAND_STEP)
@@ -80,7 +80,7 @@ test "scale: 10,000-byte minified line hits intraline guard instantaneously" {
     }
     let sa = a.into_str_lossy()
     let sb = b.into_str_lossy()
-    let (osp, nsp) = pdiff_core.intraline.compute_intraline(sa, sb)
+    let (osp, nsp) = pdiff_core.diff_view.compute_intraline(sa, sb)
     assert osp.is_empty()
     assert nsp.is_empty()
     let d = pdiff_core.diff_view.build_file_diff("bundle.min.js", sa, sb, 3)
