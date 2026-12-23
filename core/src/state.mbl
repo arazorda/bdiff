@@ -105,6 +105,7 @@ pub record AppState
   pub selected_file : u64 = 0
   pub sidebar_cursor : u64 = 0
   pub tree_cursor : u64 = 0
+  pub tree_scroll : u64 = 0
   pub sidebar_open : bool = true
   pub focus : FocusPane = .Diff
   pub view_mode : ViewMode = .Unified
@@ -177,7 +178,7 @@ pub def AppState.with_theme(move session : DiffSession, move theme : Theme) -> A
   let init_cursor = tree.reveal_file(0) ?? 0
   let cache = empty_cache(session.files.len())
   let commands = default_commands()
-  AppState {
+  let s = AppState {
     session,
     theme,
     tree,
@@ -186,6 +187,8 @@ pub def AppState.with_theme(move session : DiffSession, move theme : Theme) -> A
     commands,
     cache,
   }
+  sync_tree_scroll(mut s)
+  s
 
 --- Constructs initial `AppState` for a pre-parsed patch (`pdiff foo.patch` / `git diff | pdiff`),
 --- highlighting and caching every file diff immediately so switching files needs no I/O.
@@ -230,6 +233,7 @@ pub def apply_session(mut s : AppState, move session : DiffSession) -> Effect =
     s.selected_file = 0
     s.tree_cursor = 0
     s.sidebar_cursor = 0
+    s.tree_scroll = 0
     s.scroll_y = 0
     s.scroll_x = 0
     .None
@@ -238,6 +242,7 @@ pub def apply_session(mut s : AppState, move session : DiffSession) -> Effect =
     let cur = s.tree.reveal_file(next_idx) ?? 0
     s.tree_cursor = cur
     s.sidebar_cursor = cur
+    sync_tree_scroll(mut s)
     .LoadFile { idx = next_idx }
 
 --- Highlights `loaded`, caches it at `idx`, syncs summary & tree stats, and installs it if selected.
@@ -313,12 +318,14 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       if s.tree_cursor > 0 then
         s.tree_cursor -= 1
         s.sidebar_cursor = s.tree_cursor
+      sync_tree_scroll(mut s)
       .None
     .SidebarDown ->
       let n = s.tree.visible_len()
       if n > 0 and s.tree_cursor + 1 < n then
         s.tree_cursor += 1
         s.sidebar_cursor = s.tree_cursor
+      sync_tree_scroll(mut s)
       .None
     .SidebarOpen -> sidebar_open(mut s)
     .ToggleTreeNode { node_idx } ->
@@ -335,6 +342,7 @@ pub def update(mut s : AppState, action : Action) -> Effect =
         .Some(row) ->
           s.tree_cursor = row
           s.sidebar_cursor = row
+          sync_tree_scroll(mut s)
         .None -> clamp_tree_cursor(mut s)
       .None
     .ToggleSidebar ->
@@ -523,6 +531,7 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       s.viewport_rows = if rows > 0 then rows else 1
       s.viewport_cols = if cols > 0 then cols else 1
       clamp_scroll_in_bounds(mut s)
+      sync_tree_scroll(mut s)
       .None
     .Reload ->
       if s.is_patch_mode then
@@ -658,11 +667,32 @@ def ensure_cache_slot(mut cache : Vec (Option LoadedFileDiff), idx : u64) =
     while cache.len() <= idx
       cache.push(.None)
 
+--- Number of file-tree rows visible in the sidebar (reserving 1 row for the sidebar header).
+pub def sidebar_visible_rows(s : AppState) -> u64 =
+  if s.viewport_rows > 1 then s.viewport_rows - 1 else 1
+
+--- Keeps `s.tree_cursor` visible within `[s.tree_scroll, s.tree_scroll + sidebar_visible_rows(s))`
+--- and clamps `s.tree_scroll` whenever the visible tree shrinks.
+pub def sync_tree_scroll(mut s : AppState) =
+  let total = s.tree.visible_len()
+  let rows = sidebar_visible_rows(s)
+  if total == 0 then
+    s.tree_scroll = 0
+    return
+  if s.tree_cursor < s.tree_scroll then
+    s.tree_scroll = s.tree_cursor
+  else if s.tree_cursor >= s.tree_scroll + rows then
+    s.tree_scroll = s.tree_cursor - rows + 1
+  let max_top = if total > rows then total - rows else 0
+  if s.tree_scroll > max_top then
+    s.tree_scroll = max_top
+
 def clamp_tree_cursor(mut s : AppState) =
   let n = s.tree.visible_len()
   if n == 0 then s.tree_cursor = 0
   else if s.tree_cursor >= n then s.tree_cursor = n - 1
   s.sidebar_cursor = s.tree_cursor
+  sync_tree_scroll(mut s)
 
 def sidebar_open(mut s : AppState) -> Effect =
   case s.tree.visible_node(s.tree_cursor) of
@@ -936,6 +966,7 @@ def select_file_at(mut s : AppState, idx : u64) -> Effect =
     .Some(row) ->
       s.tree_cursor = row
       s.sidebar_cursor = row
+      sync_tree_scroll(mut s)
     .None -> ()
   if idx == s.selected_file and (s.active_diff is .Some(_)) then return .None
   s.selected_file = idx

@@ -94,6 +94,7 @@ pub struct AppState {
     pub selected_file: u64 = 0
     pub sidebar_cursor: u64 = 0
     pub tree_cursor: u64 = 0
+    pub tree_scroll: u64 = 0
     pub sidebar_open: bool = true
     pub focus: FocusPane = .Diff
     pub view_mode: pdiff_core.model.ViewMode = .Unified
@@ -136,7 +137,9 @@ pub fn AppState.with_theme(move session: pdiff_core.model.DiffSession, move them
     let init_cursor = tree.reveal_file(0) ?? 0
     let cache = empty_cache(session.files.len())
     let commands = default_commands()
-    AppState { session, theme, tree, sidebar_cursor: init_cursor, tree_cursor: init_cursor, commands, cache }
+    let s = AppState { session, theme, tree, sidebar_cursor: init_cursor, tree_cursor: init_cursor, commands, cache }
+    sync_tree_scroll(mut s)
+    s
 }
 
 /// Constructs initial `AppState` for a pre-parsed patch (`pdiff foo.patch` / `git diff | pdiff`),
@@ -187,6 +190,7 @@ pub fn apply_session(mut s: AppState, move session: pdiff_core.model.DiffSession
         s.selected_file = 0
         s.tree_cursor = 0
         s.sidebar_cursor = 0
+        s.tree_scroll = 0
         s.scroll_y = 0
         s.scroll_x = 0;
         .None
@@ -194,7 +198,8 @@ pub fn apply_session(mut s: AppState, move session: pdiff_core.model.DiffSession
         s.selected_file = next_idx
         let cur = s.tree.reveal_file(next_idx) ?? 0
         s.tree_cursor = cur
-        s.sidebar_cursor = cur;
+        s.sidebar_cursor = cur
+        sync_tree_scroll(mut s);
         .LoadFile { idx: next_idx }
     }
 }
@@ -289,7 +294,8 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
             if s.tree_cursor > 0 {
                 s.tree_cursor -= 1
                 s.sidebar_cursor = s.tree_cursor
-            };
+            }
+            sync_tree_scroll(mut s);
             .None
         }
         .SidebarDown => {
@@ -297,7 +303,8 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
             if n > 0 && s.tree_cursor + 1 < n {
                 s.tree_cursor += 1
                 s.sidebar_cursor = s.tree_cursor
-            };
+            }
+            sync_tree_scroll(mut s);
             .None
         }
         .SidebarOpen => sidebar_open(mut s),
@@ -317,6 +324,7 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
                 .Some(row) => {
                     s.tree_cursor = row
                     s.sidebar_cursor = row
+                    sync_tree_scroll(mut s)
                 }
                 .None => clamp_tree_cursor(mut s),
             };
@@ -556,7 +564,8 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
         .SetViewport { rows, cols } => {
             s.viewport_rows = if rows > 0 { rows } else { 1 }
             s.viewport_cols = if cols > 0 { cols } else { 1 }
-            clamp_scroll_in_bounds(mut s);
+            clamp_scroll_in_bounds(mut s)
+            sync_tree_scroll(mut s);
             .None
         }
         .Reload => {
@@ -733,10 +742,36 @@ priv fn ensure_cache_slot(mut cache: Vec<Option<pdiff_core.model.LoadedFileDiff>
     }
 }
 
+/// Number of file-tree rows visible in the sidebar (reserving 1 row for the sidebar header).
+pub fn sidebar_visible_rows(s: AppState) -> u64 {
+    if s.viewport_rows > 1 { s.viewport_rows - 1 } else { 1 }
+}
+
+/// Keeps `s.tree_cursor` visible within `[s.tree_scroll, s.tree_scroll + sidebar_visible_rows(s))`
+/// and clamps `s.tree_scroll` whenever the visible tree shrinks.
+pub fn sync_tree_scroll(mut s: AppState) {
+    let total = s.tree.visible_len()
+    let rows = sidebar_visible_rows(s)
+    if total == 0 {
+        s.tree_scroll = 0
+        return
+    }
+    if s.tree_cursor < s.tree_scroll {
+        s.tree_scroll = s.tree_cursor
+    } else if s.tree_cursor >= s.tree_scroll + rows {
+        s.tree_scroll = s.tree_cursor - rows + 1
+    }
+    let max_top = if total > rows { total - rows } else { 0 }
+    if s.tree_scroll > max_top {
+        s.tree_scroll = max_top
+    }
+}
+
 priv fn clamp_tree_cursor(mut s: AppState) {
     let n = s.tree.visible_len()
     if n == 0 { s.tree_cursor = 0 } else if s.tree_cursor >= n { s.tree_cursor = n - 1 }
     s.sidebar_cursor = s.tree_cursor
+    sync_tree_scroll(mut s)
 }
 
 priv fn sidebar_open(mut s: AppState) -> Effect {
@@ -1109,6 +1144,7 @@ priv fn select_file_at(mut s: AppState, idx: u64) -> Effect {
         .Some(row) => {
             s.tree_cursor = row
             s.sidebar_cursor = row
+            sync_tree_scroll(mut s)
         }
         .None => (),
     }

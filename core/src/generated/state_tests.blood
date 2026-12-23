@@ -743,3 +743,50 @@ test "state conflict highlighting and ResolveActiveConflict effect" {
     assert (pdiff_core.state.update(mut s, .ResolveActiveConflict { choice: pdiff_core.model.ConflictChoice.Theirs }) == pdiff_core.state.Effect.ResolveConflict { file_idx: 0, block_idx: 0, choice: .Theirs })
     assert (pdiff_core.state.update(mut s, .RunCommand { id: .AcceptBoth }) == pdiff_core.state.Effect.ResolveConflict { file_idx: 0, block_idx: 0, choice: .Both })
 }
+
+test "state tree_scroll tracks 1,000-file sidebar navigation, resize, and collapse" {
+    let files: Vec<pdiff_core.model.FileSummary> = Vec.with_capacity<pdiff_core.model.FileSummary>(1000)
+    let i: u64 = 0
+    while i < 1000 {
+        let dir = i / 20
+        files.push(pdiff_core.model.FileSummary { path: "pkg_${dir}/sub/file_${i}.mbl", status: .Modified })
+        i += 1
+    }
+    let session = pdiff_core.model.DiffSession { title: "Monorepo", repo_root: "/monorepo", target: .WorkingTree, files }
+    let s = pdiff_core.state.AppState.new(move session)
+    assert (pdiff_core.state.update(mut s, .SetViewport { rows: 21, cols: 100 }) == .None)
+    assert pdiff_core.state.sidebar_visible_rows(s) == 20
+    assert s.tree.visible_len() > 1000
+    assert (pdiff_core.state.update(mut s, .SelectFile { idx: 999 }) == .LoadFile { idx: 999 })
+    assert s.tree_cursor >= s.tree_scroll
+    assert s.tree_cursor < s.tree_scroll + 20
+    let deep_scroll = s.tree_scroll
+    assert deep_scroll > 0
+    let steps: u64 = 0
+    while steps < 25 {
+        let _ = pdiff_core.state.update(mut s, .SidebarUp)
+        assert s.tree_cursor >= s.tree_scroll
+        assert s.tree_cursor < s.tree_scroll + 20
+        steps += 1
+    }
+    assert s.tree_scroll < deep_scroll
+    let before_down = s.tree_scroll
+    let d: u64 = 0
+    while d < 25 {
+        let _ = pdiff_core.state.update(mut s, .SidebarDown)
+        assert s.tree_cursor >= s.tree_scroll
+        assert s.tree_cursor < s.tree_scroll + 20
+        d += 1
+    }
+    assert s.tree_scroll > before_down
+    assert (pdiff_core.state.update(mut s, .SetViewport { rows: 8, cols: 100 }) == .None)
+    assert pdiff_core.state.sidebar_visible_rows(s) == 7
+    assert s.tree_cursor >= s.tree_scroll
+    assert s.tree_cursor < s.tree_scroll + 7
+    assert pdiff_core.state.update(mut s, .CollapseAllDirs) == .None
+    assert s.tree.visible_len() == 50
+    assert s.tree_cursor < 50
+    assert s.tree_scroll <= 50 - 7
+    assert s.tree_cursor >= s.tree_scroll
+    assert s.tree_cursor < s.tree_scroll + 7
+}

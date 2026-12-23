@@ -15,7 +15,8 @@ import pdiff_core.review (parse_conflict_file)
 import pdiff_core.state (
   AppState, Effect, active_conflict_block, active_hunk_header, apply_loaded_diff, apply_session,
   current_hunk_index, default_commands, hunk_count, is_file_cached, max_scroll, note_at_row,
-  notes_count_for_file, selected_summary, set_theme, total_rows, update, viewed_count,
+  notes_count_for_file, selected_summary, set_theme, sidebar_visible_rows, total_rows, update,
+  viewed_count,
 )
 
 def span_fg_for(row : DiffRow, needle : str) -> Option u32 =
@@ -1016,3 +1017,64 @@ test "state conflict highlighting and ResolveActiveConflict effect" =
     == Effect.ResolveConflict { file_idx = 0, block_idx = 0, choice = .Theirs }
   assert update(mut s, .RunCommand { id = .AcceptBoth })
     == Effect.ResolveConflict { file_idx = 0, block_idx = 0, choice = .Both }
+
+test "state tree_scroll tracks 1,000-file sidebar navigation, resize, and collapse" =
+  let files : Vec FileSummary = Vec.with_capacity @FileSummary(1000)
+  let i : u64 = 0
+  while i < 1000
+    let dir = i / 20
+    files.push(FileSummary {
+      path = "pkg_${dir}/sub/file_${i}.mbl",
+      status = .Modified,
+    })
+    i += 1
+  let session = DiffSession {
+    title = "Monorepo",
+    repo_root = "/monorepo",
+    target = .WorkingTree,
+    files,
+  }
+  let s = AppState.new(move session)
+  assert update(mut s, .SetViewport { rows = 21, cols = 100 }) == .None
+  assert sidebar_visible_rows(s) == 20
+  assert s.tree.visible_len() > 1000
+
+  -- Jumping to file 999 scrolls tree_scroll so tree_cursor is visible inside the 20-row window
+  assert update(mut s, .SelectFile { idx = 999 }) == .LoadFile { idx = 999 }
+  assert s.tree_cursor >= s.tree_scroll
+  assert s.tree_cursor < s.tree_scroll + 20
+  let deep_scroll = s.tree_scroll
+  assert deep_scroll > 0
+
+  -- Walking SidebarUp past the top of the window scrolls tree_scroll upward smoothly
+  let steps : u64 = 0
+  while steps < 25
+    let _ = update(mut s, .SidebarUp)
+    assert s.tree_cursor >= s.tree_scroll
+    assert s.tree_cursor < s.tree_scroll + 20
+    steps += 1
+  assert s.tree_scroll < deep_scroll
+
+  -- Walking SidebarDown past the bottom of the window scrolls tree_scroll downward
+  let before_down = s.tree_scroll
+  let d : u64 = 0
+  while d < 25
+    let _ = update(mut s, .SidebarDown)
+    assert s.tree_cursor >= s.tree_scroll
+    assert s.tree_cursor < s.tree_scroll + 20
+    d += 1
+  assert s.tree_scroll > before_down
+
+  -- Shrinking viewport keeps tree_cursor visible
+  assert update(mut s, .SetViewport { rows = 8, cols = 100 }) == .None
+  assert sidebar_visible_rows(s) == 7
+  assert s.tree_cursor >= s.tree_scroll
+  assert s.tree_cursor < s.tree_scroll + 7
+
+  -- CollapseAllDirs shrinks tree.visible_len() from 1,050 to 50 dirs and clamps tree_scroll cleanly
+  assert update(mut s, .CollapseAllDirs) == .None
+  assert s.tree.visible_len() == 50
+  assert s.tree_cursor < 50
+  assert s.tree_scroll <= 50 - 7
+  assert s.tree_cursor >= s.tree_scroll
+  assert s.tree_cursor < s.tree_scroll + 7
