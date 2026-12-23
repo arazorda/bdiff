@@ -1,0 +1,4 @@
+--- Native GPU desktop window entrypoint for `pdiff-gui`.
+module pdiff_gui
+
+pub def main() -> u8 = 0u8
