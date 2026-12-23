@@ -1,9 +1,14 @@
-# pdiff (v0.0.6)
+# pdiff (v0.0.7)
 
 A fast, Pierre-inspired terminal diff viewer written in [blood-ml](https://github.com/anomalyco/blood) with a strict `core` + `tui` architecture so a future native GPU `gui/` frontend over `pkg/ui` can share 100% of `core`.
 
 ## Features
 
+- **Scale & monorepo hardening (`v0.0.7`)**:
+  - **O(viewport) virtualized sidebar & diff rendering** — both the compacted file tree and diff viewport render strictly visible rows for instant navigation across 1,000-file / 10,000-line diffs
+  - **Transparent `git` CLI fallback** — automatically falls back to `git diff` on unsupported repository extensions (`reftable`, `multi-pack-index`, split-index, sparse-checkout), or force it anytime with `--git-cli`
+  - **First-class `git difftool` & pager support** — handles `/dev/null` file pairs for added/deleted files and exits cleanly on empty piped diffs
+  - **Shell completions** — built-in `--completions zsh|bash|fish` generators
 - **Review workflow (`v0.0.6`)**:
   - **Viewed-file tracking** (`v` mark/unmark viewed with `✓` progress in header & sidebar, `]v` jump to next unviewed file)
   - **Inline review notes** (`c` open floating note editor on any diff row, inline callouts directly below annotated lines, `M` export all review notes as Markdown via OSC 52)
@@ -17,17 +22,7 @@ A fast, Pierre-inspired terminal diff viewer written in [blood-ml](https://githu
 - **Three-dot merge-base diffs** (`pdiff A...B`) comparing the merge-base of `A` and `B` against `B`
 - **Whitespace & diff algorithm toggles** (`W` / `--ignore-space` / `-b`, `A` / `--minimal`)
 - **Compacted SoA file tree** (`@pierre/trees`-style Struct-of-Arrays tree with single-child folder compaction, collapsible directories, and aggregated `+N -M` counts)
-- **Fuzzy file jumper** (`Ctrl+P` / `f`) powered by `pkg/fuzzy` for instant switching across large diffs
-- **Command palette** (`Space` / `:`) with fuzzy command search, theme switching, review actions, and shortcut hints
-- **In-diff live search** (`/`) with match highlighting in unified & split views, `n`/`N` jumping, and `Esc` clear
-- **Clipboard copy & terminal links** (`y` file path, `Y` current hunk via OSC 52, plus optional OSC 8 links)
-- **Unified & side-by-side split views** (`s` or `--split` / `--unified`), with automatic narrow-terminal fallback below 80 columns
-- **Syntax + intraline word-diff highlights** preserving token colors under word-level change emphasis
-- **Interactive context expansion** (`e` / click to reveal 20 hidden lines, `E` to expand all hidden context)
-- **Sticky active hunk header** showing current file path, rename origin, detected language & theme badges, `@@` hunk context, search match count, and active mode badges
-- **Horizontal scroll & soft wrap** (`h`/`l`/`0` to pan horizontally, `w` or `--wrap` for variable-height soft wrapping)
-- **Virtualized rendering** via `tui.VList` + lazy per-file Git diff loading for instant startup on large diffs
-- **Terminal-hazard sanitization** stripping untrusted CSI/OSC/BiDi escape sequences before rendering
+- **Fuzzy file jumper** (`Ctrl+P` / `f`) powered by `pkg/fuzzy`, **command palette** (`Space` / `:`), **in-diff live search** (`/` + `n`/`N` + `Esc`), **OSC 52 clipboard copy** (`y`/`Y`), **interactive context expansion** (`e`/`E`), **horizontal scroll** (`h`/`l`/`0`), **soft wrap** (`w`), and **terminal-hazard sanitization**
 
 ## Usage
 
@@ -45,7 +40,7 @@ pdiff <rev>
 pdiff <from>..<to>
 pdiff <from>...<to>
 
-# Direct file pair diff (works outside a git repo)
+# Direct file pair diff (works outside a git repo; supports /dev/null)
 pdiff <old-file> <new-file>
 
 # Patch file or piped stdin diff
@@ -58,14 +53,64 @@ pdiff --list-themes
 pdiff --theme pierre-light    # -T pierre-light | github-dark | catppuccin-mocha | auto
 pdiff --theme ./my-vscode-theme.json
 
-# Layout, watch & diff options (combinable with any target)
+# Layout, watch, diff & shell options (combinable with any target)
 pdiff --split                 # Start in side-by-side split view (-s)
 pdiff --unified               # Start in unified view (-u, default)
 pdiff --wrap                  # Wrap long lines (-w)
 pdiff --watch                 # Live reload on repo file changes (-W)
 pdiff --ignore-space          # Ignore all whitespace differences (-b)
 pdiff --minimal               # Use minimal diff algorithm
+pdiff --git-cli               # Force `git diff` CLI fallback
+pdiff --completions zsh       # Print shell completions (zsh | bash | fish)
 ```
+
+## Release build & install
+
+With `blood-ml` (translates `.mbl` sources before building):
+
+```sh
+blood-ml check && blood build --release pdiff_tui.main -o pdiff
+install -m 755 ./pdiff ~/.local/bin/pdiff
+```
+
+With plain `blood` (uses the committed `src/generated/*.blood` files):
+
+```sh
+blood pkg fetch
+blood build --release pdiff_tui.main -o pdiff
+blood test
+```
+
+## Git integration
+
+Use `pdiff` as your interactive Git pager or `git difftool` (`/dev/null` pairs for added and deleted files are handled automatically):
+
+```sh
+# Use pdiff as Git's pager
+git config --global core.pager pdiff
+
+# Register pdiff as a git difftool
+git config --global diff.tool pdiff
+git config --global difftool.prompt false
+git config --global difftool.pdiff.cmd 'pdiff "$LOCAL" "$REMOTE"'
+```
+
+## Shell completions
+
+```sh
+# Zsh (ensure ~/.zsh/completions is in $fpath)
+mkdir -p ~/.zsh/completions && pdiff --completions zsh > ~/.zsh/completions/_pdiff
+
+# Bash
+mkdir -p ~/.local/share/bash-completion/completions && pdiff --completions bash > ~/.local/share/bash-completion/completions/pdiff
+
+# Fish
+mkdir -p ~/.config/fish/completions && pdiff --completions fish > ~/.config/fish/completions/pdiff.fish
+```
+
+## Enterprise monorepo fallback
+
+By default, `pdiff` reads local Git repositories directly in pure Blood via `pkg/git` with zero subprocess overhead. When a repository uses extensions not yet supported by `pkg/git` (such as `reftable` refs, `multi-pack-index`, split-index, or sparse-checkout), `pdiff` automatically falls back to invoking `git diff` and opens the parsed patch seamlessly. You can also opt in explicitly with `pdiff --git-cli`.
 
 ## Keybindings
 
@@ -116,35 +161,18 @@ pdiff/
 │       ├── search.mbl     # Fuzzy file/command ranking & case-insensitive in-diff search
 │       ├── intraline.mbl  # Word-level intraline diff & split-view row pairing
 │       ├── diff_view.mbl  # Unified/split diff builder, diff options & context gap expansion
-│       ├── source.mbl     # Git (incl. A...B merge-base & rename detection) & file-pair loaders
+│       ├── source.mbl     # Git (incl. A...B merge-base, rename detection & /dev/null FilePair) loaders
 │       ├── highlight.mbl  # Syntax + intraline span styling over 30 languages
 │       ├── state.mbl      # Pure interactive UI state machine, review workflow, overlays & themes
 │       └── generated/     # Generated `.blood` output (committed so plain `blood` builds)
 └── tui/                   # `pdiff_tui` — terminal frontend over `pkg/tui`, `pkg/terminal` & `pkg/watch`
     ├── package.blood      # Entry `pdiff_tui.main`
     └── src/
-        ├── git_ops.mbl    # `git apply --cached` hunk staging/unstaging & worktree conflict writes
+        ├── completions.mbl # Zsh, Bash & Fish shell completion generators
+        ├── git_ops.mbl    # `git apply --cached`, `git diff` monorepo fallback & conflict writes
         ├── watcher.mbl    # Background `pkg/watch` live reloader over `terminal.WakeChannel`
         ├── keys.mbl       # Modal input & 2-key chord mapping (`v`, `]v`, `c`, `M`, `a`, `x`, `1`/`2`/`3`)
-        ├── draw.mbl       # Compacted tree, virtualized diff, inline notes, conflicts & floating modals
+        ├── draw.mbl       # Virtualized sidebar & diff, inline notes, conflicts & floating modals
         ├── main.mbl       # CLI arg parsing, theme loading, patch/pipe mode, OSC 52 & TUI startup
-        └── tui_tests.mbl  # Headless TUI & CLI test suite
-```
-
-## Building & checking
-
-With `blood-ml`:
-
-```sh
-blood-ml check
-blood build pdiff_tui.main -o pdiff
-blood test
-```
-
-With plain `blood` (uses the committed `src/generated/*.blood` files):
-
-```sh
-blood pkg fetch
-blood build pdiff_tui.main -o pdiff
-blood test
+        └── tui_tests.mbl  # Headless TUI, scale & CLI test suite
 ```
