@@ -288,14 +288,13 @@ priv fn initial_gaps(raw_edits: Vec<pdiff_core.model.LineEdit>, context: u64) ->
     gaps
 }
 
-priv fn emit_hunk_segment(old_lines: Vec<str>, new_lines: Vec<str>, raw_edits: Vec<pdiff_core.model.LineEdit>, mut ei: u64, seg_a0: u64, seg_a1: u64, seg_b0: u64, seg_b1: u64, gap_above: Option<u64>, mut gaps: Vec<pdiff_core.model.ContextGap>, mut rows: Vec<pdiff_core.model.DiffRow>, mut hunks: Vec<pdiff_core.model.HunkAnchor>) {
+priv fn emit_hunk_segment(old_lines: Vec<str>, new_lines: Vec<str>, raw_edits: Vec<pdiff_core.model.LineEdit>, mut ei: u64, seg_a0: u64, seg_a1: u64, seg_b0: u64, seg_b1: u64, gap_above: Option<u64>, mut rows: Vec<pdiff_core.model.DiffRow>, mut hunks: Vec<pdiff_core.model.HunkAnchor>) {
     let a_count = seg_a1 - seg_a0
     let b_count = seg_b1 - seg_b0
     let a_start = if a_count == 0 { seg_a0 } else { seg_a0 + 1 }
     let b_start = if b_count == 0 { seg_b0 } else { seg_b0 + 1 }
     let header = format_hunk_header(a_start, a_count, b_start, b_count)
     hunks.push(pdiff_core.model.HunkAnchor { row_idx: rows.len(), header: header.clone(), old_start: a_start, new_start: b_start })
-    if gap_above is .Some(gi) { gaps[gi].header = header.clone() }
     rows.push(pdiff_core.model.DiffRow { kind: .HunkHeader, text: header, gap_idx: gap_above })
     let en = raw_edits.len()
     while ei < en && raw_edits[ei].a_start + raw_edits[ei].a_len <= seg_a0 && raw_edits[ei].b_start + raw_edits[ei].b_len <= seg_b0 {
@@ -332,7 +331,7 @@ priv fn emit_hunk_segment(old_lines: Vec<str>, new_lines: Vec<str>, raw_edits: V
     }
 }
 
-priv fn materialize_from_gaps(old_lines: Vec<str>, new_lines: Vec<str>, raw_edits: Vec<pdiff_core.model.LineEdit>, mut gaps: Vec<pdiff_core.model.ContextGap>) -> (Vec<pdiff_core.model.DiffRow>, Vec<pdiff_core.model.HunkAnchor>, Vec<pdiff_core.model.SplitRow>) {
+priv fn materialize_from_gaps(old_lines: Vec<str>, new_lines: Vec<str>, raw_edits: Vec<pdiff_core.model.LineEdit>, gaps: Vec<pdiff_core.model.ContextGap>) -> (Vec<pdiff_core.model.DiffRow>, Vec<pdiff_core.model.HunkAnchor>, Vec<pdiff_core.model.SplitRow>) {
     let old_n = old_lines.len()
     let new_n = new_lines.len()
     let rows: Vec<pdiff_core.model.DiffRow> = []
@@ -347,26 +346,24 @@ priv fn materialize_from_gaps(old_lines: Vec<str>, new_lines: Vec<str>, raw_edit
         let g_new_start = gaps[gi].new_start
         let g_new_end = gaps[gi].new_end
         if g_old_start > cur_a || g_new_start > cur_b {
-            emit_hunk_segment(old_lines, new_lines, raw_edits, mut ei, cur_a, g_old_start, cur_b, g_new_start, pending_gap, mut gaps, mut rows, mut hunks)
+            emit_hunk_segment(old_lines, new_lines, raw_edits, mut ei, cur_a, g_old_start, cur_b, g_new_start, pending_gap, mut rows, mut hunks)
         }
         cur_a = g_old_end
         cur_b = g_new_end
         pending_gap = .Some(gi)
     }
     if cur_a < old_n || cur_b < new_n {
-        emit_hunk_segment(old_lines, new_lines, raw_edits, mut ei, cur_a, old_n, cur_b, new_n, pending_gap, mut gaps, mut rows, mut hunks)
+        emit_hunk_segment(old_lines, new_lines, raw_edits, mut ei, cur_a, old_n, cur_b, new_n, pending_gap, mut rows, mut hunks)
     } else if pending_gap is .Some(gi) {
-        gaps[gi].header = "···"
-        rows.push(pdiff_core.model.DiffRow.gap_header("···", gi))
+        rows.push(pdiff_core.model.DiffRow { kind: .HunkHeader, text: "···", gap_idx: .Some(gi) })
     }
     let split_rows = build_split_rows(mut rows, mut hunks);
     (rows, hunks, split_rows)
 }
 
 priv fn rebuild_with_gaps(mut loaded: pdiff_core.model.LoadedFileDiff, move next_gaps: Vec<pdiff_core.model.ContextGap>) {
-    let gaps = next_gaps
-    let (rows, hunks, split_rows) = materialize_from_gaps(loaded.old_lines, loaded.new_lines, loaded.raw_edits, mut gaps)
-    loaded.gaps = gaps
+    let (rows, hunks, split_rows) = materialize_from_gaps(loaded.old_lines, loaded.new_lines, loaded.raw_edits, next_gaps)
+    loaded.gaps = next_gaps
     loaded.rows = rows
     loaded.hunks = hunks
     loaded.split_rows = split_rows
@@ -390,7 +387,7 @@ pub fn build_file_diff_with(path: str, old_bytes: [u8], new_bytes: [u8], context
     let new_lines = split_display_lines(new_bytes)
     let raw_edits = convert_edits(cmp.edits)
     let gaps = initial_gaps(raw_edits, context)
-    let (rows, hunks, split_rows) = materialize_from_gaps(old_lines, new_lines, raw_edits, mut gaps)
+    let (rows, hunks, split_rows) = materialize_from_gaps(old_lines, new_lines, raw_edits, gaps)
     pdiff_core.model.LoadedFileDiff { path: path.clone(), is_binary: false, added: st.added, deleted: st.deleted, rows, split_rows, hunks, old_lines, new_lines, gaps, raw_edits }
 }
 
@@ -412,7 +409,7 @@ pub fn expand_gap(mut loaded: pdiff_core.model.LoadedFileDiff, gap_idx: u64, ste
     let is_bottom = g.old_end == loaded.old_lines.len() && g.new_end == loaded.new_lines.len()
     let next_gaps: Vec<pdiff_core.model.ContextGap> = []
     for i in 0u64..loaded.gaps.len() {
-        if i != gap_idx { next_gaps.push(loaded.gaps[i].clone()) } else if hidden > step {
+        if i != gap_idx { next_gaps.push(loaded.gaps[i]) } else if hidden > step {
             let top_r = if is_top { 0u64 } else if is_bottom { step } else if step == 1 { 1u64 } else { step / 2 }
             let bot_r = step - top_r
             next_gaps.push(pdiff_core.model.ContextGap { old_start: g.old_start + top_r, old_end: g.old_end - bot_r, new_start: g.new_start + top_r, new_end: g.new_end - bot_r })
@@ -479,7 +476,7 @@ pub fn search_diff(loaded: pdiff_core.model.LoadedFileDiff, query: str) -> Vec<p
         let limit = row.text.len() - qlen
         while pos <= limit {
             if matches_at(row.text, pos, q_lower) {
-                out.push(pdiff_core.model.SearchMatch { row_idx: ridx, split_row_idx: row_split[ridx], side: pdiff_core.model.SearchSide.Unified, start: pos, end: pos + qlen })
+                out.push(pdiff_core.model.SearchMatch { row_idx: ridx, split_row_idx: row_split[ridx], start: pos, end: pos + qlen })
                 pos += qlen
             } else { pos += 1 }
         }

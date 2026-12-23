@@ -452,7 +452,7 @@ test "state stage and unstage hunk emit GitApplyPatch and refuse invalid targets
     title = "Staged",
     repo_root = "/repo",
     target = .Staged,
-    files = [FileSummary { path = "src/main.rs", status = .Modified, staged = true }],
+    files = [FileSummary { path = "src/main.rs", status = .Modified }],
   }
   let s2 = AppState.new(move staged_session)
   apply_loaded_diff(mut s2, 0, make_split_diff("src/main.rs"))

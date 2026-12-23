@@ -39,10 +39,8 @@ test "parse_conflict_file parses standard and diff3 blocks with split pairing an
     let d = pdiff_core.review.parse_conflict_file("src/conf.mbl", raw)
     assert d.conflicts.len() == 2
     assert d.hunks.len() == 2
-    assert d.conflicts[0].ours_label == "HEAD"
-    assert d.conflicts[0].theirs_label == "feature"
-    assert d.conflicts[1].ours_label == "main"
-    assert d.conflicts[1].theirs_label == "branch"
+    assert d.hunks[0].header == "Conflict 1: HEAD vs feature"
+    assert d.hunks[1].header == "Conflict 2: main vs branch"
     assert d.hunks[0].row_idx == d.conflicts[0].start_row
     assert d.hunks[1].row_idx == d.conflicts[1].start_row
     assert d.rows[d.conflicts[0].start_row].kind == pdiff_core.model.DiffRowKind.ConflictMarker

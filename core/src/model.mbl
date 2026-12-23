@@ -42,23 +42,10 @@ pub def FileStatus.badge(status : FileStatus) -> str =
     .Untracked   -> "?"
     .Conflicted  -> "U"
 
---- Human-readable label for `status`.
-pub def FileStatus.label(status : FileStatus) -> str =
-  case status of
-    .Added       -> "added"
-    .Deleted     -> "deleted"
-    .Modified    -> "modified"
-    .TypeChanged -> "typechanged"
-    .Renamed     -> "renamed"
-    .Copied      -> "copied"
-    .Untracked   -> "untracked"
-    .Conflicted  -> "conflicted"
-
 --- Metadata for one changed file in a session. Heavy blob diffing happens lazily per file.
 pub record FileSummary
   pub path       : str
   pub status     : FileStatus
-  pub staged     : bool = false
   pub added      : u64 = 0
   pub deleted    : u64 = 0
   pub is_binary  : bool = false
@@ -70,14 +57,6 @@ pub record FileSummary
   pub similarity : u8 = 0
   pub viewed     : bool = false
   deriving Eq, Show
-
---- Abbreviated 7-char hex for `old_oid`, if present.
-pub def FileSummary.old_oid_short(f : FileSummary) -> Option str =
-  f.old_oid.map \(move id) -> id.short_hex(7)
-
---- Abbreviated 7-char hex for `new_oid`, if present.
-pub def FileSummary.new_oid_short(f : FileSummary) -> Option str =
-  f.new_oid.map \(move id) -> id.short_hex(7)
 
 --- Visual role of one rendered row inside a loaded file diff.
 pub data DiffRowKind
@@ -112,12 +91,7 @@ pub def rgba_g(c : u32) -> u8 = ((c >> 16) & 0xff).to_u8()
 pub def rgba_b(c : u32) -> u8 = ((c >> 8) & 0xff).to_u8()
 pub def rgba_a(c : u32) -> u8 = (c & 0xff).to_u8()
 
-pub def SpanStyle.plain() -> SpanStyle = SpanStyle {}
-
 pub def SpanStyle.with_fg(fg : u32) -> SpanStyle = SpanStyle { fg }
-
-pub def SpanStyle.is_plain(s : SpanStyle) -> bool =
-  s.fg == 0 and s.bg == 0 and not s.bold and not s.dim and not s.italic
 
 --- A styled byte range `[start, end)` within a `DiffRow.text`.
 pub record StyledSpan
@@ -144,8 +118,7 @@ pub record ContextGap
   pub old_end   : u64
   pub new_start : u64
   pub new_end   : u64
-  pub header    : str = ""
-  deriving Eq, Show
+  deriving Copy, Eq, Show
 
 --- Number of hidden lines covered by `g`.
 pub def ContextGap.hidden_lines(g : ContextGap) -> u64 =
@@ -177,12 +150,6 @@ pub record DiffRow
 pub def DiffRow.hunk_header(text : str) -> DiffRow =
   DiffRow { kind = .HunkHeader, text = text.clone() }
 
-pub def DiffRow.gap_header(text : str, gap_idx : u64) -> DiffRow =
-  DiffRow { kind = .HunkHeader, text = text.clone(), gap_idx = .Some(gap_idx) }
-
-pub def DiffRow.notice(text : str) -> DiffRow =
-  DiffRow { kind = .Notice, text = text.clone() }
-
 pub def DiffRow.context(old_line, new_line : u64, text : str) -> DiffRow =
   DiffRow { kind = .Context, old_line = .Some(old_line), new_line = .Some(new_line), text = text.clone() }
 
@@ -192,27 +159,15 @@ pub def DiffRow.added(new_line : u64, text : str) -> DiffRow =
 pub def DiffRow.deleted(old_line : u64, text : str) -> DiffRow =
   DiffRow { kind = .Deleted, old_line = .Some(old_line), text = text.clone() }
 
-pub def DiffRow.conflict_marker(text : str) -> DiffRow =
-  DiffRow { kind = .ConflictMarker, text = text.clone() }
-
-pub def DiffRow.conflict_ours(line : u64, text : str) -> DiffRow =
-  DiffRow { kind = .ConflictOurs, old_line = .Some(line), text = text.clone() }
-
-pub def DiffRow.conflict_theirs(line : u64, text : str) -> DiffRow =
-  DiffRow { kind = .ConflictTheirs, new_line = .Some(line), text = text.clone() }
-
 --- Which side(s) to keep when resolving a 3-way merge conflict block.
 pub data ConflictChoice = Ours | Theirs | Both deriving Copy, Eq, Show
 
---- Row boundaries and labels for one merge conflict block inside `LoadedFileDiff.rows`.
+--- Row boundaries for one merge conflict block inside `LoadedFileDiff.rows` (index = block index).
 pub record ConflictBlock
-  pub block_idx    : u64
-  pub start_row    : u64
-  pub sep_row      : u64
-  pub end_row      : u64
-  pub ours_label   : str = "HEAD"
-  pub theirs_label : str = "incoming"
-  deriving Eq, Show
+  pub start_row : u64
+  pub sep_row   : u64
+  pub end_row   : u64
+  deriving Copy, Eq, Show
 
 --- An inline review note attached to a file and diff row/line.
 pub record ReviewNote
@@ -252,7 +207,7 @@ pub record LoadedFileDiff
 pub def LoadedFileDiff.notice(path, message : str) -> LoadedFileDiff =
   LoadedFileDiff {
     path = path.clone(),
-    rows = [DiffRow.notice(message)],
+    rows = [DiffRow { kind = .Notice, text = message.clone() }],
     split_rows = [.Full { row_idx = 0 }],
   }
 
@@ -260,11 +215,9 @@ pub def LoadedFileDiff.binary(path : str) -> LoadedFileDiff =
   LoadedFileDiff {
     path = path.clone(),
     is_binary = true,
-    rows = [DiffRow.notice("Binary files differ")],
+    rows = [DiffRow { kind = .Notice, text = "Binary files differ" }],
     split_rows = [.Full { row_idx = 0 }],
   }
-
-pub def LoadedFileDiff.is_empty(d : LoadedFileDiff) -> bool = d.rows.is_empty()
 
 --- Top-level diff session opened by `pdiff` for a target.
 pub record DiffSession
@@ -273,8 +226,6 @@ pub record DiffSession
   pub target    : DiffTarget
   pub files     : Vec FileSummary = []
   deriving Eq, Show
-
-pub def DiffSession.file_count(s : DiffSession) -> u64 = s.files.len()
 
 pub def DiffSession.total_added(s : DiffSession) -> u64 =
   s.files.fold(0) \(acc, f) -> acc + f.added
@@ -288,64 +239,13 @@ pub record FuzzyHit
   pub score : i64
   deriving Copy, Eq, Show
 
---- Which side of a diff row a search match resides on.
-pub data SearchSide = Unified | Left | Right deriving Copy, Eq, Show
-
 --- One in-diff search match with byte range `[start, end)` inside `DiffRow.text`.
 pub record SearchMatch
   pub row_idx       : u64
   pub split_row_idx : u64
-  pub side          : SearchSide
   pub start         : u64
   pub end           : u64
   deriving Copy, Eq, Show
-
---- Active floating modal or inline search overlay.
-pub data OverlayMode = None | FilePicker | CommandPalette | Search | NoteEditor deriving Copy, Eq, Show
-
---- Executable command identifiers surfaced in the command palette.
-pub data CommandId
-  = ToggleSplit
-  | ToggleWrap
-  | ToggleSidebar
-  | ToggleIgnoreWhitespace
-  | ToggleDiffAlgorithm
-  | CycleTheme
-  | ThemePierreDark
-  | ThemePierreLight
-  | ThemeGithubDark
-  | ThemeCatppuccinMocha
-  | ToggleViewed
-  | NextUnviewedFile
-  | ClearAllViewed
-  | AddNote
-  | ExportNotesMarkdown
-  | StageHunk
-  | UnstageHunk
-  | AcceptOurs
-  | AcceptTheirs
-  | AcceptBoth
-  | ExpandAllContext
-  | CollapseAllDirs
-  | ExpandAllDirs
-  | CopyFilePath
-  | CopyCurrentHunk
-  | CopyCurrentLine
-  | ReloadDiff
-  | NextHunk
-  | PrevHunk
-  | NextFile
-  | PrevFile
-  | Quit
-  deriving Copy, Eq, Show
-
---- Display metadata for one command palette entry.
-pub record CommandSpec
-  pub id       : CommandId
-  pub title    : str
-  pub shortcut : str
-  pub category : str
-  deriving Eq, Show
 
 --- Whitespace handling mode for line diffs.
 pub data SpaceMode = Exact | IgnoreAll deriving Copy, Eq, Show
@@ -373,109 +273,3 @@ test "rgba round-trips channels" =
   assert rgba_b(c) == 0x56
   assert rgba_a(c) == 0xff
   assert rgb(0x12, 0x34, 0x56) == c
-  assert SpanStyle.plain().is_plain()
-  assert not SpanStyle.with_fg(c).is_plain()
-
-test "session totals and status badges" =
-  assert FileStatus.Added.badge() == "A"
-  assert FileStatus.Untracked.badge() == "?"
-  assert FileStatus.Conflicted.badge() == "U"
-  let s = DiffSession {
-    title = "Working tree",
-    repo_root = ".",
-    target = .WorkingTree,
-    files = [
-      FileSummary { path = "a.mbl", status = .Modified, added = 10, deleted = 3 },
-      FileSummary { path = "b.mbl", status = .Added, added = 5, deleted = 0 },
-    ],
-  }
-  assert s.file_count() == 2
-  assert s.total_added() == 15
-  assert s.total_deleted() == 3
-
-test "v0.0.2 split, gap, and intraline helpers" =
-  let g = ContextGap { old_start = 5, old_end = 19, new_start = 5, new_end = 19 }
-  assert g.hidden_lines() == 14
-  let empty_g = ContextGap { old_start = 10, old_end = 10, new_start = 10, new_end = 10 }
-  assert empty_g.hidden_lines() == 0
-  let row = DiffRow.gap_header("@@ -20,4 +20,5 @@", 0)
-  assert row.kind == .HunkHeader
-  assert row.gap_idx == .Some(0)
-  let notice = LoadedFileDiff.notice("a.mbl", "No text differences")
-  assert notice.split_rows == [.Full { row_idx = 0 }]
-  let bin = LoadedFileDiff.binary("a.bin")
-  assert bin.is_binary
-  assert bin.split_rows == [.Full { row_idx = 0 }]
-  let edit = LineEdit { kind = .Equal, a_start = 0, a_len = 3, b_start = 0, b_len = 3 }
-  assert edit.kind == .Equal
-  assert ViewMode.Unified != ViewMode.Split
-
-test "v0.0.3 overlay, search, and command model types" =
-  let hit = FuzzyHit { idx = 2, score = 42 }
-  assert hit.idx == 2 and hit.score == 42
-  let m = SearchMatch { row_idx = 5, split_row_idx = 3, side = .Right, start = 4, end = 9 }
-  assert m.side == .Right and m.end - m.start == 5
-  assert OverlayMode.None != OverlayMode.FilePicker
-  assert OverlayMode.CommandPalette != OverlayMode.Search
-  let cmd = CommandSpec { id = .ToggleSplit, title = "Toggle split view", shortcut = "s", category = "View" }
-  assert cmd.id == .ToggleSplit and cmd.shortcut == "s"
-
-test "v0.0.4 patch, rename, merge-base, and diff option model types" =
-  assert FileStatus.Renamed.badge() == "R"
-  assert FileStatus.Renamed.label() == "renamed"
-  assert FileStatus.Copied.badge() == "C"
-  assert FileStatus.Copied.label() == "copied"
-  let f = FileSummary {
-    path = "src/new.mbl",
-    status = .Renamed,
-    old_path = .Some("src/old.mbl"),
-    similarity = 94,
-  }
-  assert f.old_path == .Some("src/old.mbl") and f.similarity == 94
-  let opts = DiffOpts {}
-  assert opts.space == .Exact and opts.algo == .Standard
-  let alt = DiffOpts { space = .IgnoreAll, algo = .Minimal }
-  assert alt != opts
-  let p = ParsedPatch {
-    session = DiffSession { title = "stdin", repo_root = "", target = .PatchStdin, files = [f] },
-    diffs = [],
-  }
-  assert p.session.target == .PatchStdin and p.session.file_count() == 1
-  assert DiffTarget.MergeBase { from = "main", to = "HEAD" } != DiffTarget.PatchFile { path = "a.patch" }
-  assert CommandId.ToggleIgnoreWhitespace != CommandId.ToggleDiffAlgorithm
-
-test "v0.0.5 theme command ids and loaded diff lang_name" =
-  let d = LoadedFileDiff { path = "src/model.mbl", lang_name = "blood-ml" }
-  assert d.lang_name == "blood-ml"
-  let n = LoadedFileDiff.notice("a.txt", "No text differences")
-  assert n.lang_name == ""
-  assert CommandId.CycleTheme != CommandId.ThemePierreDark
-  assert CommandId.ThemePierreLight != CommandId.ThemeGithubDark
-  assert CommandId.ThemeGithubDark != CommandId.ThemeCatppuccinMocha
-
-test "v0.0.6 review notes, viewed state, staging, and conflict model types" =
-  let f = FileSummary { path = "src/a.mbl", status = .Conflicted, viewed = true }
-  assert f.viewed
-  let blk = ConflictBlock { block_idx = 0, start_row = 1, sep_row = 3, end_row = 5 }
-  assert blk.ours_label == "HEAD" and blk.theirs_label == "incoming"
-  let note = ReviewNote { file_path = "src/a.mbl", new_line = .Some(42), row_idx = 7, body = "check edge case" }
-  assert note.new_line == .Some(42) and note.body == "check edge case"
-  let d = LoadedFileDiff {
-    path = "src/a.mbl",
-    rows = [
-      DiffRow.conflict_marker("<<<<<<< HEAD"),
-      DiffRow.conflict_ours(2, "let a = 1"),
-      DiffRow.conflict_theirs(2, "let a = 2"),
-    ],
-    conflicts = [blk],
-  }
-  assert d.conflicts.len() == 1
-  assert d.rows[0].kind == .ConflictMarker
-  assert d.rows[1].kind == .ConflictOurs
-  assert d.rows[2].kind == .ConflictTheirs
-  assert ConflictChoice.Ours != ConflictChoice.Theirs
-  assert ConflictChoice.Theirs != ConflictChoice.Both
-  assert OverlayMode.NoteEditor != OverlayMode.Search
-  assert CommandId.ToggleViewed != CommandId.NextUnviewedFile
-  assert CommandId.StageHunk != CommandId.UnstageHunk
-  assert CommandId.AcceptOurs != CommandId.AcceptBoth

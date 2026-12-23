@@ -205,7 +205,6 @@ def make_renamed(del_f, add_f : FileSummary, similarity : u8) -> FileSummary =
   FileSummary {
     path = add_f.path.clone(),
     status = .Renamed,
-    staged = del_f.staged or add_f.staged,
     old_mode = del_f.old_mode,
     new_mode = add_f.new_mode,
     old_oid = del_f.old_oid,
@@ -381,7 +380,6 @@ def finish_tree_session(
   repo : grepo.Repo,
   mut store : gobj.Store,
   deltas : Vec gdiff.FileDiff,
-  staged : bool,
   move title : str,
   move target : DiffTarget,
 ) -> DiffSession
@@ -392,7 +390,6 @@ def finish_tree_session(
     files.push(FileSummary {
       path = fd.path.clone(),
       status = status_from_delta(fd.kind),
-      staged,
       old_mode = fd.old_mode,
       new_mode = fd.new_mode,
       old_oid = fd.old_oid,
@@ -461,7 +458,6 @@ def load_working_tree_session(cwd : str) -> DiffSession
     else if se.worktree is gstatus.WorktreeState.Untracked and se.index is gstatus.IndexState.Unchanged then
       files.push(FileSummary { path = se.path.clone(), status = .Untracked })
     else
-      let is_staged = not (se.index is gstatus.IndexState.Unchanged)
       case staged_map.get_view(se.path) of
         .Some(sfd) ->
           let status = case se.worktree of
@@ -469,7 +465,7 @@ def load_working_tree_session(cwd : str) -> DiffSession
             gstatus.WorktreeState.TypeChanged -> FileStatus.TypeChanged
             _ -> status_from_delta(sfd.kind)
           let new_oid = if se.worktree is gstatus.WorktreeState.Deleted then Option.None @grepo.Oid else sfd.new_oid
-          files.push(FileSummary { path = se.path.clone(), status, staged = is_staged, old_mode = sfd.old_mode, new_mode = sfd.new_mode, old_oid = sfd.old_oid, new_oid })
+          files.push(FileSummary { path = se.path.clone(), status, old_mode = sfd.old_mode, new_mode = sfd.new_mode, old_oid = sfd.old_oid, new_oid })
         .None ->
           let old_oid : Option grepo.Oid = .None
           let old_mode : u32 = 0
@@ -499,7 +495,7 @@ def load_session_inner(cwd : str, target : DiffTarget) -> DiffSession
       let title = case head_branch_opt(repo)? of
         .Some(branch) -> "Staged (${branch})"
         .None         -> "Staged changes"
-      finish_tree_session(repo, mut store, deltas, true, move title, .Staged)?
+      finish_tree_session(repo, mut store, deltas, move title, .Staged)?
     .Commit { rev } ->
       let repo = grepo.open(cwd)?
       let store = gobj.Store.open(repo)?
@@ -513,14 +509,14 @@ def load_session_inner(cwd : str, target : DiffTarget) -> DiffSession
       let deltas = gdiff.diff_trees(mut store, parent_tree, .Some(commit.tree), gdiff.TreeDiffOptions.default())?
       let short_id = commit_oid.short_hex(7)
       let title = if commit.summary.len() > 0 then "${short_id} ${commit.summary}" else "Commit ${short_id}"
-      finish_tree_session(repo, mut store, deltas, false, move title, .Commit { rev = rev.clone() })?
+      finish_tree_session(repo, mut store, deltas, move title, .Commit { rev = rev.clone() })?
     .Range { from, to } ->
       let repo = grepo.open(cwd)?
       let store = gobj.Store.open(repo)?
       let from_tree = peel_rev_tree(mut store, resolve_rev(repo, mut store, from)?, from)?
       let to_tree = peel_rev_tree(mut store, resolve_rev(repo, mut store, to)?, to)?
       let deltas = gdiff.diff_trees(mut store, .Some(from_tree), .Some(to_tree), gdiff.TreeDiffOptions.default())?
-      finish_tree_session(repo, mut store, deltas, false, "${from}..${to}", .Range { from = from.clone(), to = to.clone() })?
+      finish_tree_session(repo, mut store, deltas, "${from}..${to}", .Range { from = from.clone(), to = to.clone() })?
     .MergeBase { from, to } ->
       let repo = grepo.open(cwd)?
       let store = gobj.Store.open(repo)?
@@ -535,7 +531,7 @@ def load_session_inner(cwd : str, target : DiffTarget) -> DiffSession
         .None     -> .None
       let to_tree = peel_rev_tree(mut store, to_oid, to)?
       let deltas = gdiff.diff_trees(mut store, base_tree, .Some(to_tree), gdiff.TreeDiffOptions.default())?
-      finish_tree_session(repo, mut store, deltas, false, "${from}...${to}", .MergeBase { from = from.clone(), to = to.clone() })?
+      finish_tree_session(repo, mut store, deltas, "${from}...${to}", .MergeBase { from = from.clone(), to = to.clone() })?
     .PatchFile { path } -> load_patch_file(resolve_local_path(cwd, path))?.session
     .PatchStdin         -> fail SourceError.Io { message = "use pdiff_core.patch.parse_patch for stdin patches" }
 

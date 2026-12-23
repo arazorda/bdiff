@@ -3,7 +3,7 @@
 module pdiff_core.tree
 
 import fuzzy (CaseMode, Matcher, QueryMode)
-import pdiff_core.model (CommandSpec, FileStatus, FileSummary, FuzzyHit)
+import pdiff_core.model (FileStatus, FileSummary, FuzzyHit)
 
 --- Struct-of-Arrays file tree storing compacted directories and changed files in parallel arrays,
 --- plus a cached flat pre-order `visible` index list for O(1) virtualized sidebar rendering.
@@ -254,11 +254,4 @@ pub def fuzzy_filter_files(files : Vec FileSummary, query : str) -> Vec FuzzyHit
   let lines : Vec str = Vec.with_capacity @str(files.len())
   for f in files
     lines.push(f.path.clone())
-  fuzzy_rank(lines, query)
-
---- Fuzzy-filters `cmds` by `"${title} ${category} ${shortcut}"` using `pkg/fuzzy`.
-pub def fuzzy_filter_commands(cmds : Vec CommandSpec, query : str) -> Vec FuzzyHit =
-  let lines : Vec str = Vec.with_capacity @str(cmds.len())
-  for c in cmds
-    lines.push("${c.title} ${c.category} ${c.shortcut}")
   fuzzy_rank(lines, query)

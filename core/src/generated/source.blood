@@ -196,7 +196,7 @@ priv fn cmp_rename_pair(a: RenamePair, b: RenamePair) -> std.Ordering {
 }
 
 priv fn make_renamed(del_f: pdiff_core.model.FileSummary, add_f: pdiff_core.model.FileSummary, similarity: u8) -> pdiff_core.model.FileSummary {
-    pdiff_core.model.FileSummary { path: add_f.path.clone(), status: .Renamed, staged: del_f.staged || add_f.staged, old_mode: del_f.old_mode, new_mode: add_f.new_mode, old_oid: del_f.old_oid, new_oid: add_f.new_oid, old_path: .Some(del_f.path.clone()), similarity }
+    pdiff_core.model.FileSummary { path: add_f.path.clone(), status: .Renamed, old_mode: del_f.old_mode, new_mode: add_f.new_mode, old_oid: del_f.old_oid, new_oid: add_f.new_oid, old_path: .Some(del_f.path.clone()), similarity }
 }
 
 priv fn collect_rename_sides(files: Vec<pdiff_core.model.FileSummary>, worktree_mode: bool) -> (Vec<u64>, Vec<u64>) {
@@ -372,10 +372,10 @@ pub fn load_patch_file(path: str) -> pdiff_core.model.ParsedPatch needs { std.sy
     pdiff_core.patch.parse_patch(path, raw.view_of())
 }
 
-priv fn finish_tree_session(repo: git.Repo, mut store: git.object.Store, deltas: Vec<git.diff.FileDiff>, staged: bool, move title: str, move target: pdiff_core.model.DiffTarget) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+priv fn finish_tree_session(repo: git.Repo, mut store: git.object.Store, deltas: Vec<git.diff.FileDiff>, move title: str, move target: pdiff_core.model.DiffTarget) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let files: Vec<pdiff_core.model.FileSummary> = Vec.with_capacity<pdiff_core.model.FileSummary>(deltas.len())
     for fd in deltas {
-        files.push(pdiff_core.model.FileSummary { path: fd.path.clone(), status: status_from_delta(fd.kind), staged, old_mode: fd.old_mode, new_mode: fd.new_mode, old_oid: fd.old_oid, new_oid: fd.new_oid })
+        files.push(pdiff_core.model.FileSummary { path: fd.path.clone(), status: status_from_delta(fd.kind), old_mode: fd.old_mode, new_mode: fd.new_mode, old_oid: fd.old_oid, new_oid: fd.new_oid })
     }
     detect_renames(repo, mut store, mut files, false)?
     let root = if repo.bare { repo.git_dir.clone() } else { repo.root.clone() }
@@ -439,7 +439,6 @@ priv fn load_working_tree_session(cwd: str) -> pdiff_core.model.DiffSession need
         } else if (se.worktree is git.status.WorktreeState.Untracked) && (se.index is git.status.IndexState.Unchanged) {
             files.push(pdiff_core.model.FileSummary { path: se.path.clone(), status: .Untracked })
         } else {
-            let is_staged = !(se.index is git.status.IndexState.Unchanged)
             match staged_map.get_view(se.path) {
                 .Some(sfd) => {
                     let status = match se.worktree {
@@ -448,7 +447,7 @@ priv fn load_working_tree_session(cwd: str) -> pdiff_core.model.DiffSession need
                         _ => status_from_delta(sfd.kind),
                     }
                     let new_oid = if se.worktree is git.status.WorktreeState.Deleted { Option<git.Oid>.None } else { sfd.new_oid }
-                    files.push(pdiff_core.model.FileSummary { path: se.path.clone(), status, staged: is_staged, old_mode: sfd.old_mode, new_mode: sfd.new_mode, old_oid: sfd.old_oid, new_oid })
+                    files.push(pdiff_core.model.FileSummary { path: se.path.clone(), status, old_mode: sfd.old_mode, new_mode: sfd.new_mode, old_oid: sfd.old_oid, new_oid })
                 }
                 .None => {
                     let old_oid: Option<git.Oid> = .None
@@ -485,7 +484,7 @@ priv fn load_session_inner(cwd: str, target: pdiff_core.model.DiffTarget) -> pdi
                 .Some(branch) => "Staged (${branch})",
                 .None => "Staged changes",
             }
-            finish_tree_session(repo, mut store, deltas, true, move title, .Staged)?
+            finish_tree_session(repo, mut store, deltas, move title, .Staged)?
         }
         .Commit { rev } => {
             let repo = git.open(cwd)?
@@ -501,7 +500,7 @@ priv fn load_session_inner(cwd: str, target: pdiff_core.model.DiffTarget) -> pdi
             let deltas = git.diff.diff_trees(mut store, parent_tree, .Some(commit.tree), git.diff.TreeDiffOptions.default())?
             let short_id = commit_oid.short_hex(7)
             let title = if commit.summary.len() > 0 { "${short_id} ${commit.summary}" } else { "Commit ${short_id}" }
-            finish_tree_session(repo, mut store, deltas, false, move title, .Commit { rev: rev.clone() })?
+            finish_tree_session(repo, mut store, deltas, move title, .Commit { rev: rev.clone() })?
         }
         .Range { from, to } => {
             let repo = git.open(cwd)?
@@ -509,7 +508,7 @@ priv fn load_session_inner(cwd: str, target: pdiff_core.model.DiffTarget) -> pdi
             let from_tree = peel_rev_tree(mut store, resolve_rev(repo, mut store, from)?, from)?
             let to_tree = peel_rev_tree(mut store, resolve_rev(repo, mut store, to)?, to)?
             let deltas = git.diff.diff_trees(mut store, .Some(from_tree), .Some(to_tree), git.diff.TreeDiffOptions.default())?
-            finish_tree_session(repo, mut store, deltas, false, "${from}..${to}", .Range { from: from.clone(), to: to.clone() })?
+            finish_tree_session(repo, mut store, deltas, "${from}..${to}", .Range { from: from.clone(), to: to.clone() })?
         }
         .MergeBase { from, to } => {
             let repo = git.open(cwd)?
@@ -526,7 +525,7 @@ priv fn load_session_inner(cwd: str, target: pdiff_core.model.DiffTarget) -> pdi
             }
             let to_tree = peel_rev_tree(mut store, to_oid, to)?
             let deltas = git.diff.diff_trees(mut store, base_tree, .Some(to_tree), git.diff.TreeDiffOptions.default())?
-            finish_tree_session(repo, mut store, deltas, false, "${from}...${to}", .MergeBase { from: from.clone(), to: to.clone() })?
+            finish_tree_session(repo, mut store, deltas, "${from}...${to}", .MergeBase { from: from.clone(), to: to.clone() })?
         }
         .PatchFile { path } => load_patch_file(resolve_local_path(cwd, path))?.session,
         .PatchStdin => fail SourceError.Io { message: "use pdiff_core.patch.parse_patch for stdin patches" },

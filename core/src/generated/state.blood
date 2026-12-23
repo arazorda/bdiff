@@ -608,16 +608,17 @@ pub fn active_conflict_block(s: AppState) -> Option<u64> {
         .Some(d) => {
             if d.conflicts.is_empty() { return .None }
             let cur_row = display_row_to_unified(d, s.view_mode, s.scroll_y) ?? 0
-            for b in d.conflicts {
-                if cur_row >= b.start_row && cur_row <= b.end_row { return .Some(b.block_idx) }
+            for i in 0u64..d.conflicts.len() {
+                let b = d.conflicts[i]
+                if cur_row >= b.start_row && cur_row <= b.end_row { return .Some(i) }
             }
-            let best_idx = d.conflicts[0].block_idx
+            let best_idx: u64 = 0
             let best_dist = abs_u64(d.conflicts[0].start_row, cur_row)
             for i in 1u64..d.conflicts.len() {
                 let dist = abs_u64(d.conflicts[i].start_row, cur_row)
                 if dist < best_dist {
                     best_dist = dist
-                    best_idx = d.conflicts[i].block_idx
+                    best_idx = i
                 }
             };
             .Some(best_idx)

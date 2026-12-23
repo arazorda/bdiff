@@ -220,7 +220,7 @@ def push_marker(bytes : [u8], mut pos, mut line_no : u64, mut rows : Vec DiffRow
   line_no += 1
   pos = nxt
   let r = rows.len()
-  rows.push(DiffRow.conflict_marker(text))
+  rows.push(DiffRow { kind = .ConflictMarker, text })
   r
 
 def push_context_until(
@@ -251,8 +251,8 @@ def push_side_until(
     line_no += 1
     idxs.push(rows.len())
     rows.push(
-      if kind == DiffRowKind.ConflictOurs then DiffRow.conflict_ours(line_no, text)
-      else DiffRow.conflict_theirs(line_no, text),
+      if kind == DiffRowKind.ConflictOurs then DiffRow { kind = .ConflictOurs, old_line = .Some(line_no), text }
+      else DiffRow { kind = .ConflictTheirs, new_line = .Some(line_no), text },
     )
     pos = nxt
   idxs
@@ -301,14 +301,7 @@ pub def parse_conflict_file(path : str, bytes : [u8]) -> LoadedFileDiff =
       let right : Option u64 = if k < tn then .Some(theirs_idxs[k]) else .None
       split_rows.push(.Pair { left, right })
     split_rows.push(.Full { row_idx = end_row })
-    conflicts.push(ConflictBlock {
-      block_idx = bi,
-      start_row,
-      sep_row,
-      end_row,
-      ours_label = sp.ours_label.clone(),
-      theirs_label = sp.theirs_label.clone(),
-    })
+    conflicts.push(ConflictBlock { start_row, sep_row, end_row })
     hunks.push(HunkAnchor {
       row_idx = start_row,
       split_row_idx = split_start,

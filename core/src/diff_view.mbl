@@ -6,7 +6,7 @@ import diff (Algorithm, Edit, EditOp, Options as DiffLibOptions, Space, compare,
 
 import pdiff_core.model (
   AlgoMode, ContextGap, DiffOpts, DiffRow, DiffRowKind, EditKind, HunkAnchor, IntralineSpan,
-  LineEdit, LoadedFileDiff, SearchMatch, SearchSide, SpaceMode, SplitRow,
+  LineEdit, LoadedFileDiff, SearchMatch, SpaceMode, SplitRow,
 )
 
 import std.bytes (eq as bytes_eq, find_byte)
@@ -265,7 +265,6 @@ def emit_hunk_segment(
   mut ei : u64,
   seg_a0, seg_a1, seg_b0, seg_b1 : u64,
   gap_above : Option u64,
-  mut gaps : Vec ContextGap,
   mut rows : Vec DiffRow,
   mut hunks : Vec HunkAnchor,
 ) =
@@ -275,7 +274,6 @@ def emit_hunk_segment(
   let b_start = if b_count == 0 then seg_b0 else seg_b0 + 1
   let header = format_hunk_header(a_start, a_count, b_start, b_count)
   hunks.push(HunkAnchor { row_idx = rows.len(), header = header.clone(), old_start = a_start, new_start = b_start })
-  if gap_above is .Some(gi) then gaps[gi].header = header.clone()
   rows.push(DiffRow { kind = .HunkHeader, text = header, gap_idx = gap_above })
   let en = raw_edits.len()
   while ei < en and raw_edits[ei].a_start + raw_edits[ei].a_len <= seg_a0 and raw_edits[ei].b_start + raw_edits[ei].b_len <= seg_b0
@@ -305,7 +303,7 @@ def emit_hunk_segment(
 def materialize_from_gaps(
   old_lines, new_lines : Vec str,
   raw_edits : Vec LineEdit,
-  mut gaps : Vec ContextGap,
+  gaps : Vec ContextGap,
 ) -> (Vec DiffRow, Vec HunkAnchor, Vec SplitRow) =
   let old_n = old_lines.len()
   let new_n = new_lines.len()
@@ -321,22 +319,20 @@ def materialize_from_gaps(
     let g_new_start = gaps[gi].new_start
     let g_new_end = gaps[gi].new_end
     if g_old_start > cur_a or g_new_start > cur_b then
-      emit_hunk_segment(old_lines, new_lines, raw_edits, mut ei, cur_a, g_old_start, cur_b, g_new_start, pending_gap, mut gaps, mut rows, mut hunks)
+      emit_hunk_segment(old_lines, new_lines, raw_edits, mut ei, cur_a, g_old_start, cur_b, g_new_start, pending_gap, mut rows, mut hunks)
     cur_a = g_old_end
     cur_b = g_new_end
     pending_gap = .Some(gi)
   if cur_a < old_n or cur_b < new_n then
-    emit_hunk_segment(old_lines, new_lines, raw_edits, mut ei, cur_a, old_n, cur_b, new_n, pending_gap, mut gaps, mut rows, mut hunks)
+    emit_hunk_segment(old_lines, new_lines, raw_edits, mut ei, cur_a, old_n, cur_b, new_n, pending_gap, mut rows, mut hunks)
   else if pending_gap is .Some(gi) then
-    gaps[gi].header = "···"
-    rows.push(DiffRow.gap_header("···", gi))
+    rows.push(DiffRow { kind = .HunkHeader, text = "···", gap_idx = .Some(gi) })
   let split_rows = build_split_rows(mut rows, mut hunks)
   (rows, hunks, split_rows)
 
 def rebuild_with_gaps(mut loaded : LoadedFileDiff, move next_gaps : Vec ContextGap) =
-  let gaps = next_gaps
-  let (rows, hunks, split_rows) = materialize_from_gaps(loaded.old_lines, loaded.new_lines, loaded.raw_edits, mut gaps)
-  loaded.gaps = gaps
+  let (rows, hunks, split_rows) = materialize_from_gaps(loaded.old_lines, loaded.new_lines, loaded.raw_edits, next_gaps)
+  loaded.gaps = next_gaps
   loaded.rows = rows
   loaded.hunks = hunks
   loaded.split_rows = split_rows
@@ -360,7 +356,7 @@ pub def build_file_diff_with(path : str, old_bytes, new_bytes : [u8], context : 
   let new_lines = split_display_lines(new_bytes)
   let raw_edits = convert_edits(cmp.edits)
   let gaps = initial_gaps(raw_edits, context)
-  let (rows, hunks, split_rows) = materialize_from_gaps(old_lines, new_lines, raw_edits, mut gaps)
+  let (rows, hunks, split_rows) = materialize_from_gaps(old_lines, new_lines, raw_edits, gaps)
   LoadedFileDiff {
     path = path.clone(),
     is_binary = false,
@@ -391,7 +387,7 @@ pub def expand_gap(mut loaded : LoadedFileDiff, gap_idx, step : u64) -> bool =
   let is_bottom = g.old_end == loaded.old_lines.len() and g.new_end == loaded.new_lines.len()
   let next_gaps : Vec ContextGap = []
   for i in 0u64..loaded.gaps.len()
-    if i != gap_idx then next_gaps.push(loaded.gaps[i].clone())
+    if i != gap_idx then next_gaps.push(loaded.gaps[i])
     else if hidden > step then
       let top_r = if is_top then 0u64 else if is_bottom then step else if step == 1 then 1u64 else step / 2
       let bot_r = step - top_r
@@ -456,7 +452,6 @@ pub def search_diff(loaded : LoadedFileDiff, query : str) -> Vec SearchMatch =
         out.push(SearchMatch {
           row_idx = ridx,
           split_row_idx = row_split[ridx],
-          side = SearchSide.Unified,
           start = pos,
           end = pos + qlen,
         })

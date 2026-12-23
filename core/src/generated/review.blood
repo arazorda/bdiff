@@ -210,7 +210,7 @@ priv fn push_marker(bytes: [u8], mut pos: u64, mut line_no: u64, mut rows: Vec<p
     line_no += 1
     pos = nxt
     let r = rows.len()
-    rows.push(pdiff_core.model.DiffRow.conflict_marker(text))
+    rows.push(pdiff_core.model.DiffRow { kind: .ConflictMarker, text })
     r
 }
 
@@ -231,7 +231,7 @@ priv fn push_side_until(bytes: [u8], mut pos: u64, mut line_no: u64, limit: u64,
         let (text, nxt) = next_line_slice(bytes, pos)
         line_no += 1
         idxs.push(rows.len())
-        rows.push(if kind == pdiff_core.model.DiffRowKind.ConflictOurs { pdiff_core.model.DiffRow.conflict_ours(line_no, text) } else { pdiff_core.model.DiffRow.conflict_theirs(line_no, text) })
+        rows.push(if kind == pdiff_core.model.DiffRowKind.ConflictOurs { pdiff_core.model.DiffRow { kind: .ConflictOurs, old_line: .Some(line_no), text } } else { pdiff_core.model.DiffRow { kind: .ConflictTheirs, new_line: .Some(line_no), text } })
         pos = nxt
     }
     idxs
@@ -285,7 +285,7 @@ pub fn parse_conflict_file(path: str, bytes: [u8]) -> pdiff_core.model.LoadedFil
             split_rows.push(.Pair { left, right })
         }
         split_rows.push(.Full { row_idx: end_row })
-        conflicts.push(pdiff_core.model.ConflictBlock { block_idx: bi, start_row, sep_row, end_row, ours_label: sp.ours_label.clone(), theirs_label: sp.theirs_label.clone() })
+        conflicts.push(pdiff_core.model.ConflictBlock { start_row, sep_row, end_row })
         hunks.push(pdiff_core.model.HunkAnchor { row_idx: start_row, split_row_idx: split_start, header: "Conflict ${bi + 1}: ${sp.ours_label} vs ${sp.theirs_label}", old_start: sp.start_line, new_start: sp.start_line })
     }
     push_context_until(bytes, mut pos, mut line_no, bytes.len, mut rows, mut split_rows)

@@ -298,12 +298,3 @@ pub fn fuzzy_filter_files(files: Vec<pdiff_core.model.FileSummary>, query: str) 
     }
     fuzzy_rank(lines, query)
 }
-
-/// Fuzzy-filters `cmds` by `"${title} ${category} ${shortcut}"` using `pkg/fuzzy`.
-pub fn fuzzy_filter_commands(cmds: Vec<pdiff_core.model.CommandSpec>, query: str) -> Vec<pdiff_core.model.FuzzyHit> {
-    let lines: Vec<str> = Vec.with_capacity<str>(cmds.len())
-    for c in cmds {
-        lines.push("${c.title} ${c.category} ${c.shortcut}")
-    }
-    fuzzy_rank(lines, query)
-}

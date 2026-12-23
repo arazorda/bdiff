@@ -353,7 +353,7 @@ test "state stage and unstage hunk emit GitApplyPatch and refuse invalid targets
         _ => { assert false }
     }
     assert pdiff_core.state.update(mut s, .UnstageCurrentHunk) == .None
-    let staged_session = pdiff_core.model.DiffSession { title: "Staged", repo_root: "/repo", target: .Staged, files: [pdiff_core.model.FileSummary { path: "src/main.rs", status: .Modified, staged: true }] }
+    let staged_session = pdiff_core.model.DiffSession { title: "Staged", repo_root: "/repo", target: .Staged, files: [pdiff_core.model.FileSummary { path: "src/main.rs", status: .Modified }] }
     let s2 = pdiff_core.state.AppState.new(move staged_session)
     pdiff_core.state.apply_loaded_diff(mut s2, 0, make_split_diff("src/main.rs"))
     match move pdiff_core.state.update(mut s2, .UnstageCurrentHunk) {
