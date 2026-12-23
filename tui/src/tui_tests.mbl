@@ -32,6 +32,8 @@ import pdiff_tui (
 
 import std.sys (MemFs, write_text)
 
+import pdiff_tui.completions (generate as generate_completions)
+
 import pdiff_tui.draw (
   UiMsg,
   col_skip_byte,
@@ -179,7 +181,7 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" =
   let focus_issues = audit_focus(app.rt)
   assert focus_issues.is_empty()
   let screen = app.text()
-  assert screen.contains("pdiff v0.0.6")
+  assert screen.contains("pdiff v0.0.7")
   assert screen.contains("src/greet.mbl")
   assert screen.contains("+3")
   assert screen.contains("-1")
@@ -618,8 +620,35 @@ test "large 10000-row diff renders only visible window via VList" =
   assert app.contains("line_5000 = value")
   assert not app.contains("line_0 = value")
 
-test "cli argument parser handles v0.0.6 theme flags, patch/pipe, and merge-base targets" =
-  assert VERSION == "0.0.6"
+test "cli argument parser handles v0.0.7 flags, completions, git-cli, theme, patch/pipe, and merge-base targets" =
+  assert VERSION == "0.0.7"
+  assert parse_args(["--completions", "zsh"]) == .Completions { shell = "zsh" }
+  assert parse_args(["--completions=bash"]) == .Completions { shell = "bash" }
+  assert parse_args(["--completions", "fish"]) == .Completions { shell = "fish" }
+  assert parse_args(["--completions"]) is .BadArgs { .. }
+  assert parse_args(["--completions="]) is .BadArgs { .. }
+  assert parse_args(["--git-cli", "HEAD~1..HEAD"])
+    == .Run { target = .Range { from = "HEAD~1", to = "HEAD" }, options = CliOptions { git_cli = true } }
+  case generate_completions("zsh") of
+    .Some(s) ->
+      assert s.contains("#compdef pdiff")
+      assert s.contains("--git-cli")
+      assert s.contains("--completions")
+      assert s.contains("catppuccin-mocha")
+    .None -> assert false
+  case generate_completions("bash") of
+    .Some(s) ->
+      assert s.contains("complete -F _pdiff_completions pdiff")
+      assert s.contains("--git-cli")
+      assert s.contains("pierre-dark")
+    .None -> assert false
+  case generate_completions("fish") of
+    .Some(s) ->
+      assert s.contains("complete -c pdiff")
+      assert s.contains("-l git-cli")
+      assert s.contains("-l completions")
+    .None -> assert false
+  assert generate_completions("powershell") is .None
   let def_opts = CliOptions {}
   let split_wrap = CliOptions { view_mode = .Split, wrap_lines = true }
   let watch_ws_min = CliOptions {
@@ -927,3 +956,53 @@ test "chord cancel clears pending buffer and asymmetric gutter aligns wide line 
   -- Both rows should use 5-digit gutter columns (so `999` is padded to 5 chars: "  999").
   assert app.contains("       10050 + new_line")
   assert app.contains("   999       - old_line")
+
+test "1,000-file virtualized sidebar and 10,000-row diff stay under 250 nodes and audit clean" =
+  let files : Vec FileSummary = []
+  let i : u64 = 0
+  while i < 1000
+    let dir = i / 50
+    files.push(FileSummary {
+      path = "pkg_${dir}/mod_${i}.mbl",
+      status = .Modified,
+      added = 2,
+      deleted = 1,
+    })
+    i += 1
+  let rows : Vec DiffRow = []
+  let r : u64 = 0
+  while r < 10000
+    rows.push(DiffRow.context(r + 1, r + 1, "let value_${r} = ${r}"))
+    r += 1
+  let big_diff = LoadedFileDiff {
+    path = "pkg_0/mod_0.mbl",
+    added = 2,
+    deleted = 1,
+    rows,
+  }
+  let s = AppState.new(DiffSession {
+    title = "Monorepo",
+    repo_root = "/mono",
+    target = .WorkingTree,
+    files,
+  })
+  apply_loaded_diff(mut s, 0, move big_diff)
+  let _ = update(mut s, .SetViewport { rows = 28, cols = 120 })
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(120u16, 30u16)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert app.rt.node_count() < 250
+  assert lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert audit_focus(app.rt).is_empty()
+  assert app.contains("FILES (1000)")
+  assert app.contains("mod_0.mbl")
+  -- Jump to file 999 and verify virtualized sidebar scrolls and renders file 999 with bounded nodes.
+  let _ = update(mut s, .SelectFile { idx = 999 })
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert s.tree_scroll > 0
+  assert app.rt.node_count() < 250
+  assert lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert app.contains("mod_999.mbl")

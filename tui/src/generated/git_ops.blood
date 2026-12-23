@@ -98,3 +98,116 @@ pub fn resolve_conflict_file(session: pdiff_core.model.DiffSession, file_idx: u6
     }
     "Resolved conflict #${block_idx + 1} (${choice_label(choice)})"
 }
+
+priv fn reject_flag_ref(rev: str) -> () fails { GitOpError } {
+    if rev.is_empty() || rev.starts_with("-") {
+        fail GitOpError.Failed { message: "invalid git revision: ${rev}" }
+    }
+}
+
+priv fn push_diff_opts(mut args: Vec<str>, opts: pdiff_core.model.DiffOpts) {
+    args.push("--no-color")
+    args.push("-M")
+    if opts.space == pdiff_core.model.SpaceMode.IgnoreAll { args.push("-w") }
+    if opts.algo == pdiff_core.model.AlgoMode.Minimal { args.push("--minimal") }
+}
+
+priv fn run_git_bytes(cwd: str, move args: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } fails { GitOpError } {
+    let cmd = std.sys.Command { program: "git", args, cwd: cwd.clone(), stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: 30_000_000_000u64 }
+    let out = {
+        try { std.sys.run_bytes(cmd, 0)? } catch {
+            std.sys.IoError { kind, path } => {
+                fail GitOpError.Failed { message: "git CLI failed (${path}): ${kind.message()}" }
+            }
+        }
+    }
+    if out.timed_out {
+        fail GitOpError.Failed { message: "git CLI diff timed out" }
+    }
+    if out.truncated {
+        fail GitOpError.Failed { message: "git CLI diff output exceeded capture limit" }
+    }
+    out
+}
+
+priv fn git_exit_ok(status: std.sys.Exit) -> bool {
+    status == std.sys.Exit.Code { code: 0 } || status == std.sys.Exit.Code { code: 1 }
+}
+
+priv fn git_stderr_msg(out: std.sys.BytesOutput, fallback: str) -> str {
+    let detail = std.text.from_utf8_lossy(out.stderr).trim()
+    if detail.is_empty() { fallback.clone() } else { detail }
+}
+
+/// Falls back to the host `git` CLI (`git -C <cwd> diff`/`show --no-color -M`) for unsupported
+/// repo extensions (`reftable`, `multi-pack-index`, split-index, sparse-checkout) or `--git-cli`.
+pub fn fallback_git_diff(cwd: str, target: pdiff_core.model.DiffTarget, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.ParsedPatch needs { std.sys.Process } fails { GitOpError } {
+    match target {
+        .WorkingTree => {
+            let args: Vec<str> = ["-C", cwd.clone(), "diff"]
+            push_diff_opts(mut args, opts)
+            args.push("HEAD")
+            let out = run_git_bytes(cwd, move args)?
+            if git_exit_ok(out.status) {
+                return pdiff_core.patch.parse_patch("Working tree", out.stdout)
+            }
+            let unborn_args: Vec<str> = ["-C", cwd.clone(), "diff"]
+            push_diff_opts(mut unborn_args, opts)
+            let unborn_out = run_git_bytes(cwd, move unborn_args)?
+            if git_exit_ok(unborn_out.status) {
+                return pdiff_core.patch.parse_patch("Working tree", unborn_out.stdout)
+            }
+            fail GitOpError.Failed { message: "git diff: ${git_stderr_msg(unborn_out, "failed to diff working tree")}" }
+        }
+        .Staged => {
+            let args: Vec<str> = ["-C", cwd.clone(), "diff"]
+            push_diff_opts(mut args, opts)
+            args.push("--cached")
+            let out = run_git_bytes(cwd, move args)?
+            if !git_exit_ok(out.status) {
+                fail GitOpError.Failed { message: "git diff --cached: ${git_stderr_msg(out, "failed to diff staged changes")}" }
+            }
+            pdiff_core.patch.parse_patch("Staged changes", out.stdout)
+        }
+        .Commit { rev } => {
+            reject_flag_ref(rev)?
+            let args: Vec<str> = ["-C", cwd.clone(), "show", "--format=", "--root"]
+            push_diff_opts(mut args, opts)
+            args.push(rev.clone())
+            let out = run_git_bytes(cwd, move args)?
+            if !git_exit_ok(out.status) {
+                fail GitOpError.Failed { message: "git show: ${git_stderr_msg(out, "failed to show commit ${rev}")}" }
+            }
+            pdiff_core.patch.parse_patch(rev, out.stdout)
+        }
+        .Range { from, to } => {
+            reject_flag_ref(from)?
+            reject_flag_ref(to)?
+            let spec = "${from}..${to}"
+            let args: Vec<str> = ["-C", cwd.clone(), "diff"]
+            push_diff_opts(mut args, opts)
+            args.push(spec.clone())
+            let out = run_git_bytes(cwd, move args)?
+            if !git_exit_ok(out.status) {
+                fail GitOpError.Failed { message: "git diff: ${git_stderr_msg(out, "failed to diff ${spec}")}" }
+            }
+            pdiff_core.patch.parse_patch(spec, out.stdout)
+        }
+        .MergeBase { from, to } => {
+            reject_flag_ref(from)?
+            reject_flag_ref(to)?
+            let spec = "${from}...${to}"
+            let args: Vec<str> = ["-C", cwd.clone(), "diff"]
+            push_diff_opts(mut args, opts)
+            args.push(spec.clone())
+            let out = run_git_bytes(cwd, move args)?
+            if !git_exit_ok(out.status) {
+                fail GitOpError.Failed { message: "git diff: ${git_stderr_msg(out, "failed to diff ${spec}")}" }
+            }
+            pdiff_core.patch.parse_patch(spec, out.stdout)
+        }
+        .FilePair { .. } | .PatchFile { .. } | .PatchStdin => {
+            fail GitOpError.Failed { message: "git CLI fallback only supports Git diff targets" }
+        }
+    }
+}

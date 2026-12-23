@@ -7,6 +7,7 @@ import pdiff_core.patch (parse_patch)
 
 import pdiff_core.source (
   DEFAULT_CONTEXT,
+  SourceError,
   load_file_diff_with,
   load_patch_file,
   load_session,
@@ -14,8 +15,9 @@ import pdiff_core.source (
 
 import pdiff_core.state (Action, AppState, Effect, apply_loaded_diff, apply_session, set_theme, update)
 import pdiff_core.theme (ThemeError, builtin_theme, builtin_theme_names, parse_vscode_theme)
+import pdiff_tui.completions (generate as generate_completions)
 import pdiff_tui.draw (UiMsg, draw_with_vlist, sanitize_single_line)
-import pdiff_tui.git_ops (GitOpError, PatchApplyRequest, apply_patch, resolve_conflict_file)
+import pdiff_tui.git_ops (GitOpError, PatchApplyRequest, apply_patch, fallback_git_diff, resolve_conflict_file)
 import pdiff_tui.keys (KeyBuffer, map_event)
 import pdiff_tui.watcher (run_watcher_loop)
 import std.bytes (Bytes)
@@ -28,10 +30,10 @@ import terminal (Event, HostSys, Mux, TermWakeCtlSys, TermWakeSys, WakeChannel, 
 import tui (Action as TuiAction, RunConfig, Runtime, VList, run as tui_run)
 import ui.tokens (Theme as TokenTheme)
 
-pub const VERSION : str = "0.0.6"
+pub const VERSION : str = "0.0.7"
 
 const USAGE : str = """
-  pdiff — terminal diff viewer (v0.0.6)
+  pdiff — terminal diff viewer (v0.0.7)
 
   usage:
     pdiff [OPTIONS]                   diff working tree (or read piped diff on stdin)
@@ -43,18 +45,21 @@ const USAGE : str = """
     pdiff [OPTIONS] -                 read a unified or git patch from stdin
     pdiff [OPTIONS] <fileA> <fileB>   diff two local files directly
     pdiff --list-themes               list built-in color themes
+    pdiff --completions <shell>       print shell completions (zsh, bash, fish)
     pdiff -h | --help                 print this help
     pdiff -V | --version              print version
 
   options:
     -T, --theme <name|path> color theme (built-in, `auto`, or VS Code JSON/JSONC path)
     --list-themes           list available built-in themes and exit
+    --completions <shell>   print shell completion script (zsh, bash, fish) and exit
     -s, --split             start in side-by-side split view
     -u, --unified           start in unified diff view (default)
     -w, --wrap              enable soft line wrapping
     -W, --watch             live-reload working tree / git diffs on file changes
     -b, --ignore-space      ignore all whitespace changes
     --minimal               use minimal diff algorithm
+    --git-cli               force git CLI diff backend (also used automatically for reftable/unsupported repos)
 
   environment:
     PDIFF_THEME             default theme name or VS Code JSON/JSONC path when --theme is unset
@@ -93,6 +98,7 @@ pub record CliOptions
   pub view_mode  : ViewMode = .Unified
   pub wrap_lines : bool = false
   pub watch      : bool = false
+  pub git_cli    : bool = false
   pub diff_opts  : DiffOpts = DiffOpts {}
   pub theme_arg  : str = ""
   deriving Eq, Show
@@ -102,24 +108,28 @@ pub data CliCmd
   = Help
   | Version
   | ListThemes
+  | Completions { shell : str }
   | Run { target : DiffTarget, options : CliOptions }
   | BadArgs { message : str }
   deriving Eq, Show
 
 --- Mutable state carried through the `tui.run` event loop.
 pub record ShellState
-  pub cwd        : str
-  pub app        : AppState
-  pub mux        : Mux = Mux.None
-  pub auto_theme : bool = false
-  pub keys       : KeyBuffer = KeyBuffer {}
-  pub vlist      : VList = VList.new(64)
+  pub cwd         : str
+  pub app         : AppState
+  pub mux         : Mux = Mux.None
+  pub auto_theme  : bool = false
+  pub use_git_cli : bool = false
+  pub cli_target  : DiffTarget = .WorkingTree
+  pub keys        : KeyBuffer = KeyBuffer {}
+  pub vlist       : VList = VList.new(64)
 
 --- Parses command-line arguments (excluding `argv[0]`) into a `CliCmd`.
 pub def parse_args(args : Vec str) -> CliCmd =
   let view_mode = ViewMode.Unified
   let wrap_lines = false
   let watch = false
+  let git_cli = false
   let space = SpaceMode.Exact
   let algo = AlgoMode.Standard
   let theme_arg = ""
@@ -137,6 +147,15 @@ pub def parse_args(args : Vec str) -> CliCmd =
       if a == "-h" or a == "--help" then return .Help
       if a == "-V" or a == "--version" then return .Version
       if a == "--list-themes" then return .ListThemes
+      if a == "--completions" then
+        if i + 1 >= args.len() then
+          return .BadArgs { message = "--completions requires a shell name (zsh, bash, or fish)" }
+        return .Completions { shell = args[i + 1].clone() }
+      if a.starts_with("--completions=") then
+        let val = a[14..a.len()]
+        if val.is_empty() then
+          return .BadArgs { message = "--completions= requires a shell name (zsh, bash, or fish)" }
+        return .Completions { shell = val.clone() }
       if a == "--staged" or a == "--cached" then
         staged = true
         i += 1
@@ -165,6 +184,10 @@ pub def parse_args(args : Vec str) -> CliCmd =
         algo = .Minimal
         i += 1
         continue
+      if a == "--git-cli" then
+        git_cli = true
+        i += 1
+        continue
       if a == "--theme" or a == "-T" then
         if i + 1 >= args.len() then
           return .BadArgs { message = "${a} requires a theme name or path (run `pdiff --list-themes`)" }
@@ -186,7 +209,7 @@ pub def parse_args(args : Vec str) -> CliCmd =
         return .BadArgs { message = "unknown option: ${a} (run `pdiff --help` for usage)" }
     positionals.push(a.clone())
     i += 1
-  let options = CliOptions { view_mode, wrap_lines, watch, diff_opts = DiffOpts { space, algo }, theme_arg }
+  let options = CliOptions { view_mode, wrap_lines, watch, git_cli, diff_opts = DiffOpts { space, algo }, theme_arg }
   if staged then
     if not positionals.is_empty() then
       return .BadArgs { message = "unexpected argument after --staged: ${positionals[0]} (run `pdiff --help` for usage)" }
@@ -445,7 +468,22 @@ def load_file_into_state(mut sh : ShellState, idx : u64)
       sh.app.status_msg = msg
 
 def reload_session_with_msg(mut sh : ShellState, ok_msg : str)
-  needs Fs =
+  needs Fs, Process =
+  if sh.use_git_cli then
+    case try fallback_git_diff(sh.cwd, sh.cli_target, sh.app.diff_opts) of
+      .Ok(parsed) ->
+        let cur_theme = sh.app.theme.clone()
+        let cur_view = sh.app.view_mode
+        let cur_wrap = sh.app.wrap_lines
+        let next_app = AppState.from_patch(move parsed.session, move parsed.diffs)
+        set_theme(mut next_app, move cur_theme)
+        next_app.view_mode = cur_view
+        next_app.wrap_lines = cur_wrap
+        next_app.status_msg = ok_msg.clone()
+        sh.app = move next_app
+      .Err(err) ->
+        sh.app.status_msg = "Reload failed: ${err.describe()}"
+    return
   case try load_session(sh.cwd, sh.app.session.target) of
     .Ok(new_session) ->
       let next_eff = apply_session(mut sh.app, move new_session)
@@ -567,13 +605,35 @@ def run_tui_loop(
           else TuiAction.None,
   )
 
-def run_patch_parsed(move parsed : ParsedPatch, options : CliOptions, move theme : Theme, auto_theme : bool, cwd : str) -> u8
+def is_git_target(target : DiffTarget) -> bool =
+  case target of
+    .WorkingTree | .Staged | .Commit { .. } | .Range { .. } | .MergeBase { .. } -> true
+    .FilePair { .. } | .PatchFile { .. } | .PatchStdin -> false
+
+def should_try_git_fallback(err : SourceError) -> bool =
+  case err of
+    SourceError.Git { .. } | SourceError.BadRevision { .. } -> true
+    SourceError.NotAGitRepo { .. } | SourceError.Io { .. }  -> false
+
+def run_patch_parsed(
+  move parsed : ParsedPatch,
+  options : CliOptions,
+  move theme : Theme,
+  auto_theme : bool,
+  cwd : str,
+  status_msg : str,
+  use_git_cli : bool,
+  cli_target : DiffTarget,
+) -> u8
   needs Fs, Env, Stdio, Process, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
   let app = AppState.from_patch(move parsed.session, move parsed.diffs)
+  app.diff_opts = options.diff_opts
   if theme.name != app.theme.name or theme.bg != app.theme.bg then
     set_theme(mut app, move theme)
     app.status_msg = ""
-  let sh = ShellState { cwd = cwd.clone(), app, auto_theme }
+  if not status_msg.is_empty() then
+    app.status_msg = status_msg.clone()
+  let sh = ShellState { cwd = cwd.clone(), app, auto_theme, use_git_cli, cli_target = cli_target.clone() }
   launch_tui(mut sh, options, false)
 
 def run_cli(args : Vec str) -> u8
@@ -582,6 +642,12 @@ def run_cli(args : Vec str) -> u8
     .Help       -> write_stdout(USAGE)
     .Version    -> write_stdout("pdiff ${VERSION}\n")
     .ListThemes -> write_stdout(format_themes_list())
+    .Completions { shell } ->
+      case generate_completions(shell) of
+        .Some(script) -> write_stdout(script)
+        .None ->
+          Stdio.eprintln("pdiff: unsupported shell '${shell}' for --completions (expected: zsh, bash, or fish)")
+          2
     .BadArgs { message } ->
       Stdio.eprintln("pdiff: ${message}")
       2
@@ -595,6 +661,9 @@ def run_cli(args : Vec str) -> u8
       -- Explicit stdin patch (`pdiff -`) or auto-detected piped stdin (`git diff | pdiff`).
       if target is .PatchStdin then
         let raw = read_all_stdin()
+        if raw.is_empty() then
+          Stdio.eprintln("pdiff: no differences.")
+          return 0
         let parsed = parse_patch("stdin", raw.view_of())
         let count = parsed.session.files.len()
         if not Stdio.is_tty(1) then
@@ -603,18 +672,21 @@ def run_cli(args : Vec str) -> u8
         if not Stdio.is_tty(0) and not try_reopen_stdin_tty() then
           Stdio.eprintln("pdiff: parsed ${count} file(s) from stdin, but could not open /dev/tty for interactive input.")
           return 0
-        return run_patch_parsed(move parsed, options, move resolved_theme, auto_theme, cwd)
+        return run_patch_parsed(move parsed, options, move resolved_theme, auto_theme, cwd, "", false, .PatchStdin)
       if target is .WorkingTree and not Stdio.is_tty(0) then
         let raw = read_all_stdin()
         if raw.is_empty() then
-          Stdio.eprintln("pdiff: requires an interactive terminal (TTY) to launch the TUI.")
+          if Stdio.is_tty(1) then
+            Stdio.eprintln("pdiff: no differences.")
+          else
+            Stdio.eprintln("pdiff: requires an interactive terminal (TTY) to launch the TUI.")
           return 0
         let parsed = parse_patch("stdin", raw.view_of())
         let count = parsed.session.files.len()
         if not Stdio.is_tty(1) or not try_reopen_stdin_tty() then
           Stdio.eprintln("pdiff: parsed ${count} file(s) from stdin, but an interactive terminal (TTY) is required for the TUI.")
           return 0
-        return run_patch_parsed(move parsed, options, move resolved_theme, auto_theme, cwd)
+        return run_patch_parsed(move parsed, options, move resolved_theme, auto_theme, cwd, "", false, .PatchStdin)
       if not Stdio.is_tty(0) or not Stdio.is_tty(1) then
         Stdio.eprintln("pdiff: requires an interactive terminal (TTY) to launch the TUI.")
         return 0
@@ -622,12 +694,30 @@ def run_cli(args : Vec str) -> u8
       case target of
         .PatchFile { path } ->
           case try load_patch_file(path) of
-            .Ok(parsed) -> return run_patch_parsed(move parsed, options, move resolved_theme, auto_theme, cwd)
+            .Ok(parsed) ->
+              return run_patch_parsed(move parsed, options, move resolved_theme, auto_theme, cwd, "", false, target)
             .Err(err) ->
               Stdio.eprintln("pdiff: ${err.describe()}")
               return 1
         _ -> ()
-      -- Git / FilePair session (with fallback to patch file if a single regular file arg wasn't a git rev).
+      -- Explicit `--git-cli` backend for Git targets.
+      if options.git_cli and is_git_target(target) then
+        case try fallback_git_diff(cwd, target, options.diff_opts) of
+          .Ok(parsed) ->
+            return run_patch_parsed(
+              move parsed,
+              options,
+              move resolved_theme,
+              auto_theme,
+              cwd,
+              "Loaded via git CLI",
+              true,
+              target,
+            )
+          .Err(gerr) ->
+            Stdio.eprintln("pdiff: ${gerr.describe()}")
+            return 1
+      -- Git / FilePair session (with patch-file fallback for single file args and transparent git CLI fallback).
       let loaded_session = try load_session(cwd, target)
       let session = case move loaded_session of
         .Ok(s) -> move s
@@ -636,11 +726,35 @@ def run_cli(args : Vec str) -> u8
             .Commit { rev } ->
               if is_regular_file(rev) then
                 case try load_patch_file(rev) of
-                  .Ok(parsed) -> return run_patch_parsed(move parsed, options, move resolved_theme, auto_theme, cwd)
+                  .Ok(parsed) ->
+                    return run_patch_parsed(
+                      move parsed,
+                      options,
+                      move resolved_theme,
+                      auto_theme,
+                      cwd,
+                      "",
+                      false,
+                      .PatchFile { path = rev.clone() },
+                    )
                   .Err(perr) ->
                     Stdio.eprintln("pdiff: ${perr.describe()}")
                     return 1
             _ -> ()
+          if is_git_target(target) and should_try_git_fallback(err) then
+            case try fallback_git_diff(cwd, target, options.diff_opts) of
+              .Ok(parsed) ->
+                return run_patch_parsed(
+                  move parsed,
+                  options,
+                  move resolved_theme,
+                  auto_theme,
+                  cwd,
+                  "Loaded via git fallback",
+                  true,
+                  target,
+                )
+              .Err(_) -> ()
           Stdio.eprintln("pdiff: ${err.describe()}")
           return 1
       let has_files = not session.files.is_empty()

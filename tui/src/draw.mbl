@@ -62,7 +62,7 @@ pub def sync_vlist(mut vl : VList, row_count : u64) =
     let _ = vl.push(1i64)
     i += 1
 
---- Renders the full `pdiff` v0.0.6 interface using a retained `tui.VList` for virtualized scrolling.
+--- Renders the full `pdiff` v0.0.7 interface using a retained `tui.VList` for virtualized scrolling.
 pub def draw_with_vlist(mut s : AppState, mut vl : VList, chord : KeyBuffer, mut v : View UiMsg) =
   let term_cols = v.width().to_u64()
   let term_rows = v.height().to_u64()
@@ -108,7 +108,7 @@ def draw_header(s : AppState, th : Theme, term_cols : u64, mut v : View UiMsg) =
   ) \(mut v) ->
     v.rich(TextOptions { foreground = fg, background = header_bg }) \(mut v) ->
       v.span("pdiff", Style { foreground = accent, bold = true })
-      v.span(" v0.0.6", Style { foreground = muted })
+      v.span(" v0.0.7", Style { foreground = muted })
     if term_cols >= 60 and s.session.title.len() > 0 then
       let safe_title = sanitize_single_line(s.session.title)
       let shown_title = fit(safe_title, 24, .Right)
@@ -154,7 +154,19 @@ def draw_sidebar(s : AppState, th : Theme, width : u16, vp_rows : u64, mut v : V
   let vis_n = s.tree.visible_len()
   -- Sidebar occupies `body` (`vp_rows + 1` total rows): 1 header row + `vp_rows` list rows.
   let list_rows : u64 = if vp_rows > 0 then vp_rows else 1
-  let (win_start, win_end) = sidebar_window(vis_n, s.tree_cursor, list_rows)
+  let win_start : u64 =
+    if vis_n <= list_rows then 0
+    else
+      let max_start = vis_n - list_rows
+      let base = if s.tree_scroll > max_start then max_start else s.tree_scroll
+      if s.tree_cursor < base then s.tree_cursor
+      else if s.tree_cursor >= base + list_rows then s.tree_cursor - list_rows + 1
+      else base
+  let win_end : u64 = if win_start + list_rows < vis_n then win_start + list_rows else vis_n
+  let scroll_hint = if win_start > 0 and win_end < vis_n then " ↑↓"
+  else if win_start > 0 then " ↑"
+  else if win_end < vis_n then " ↓"
+  else ""
   let w_u64 = width.to_u64()
   v.col_keyed(
     "sidebar",
@@ -171,7 +183,7 @@ def draw_sidebar(s : AppState, th : Theme, width : u16, vp_rows : u64, mut v : V
       background = surface_alt,
       padding = Insets.x(1),
     ) \(mut v) ->
-      v.text("FILES (${file_n})", foreground = title_fg, bold = true)
+      v.text("FILES (${file_n})${scroll_hint}", foreground = title_fg, bold = true)
       v.spacer(.Fill, .fixed(1))
       if w_u64 >= 26 and file_n > 0 then
         v.rich(TextOptions { foreground = muted, background = surface_alt }) \(mut v) ->

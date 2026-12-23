@@ -29,7 +29,7 @@ pub fn sync_vlist(mut vl: tui.VList, row_count: u64) {
     }
 }
 
-/// Renders the full `pdiff` v0.0.6 interface using a retained `tui.VList` for virtualized scrolling.
+/// Renders the full `pdiff` v0.0.7 interface using a retained `tui.VList` for virtualized scrolling.
 pub fn draw_with_vlist(mut s: pdiff_core.state.AppState, mut vl: tui.VList, chord: pdiff_tui.keys.KeyBuffer, mut v: tui.View<UiMsg>) {
     let term_cols = v.width().to_u64()
     let term_rows = v.height().to_u64()
@@ -74,7 +74,7 @@ priv fn draw_header(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme
     v.row_keyed("header", width: .Fill, height: .fixed(1), background: header_bg, padding: tui.Insets.x(1), gap: 1) { mut v =>
         v.rich(tui.TextOptions { foreground: fg, background: header_bg }, { mut v =>
             v.span("pdiff", tui.Style { foreground: accent, bold: true })
-            v.span(" v0.0.6", tui.Style { foreground: muted })
+            v.span(" v0.0.7", tui.Style { foreground: muted })
         })
         if term_cols >= 60 && s.session.title.len() > 0 {
             let safe_title = sanitize_single_line(s.session.title)
@@ -131,12 +131,20 @@ priv fn draw_sidebar(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Them
     let file_n = s.session.files.len()
     let vis_n = s.tree.visible_len()
     let list_rows: u64 = if vp_rows > 0 { vp_rows } else { 1 }
-    let (win_start, win_end) = sidebar_window(vis_n, s.tree_cursor, list_rows)
+    let win_start: u64 = {
+        if vis_n <= list_rows { 0 } else {
+            let max_start = vis_n - list_rows
+            let base = if s.tree_scroll > max_start { max_start } else { s.tree_scroll }
+            if s.tree_cursor < base { s.tree_cursor } else if s.tree_cursor >= base + list_rows { s.tree_cursor - list_rows + 1 } else { base }
+        }
+    }
+    let win_end: u64 = if win_start + list_rows < vis_n { win_start + list_rows } else { vis_n }
+    let scroll_hint = if win_start > 0 && win_end < vis_n { " ↑↓" } else if win_start > 0 { " ↑" } else if win_end < vis_n { " ↓" } else { "" }
     let w_u64 = width.to_u64()
     v.col_keyed("sidebar", width: .fixed(width), height: .Fill, background: surface, clip: true) { mut v =>
         let title_fg = if s.focus == .Sidebar { accent } else { muted }
         v.row_keyed("sidebar_hdr", width: .Fill, height: .fixed(1), background: surface_alt, padding: tui.Insets.x(1)) { mut v =>
-            v.text("FILES (${file_n})", foreground: title_fg, bold: true)
+            v.text("FILES (${file_n})${scroll_hint}", foreground: title_fg, bold: true)
             v.spacer(.Fill, .fixed(1))
             if w_u64 >= 26 && file_n > 0 {
                 v.rich(tui.TextOptions { foreground: muted, background: surface_alt }, { mut v =>

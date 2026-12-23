@@ -1,10 +1,26 @@
---- Git index hunk staging/unstaging and worktree merge-conflict resolution I/O for `pdiff_tui`.
+--- Git index hunk staging/unstaging, worktree merge-conflict resolution, and CLI diff fallback for `pdiff_tui`.
 module pdiff_tui.git_ops
 
-import pdiff_core.model (ConflictChoice, DiffSession)
+import pdiff_core.model (AlgoMode, ConflictChoice, DiffOpts, DiffSession, DiffTarget, ParsedPatch, SpaceMode)
+import pdiff_core.patch (parse_patch)
 import pdiff_core.review (resolve_conflict_block)
 import pdiff_core.source (SourceError, read_worktree_text, worktree_file_path)
-import std.sys (Command, Exit, Fs, IoError, PipeChild, Process, Stream, spawn_stdin, write_text)
+
+import std.sys (
+  BytesOutput,
+  Command,
+  Exit,
+  Fs,
+  IoError,
+  PipeChild,
+  Process,
+  Stream,
+  run_bytes,
+  spawn_stdin,
+  write_text,
+)
+
+import std.text (from_utf8_lossy)
 
 --- Failure executing a Git staging/unstaging or conflict resolution operation.
 pub data GitOpError
@@ -101,3 +117,105 @@ pub def resolve_conflict_file(
     IoError { kind, path = p } ->
       fail GitOpError.Failed { message = "failed writing ${p}: ${kind.message()}" }
   "Resolved conflict #${block_idx + 1} (${choice_label(choice)})"
+
+def reject_flag_ref(rev : str) -> ()
+  fails GitOpError =
+  if rev.is_empty() or rev.starts_with("-") then
+    fail GitOpError.Failed { message = "invalid git revision: ${rev}" }
+
+def push_diff_opts(mut args : Vec str, opts : DiffOpts) =
+  args.push("--no-color")
+  args.push("-M")
+  if opts.space == SpaceMode.IgnoreAll then args.push("-w")
+  if opts.algo == AlgoMode.Minimal then args.push("--minimal")
+
+def run_git_bytes(cwd : str, move args : Vec str) -> BytesOutput
+  needs Process
+  fails GitOpError =
+  let cmd = Command {
+    program = "git",
+    args,
+    cwd = cwd.clone(),
+    stdout = Stream.Capture,
+    stderr = Stream.Capture,
+    timeout_ns = 30_000_000_000u64,
+  }
+  let out =
+    try run_bytes(cmd, 0)?
+    catch
+      IoError { kind, path } ->
+        fail GitOpError.Failed { message = "git CLI failed (${path}): ${kind.message()}" }
+  if out.timed_out then
+    fail GitOpError.Failed { message = "git CLI diff timed out" }
+  if out.truncated then
+    fail GitOpError.Failed { message = "git CLI diff output exceeded capture limit" }
+  out
+
+def git_exit_ok(status : Exit) -> bool =
+  status == Exit.Code { code = 0 } or status == Exit.Code { code = 1 }
+
+def git_stderr_msg(out : BytesOutput, fallback : str) -> str =
+  let detail = from_utf8_lossy(out.stderr).trim()
+  if detail.is_empty() then fallback.clone() else detail
+
+--- Falls back to the host `git` CLI (`git -C <cwd> diff`/`show --no-color -M`) for unsupported
+--- repo extensions (`reftable`, `multi-pack-index`, split-index, sparse-checkout) or `--git-cli`.
+pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> ParsedPatch
+  needs Process
+  fails GitOpError =
+  case target of
+    .WorkingTree ->
+      let args : Vec str = ["-C", cwd.clone(), "diff"]
+      push_diff_opts(mut args, opts)
+      args.push("HEAD")
+      let out = run_git_bytes(cwd, move args)?
+      if git_exit_ok(out.status) then
+        return parse_patch("Working tree", out.stdout)
+      -- Fall back to `git diff` without `HEAD` for unborn repositories.
+      let unborn_args : Vec str = ["-C", cwd.clone(), "diff"]
+      push_diff_opts(mut unborn_args, opts)
+      let unborn_out = run_git_bytes(cwd, move unborn_args)?
+      if git_exit_ok(unborn_out.status) then
+        return parse_patch("Working tree", unborn_out.stdout)
+      fail GitOpError.Failed { message = "git diff: ${git_stderr_msg(unborn_out, "failed to diff working tree")}" }
+    .Staged ->
+      let args : Vec str = ["-C", cwd.clone(), "diff"]
+      push_diff_opts(mut args, opts)
+      args.push("--cached")
+      let out = run_git_bytes(cwd, move args)?
+      if not git_exit_ok(out.status) then
+        fail GitOpError.Failed { message = "git diff --cached: ${git_stderr_msg(out, "failed to diff staged changes")}" }
+      parse_patch("Staged changes", out.stdout)
+    .Commit { rev } ->
+      reject_flag_ref(rev)?
+      let args : Vec str = ["-C", cwd.clone(), "show", "--format=", "--root"]
+      push_diff_opts(mut args, opts)
+      args.push(rev.clone())
+      let out = run_git_bytes(cwd, move args)?
+      if not git_exit_ok(out.status) then
+        fail GitOpError.Failed { message = "git show: ${git_stderr_msg(out, "failed to show commit ${rev}")}" }
+      parse_patch(rev, out.stdout)
+    .Range { from, to } ->
+      reject_flag_ref(from)?
+      reject_flag_ref(to)?
+      let spec = "${from}..${to}"
+      let args : Vec str = ["-C", cwd.clone(), "diff"]
+      push_diff_opts(mut args, opts)
+      args.push(spec.clone())
+      let out = run_git_bytes(cwd, move args)?
+      if not git_exit_ok(out.status) then
+        fail GitOpError.Failed { message = "git diff: ${git_stderr_msg(out, "failed to diff ${spec}")}" }
+      parse_patch(spec, out.stdout)
+    .MergeBase { from, to } ->
+      reject_flag_ref(from)?
+      reject_flag_ref(to)?
+      let spec = "${from}...${to}"
+      let args : Vec str = ["-C", cwd.clone(), "diff"]
+      push_diff_opts(mut args, opts)
+      args.push(spec.clone())
+      let out = run_git_bytes(cwd, move args)?
+      if not git_exit_ok(out.status) then
+        fail GitOpError.Failed { message = "git diff: ${git_stderr_msg(out, "failed to diff ${spec}")}" }
+      parse_patch(spec, out.stdout)
+    .FilePair { .. } | .PatchFile { .. } | .PatchStdin ->
+      fail GitOpError.Failed { message = "git CLI fallback only supports Git diff targets" }
