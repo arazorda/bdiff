@@ -12,6 +12,11 @@ pub data UiMsg
   | PickFile { idx : u64 }
   | RunCmd { action : Action }
   | ExpandGap { gap_idx : u64 }
+  | WheelDiff { dx : f32, dy : f32, precise : bool }
+  | WheelSidebar { dy : f32, precise : bool }
+  | ZoomIn
+  | ZoomOut
+  | ZoomReset
   | CloseModal
   | Quit
   deriving Eq, Show
@@ -26,6 +31,7 @@ pub def rgba_to_ui(c : u32) -> Color =
 pub def register_keys(s : AppState, mut v : View UiMsg) =
   let none = Mods {}
   let cmd = Mods { cmd = true }
+  let cmd_shift = Mods { cmd = true, shift = true }
   case s.overlay of
     .None ->
       bind_char(mut v, 'j', none, .Act { action = .ScrollBy { delta = 1 } })
@@ -78,6 +84,12 @@ pub def register_keys(s : AppState, mut v : View UiMsg) =
       bind_char(mut v, 'k', cmd, .Act { action = .OpenCommandPalette })
       bind_char(mut v, '/', none, .Act { action = .OpenSearch })
       bind_char(mut v, 'f', cmd, .Act { action = .OpenSearch })
+      bind_char(mut v, '=', cmd, .ZoomIn)
+      bind_char(mut v, '+', cmd, .ZoomIn)
+      bind_char(mut v, '=', cmd_shift, .ZoomIn)
+      bind_char(mut v, '+', cmd_shift, .ZoomIn)
+      bind_char(mut v, '-', cmd, .ZoomOut)
+      bind_char(mut v, '0', cmd, .ZoomReset)
       bind_char(mut v, 'q', none, .Quit)
       bind_char(mut v, 'w', cmd, .Quit)
       bind_char(mut v, 'q', cmd, .Quit)

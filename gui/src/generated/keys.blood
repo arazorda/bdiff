@@ -9,6 +9,11 @@ pub enum UiMsg {
     PickFile { idx: u64 }
     RunCmd { action: pdiff_core.state.Action }
     ExpandGap { gap_idx: u64 }
+    WheelDiff { dx: f32, dy: f32, precise: bool }
+    WheelSidebar { dy: f32, precise: bool }
+    ZoomIn
+    ZoomOut
+    ZoomReset
     CloseModal
     Quit
 }
@@ -23,6 +28,7 @@ pub fn rgba_to_ui(c: u32) -> ui.Color {
 pub fn register_keys(s: pdiff_core.state.AppState, mut v: ui.View<UiMsg>) {
     let none = ui.Mods {}
     let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
     match s.overlay {
         .None => {
             bind_char(mut v, 'j', none, .Act { action: .ScrollBy { delta: 1 } })
@@ -76,6 +82,12 @@ pub fn register_keys(s: pdiff_core.state.AppState, mut v: ui.View<UiMsg>) {
             bind_char(mut v, 'k', cmd, .Act { action: .OpenCommandPalette })
             bind_char(mut v, '/', none, .Act { action: .OpenSearch })
             bind_char(mut v, 'f', cmd, .Act { action: .OpenSearch })
+            bind_char(mut v, '=', cmd, .ZoomIn)
+            bind_char(mut v, '+', cmd, .ZoomIn)
+            bind_char(mut v, '=', cmd_shift, .ZoomIn)
+            bind_char(mut v, '+', cmd_shift, .ZoomIn)
+            bind_char(mut v, '-', cmd, .ZoomOut)
+            bind_char(mut v, '0', cmd, .ZoomReset)
             bind_char(mut v, 'q', none, .Quit)
             bind_char(mut v, 'w', cmd, .Quit)
             bind_char(mut v, 'q', cmd, .Quit)
