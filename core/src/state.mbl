@@ -5,10 +5,12 @@ import pdiff_core.diff_view (EXPAND_STEP, expand_all_gaps, expand_gap)
 import pdiff_core.highlight (Theme, highlight_file_diff)
 
 import pdiff_core.model (
-  AlgoMode, CommandId, CommandSpec, DiffOpts, DiffSession, FileSummary, FuzzyHit, HunkAnchor,
-  LoadedFileDiff, OverlayMode, SearchMatch, SpaceMode, ViewMode,
+  AlgoMode, CommandId, CommandSpec, ConflictChoice, DiffOpts, DiffSession, FileStatus,
+  FileSummary, FuzzyHit, HunkAnchor, LoadedFileDiff, OverlayMode, ReviewNote, SearchMatch,
+  SpaceMode, ViewMode,
 )
 
+import pdiff_core.review (build_hunk_patch, format_notes_markdown)
 import pdiff_core.search (search_diff)
 import pdiff_core.theme (next_builtin_theme)
 import pdiff_core.tree (FileTree, fuzzy_filter_commands, fuzzy_filter_files)
@@ -69,6 +71,14 @@ pub data Action
   | SetDiffOpts { opts : DiffOpts }
   | CycleTheme
   | SetThemeByName { idx : u64 }
+  | ToggleViewed
+  | NextUnviewedFile
+  | ClearAllViewed
+  | OpenNoteEditor
+  | ExportNotesMarkdown
+  | StageCurrentHunk
+  | UnstageCurrentHunk
+  | ResolveActiveConflict { choice : ConflictChoice }
   | SetWatching { on : bool }
   | WatchReload
   | SetViewport { rows : u64, cols : u64 }
@@ -81,6 +91,8 @@ pub data Effect
   = None
   | LoadFile { idx : u64 }
   | CopyText { text : str, label : str }
+  | GitApplyPatch { repo_root : str, patch : str, cached : bool, reverse : bool, label : str }
+  | ResolveConflict { file_idx : u64, block_idx : u64, choice : ConflictChoice }
   | Reload
   | Quit
   deriving Eq, Show
@@ -114,6 +126,8 @@ pub record AppState
   pub search_query : str = ""
   pub search_matches : Vec SearchMatch = []
   pub active_match : Option u64 = .None
+  pub notes : Vec ReviewNote = []
+  pub note_target_row : u64 = 0
   cache : Vec (Option LoadedFileDiff) = []
 
 --- Built-in command palette catalog.
@@ -129,6 +143,16 @@ pub def default_commands() -> Vec CommandSpec =
     CommandSpec { id = .ThemePierreLight, title = "Theme: Pierre Light", shortcut = "", category = "Theme" },
     CommandSpec { id = .ThemeGithubDark, title = "Theme: GitHub Dark", shortcut = "", category = "Theme" },
     CommandSpec { id = .ThemeCatppuccinMocha, title = "Theme: Catppuccin Mocha", shortcut = "", category = "Theme" },
+    CommandSpec { id = .ToggleViewed, title = "Toggle file viewed", shortcut = "v", category = "Review" },
+    CommandSpec { id = .NextUnviewedFile, title = "Next unviewed file", shortcut = "]v", category = "Review" },
+    CommandSpec { id = .ClearAllViewed, title = "Clear all viewed marks", shortcut = "", category = "Review" },
+    CommandSpec { id = .AddNote, title = "Add or edit review note", shortcut = "c", category = "Review" },
+    CommandSpec { id = .ExportNotesMarkdown, title = "Export review notes (Markdown)", shortcut = "M", category = "Review" },
+    CommandSpec { id = .StageHunk, title = "Stage current hunk", shortcut = "a", category = "Git" },
+    CommandSpec { id = .UnstageHunk, title = "Unstage current hunk", shortcut = "x", category = "Git" },
+    CommandSpec { id = .AcceptOurs, title = "Conflict: accept ours", shortcut = "1", category = "Conflict" },
+    CommandSpec { id = .AcceptTheirs, title = "Conflict: accept theirs", shortcut = "2", category = "Conflict" },
+    CommandSpec { id = .AcceptBoth, title = "Conflict: accept both", shortcut = "3", category = "Conflict" },
     CommandSpec { id = .ExpandAllContext, title = "Expand all hidden context", shortcut = "E", category = "Diff" },
     CommandSpec { id = .CollapseAllDirs, title = "Collapse all folders", shortcut = "", category = "Tree" },
     CommandSpec { id = .ExpandAllDirs, title = "Expand all folders", shortcut = "", category = "Tree" },
@@ -179,14 +203,16 @@ pub def AppState.from_patch(move session : DiffSession, move preloaded : Vec Loa
 pub def apply_session(mut s : AppState, move session : DiffSession) -> Effect =
   let prev_path = current_path(s)
   let prev_scroll_y = s.scroll_y
+  let viewed_paths = collect_viewed_paths(s.session.files)
   let next_idx = find_path_index(session.files, prev_path)
   let same_file =
     case prev_path of
       .Some(p) -> next_idx < session.files.len() and session.files[next_idx].path == p
       .None    -> false
   s.cache = empty_cache(session.files.len())
-  s.tree = FileTree.build(session.files)
   s.session = move session
+  restore_viewed_paths(mut s.session.files, viewed_paths)
+  s.tree = FileTree.build(s.session.files)
   s.active_diff = .None
   if same_file then
     s.scroll_y = prev_scroll_y
@@ -474,6 +500,20 @@ pub def update(mut s : AppState, action : Action) -> Effect =
           _ -> Theme.pierre_dark()
       set_theme(mut s, move chosen)
       .None
+    .ToggleViewed ->
+      toggle_viewed(mut s)
+      .None
+    .NextUnviewedFile -> next_unviewed_file(mut s)
+    .ClearAllViewed ->
+      clear_all_viewed(mut s)
+      .None
+    .OpenNoteEditor ->
+      open_note_editor(mut s)
+      .None
+    .ExportNotesMarkdown -> export_notes_markdown(mut s)
+    .StageCurrentHunk -> stage_or_unstage_hunk(mut s, false)
+    .UnstageCurrentHunk -> stage_or_unstage_hunk(mut s, true)
+    .ResolveActiveConflict { choice } -> resolve_active_conflict(mut s, choice)
     .SetWatching { on } ->
       s.watching = on
       .None
@@ -552,6 +592,47 @@ pub def selected_summary(s : AppState) -> Option FileSummary =
 --- True when the diff for file index `idx` is already present in the in-memory cache.
 pub def is_file_cached(s : AppState, idx : u64) -> bool =
   idx < s.cache.len() and (s.cache[idx] is .Some(_))
+
+--- Number of files currently marked as viewed in `s.session.files`.
+pub def viewed_count(s : AppState) -> u64 =
+  let count : u64 = 0
+  for f in s.session.files
+    if f.viewed then count += 1
+  count
+
+--- Number of review notes attached to `path`.
+pub def notes_count_for_file(s : AppState, path : str) -> u64 =
+  let count : u64 = 0
+  for n in s.notes
+    if n.file_path == path then count += 1
+  count
+
+--- Returns the review note attached to `(path, row_idx)`, if any.
+pub def note_at_row(s : AppState, path : str, row_idx : u64) -> Option ReviewNote =
+  for n in s.notes
+    if n.file_path == path and n.row_idx == row_idx then return .Some(n.clone())
+  .None
+
+--- Returns the `block_idx` of the conflict block enclosing or nearest to `s.scroll_y`, if any.
+pub def active_conflict_block(s : AppState) -> Option u64 =
+  case s.active_diff of
+    .None -> .None
+    .Some(d) ->
+      if d.conflicts.is_empty() then return .None
+      let cur_row = current_unified_row(s, d) ?? 0
+      for b in d.conflicts
+        if cur_row >= b.start_row and cur_row <= b.end_row then
+          return .Some(b.block_idx)
+      let best_idx = d.conflicts[0].block_idx
+      let best_dist = abs_diff(d.conflicts[0].start_row, cur_row)
+      let i : u64 = 1
+      while i < d.conflicts.len()
+        let dist = abs_diff(d.conflicts[i].start_row, cur_row)
+        if dist < best_dist then
+          best_dist = dist
+          best_idx = d.conflicts[i].block_idx
+        i += 1
+      .Some(best_idx)
 
 def hunk_row_idx(h : HunkAnchor, mode : ViewMode) -> u64 =
   case mode of
@@ -971,7 +1052,10 @@ def overlay_move(mut s : AppState, down : bool) =
 
 def overlay_confirm(mut s : AppState) -> Effect =
   case s.overlay of
-    .None | .NoteEditor -> .None
+    .None -> .None
+    .NoteEditor ->
+      save_note_from_overlay(mut s)
+      .None
     .Search ->
       s.overlay = .None
       s.overlay_query = ""
@@ -1032,16 +1116,16 @@ def run_command(mut s : AppState, id : CommandId) -> Effect =
     .ThemePierreLight -> update(mut s, .SetThemeByName { idx = 1 })
     .ThemeGithubDark -> update(mut s, .SetThemeByName { idx = 2 })
     .ThemeCatppuccinMocha -> update(mut s, .SetThemeByName { idx = 3 })
-    .ToggleViewed -> .None
-    .NextUnviewedFile -> .None
-    .ClearAllViewed -> .None
-    .AddNote -> .None
-    .ExportNotesMarkdown -> .None
-    .StageHunk -> .None
-    .UnstageHunk -> .None
-    .AcceptOurs -> .None
-    .AcceptTheirs -> .None
-    .AcceptBoth -> .None
+    .ToggleViewed -> update(mut s, .ToggleViewed)
+    .NextUnviewedFile -> update(mut s, .NextUnviewedFile)
+    .ClearAllViewed -> update(mut s, .ClearAllViewed)
+    .AddNote -> update(mut s, .OpenNoteEditor)
+    .ExportNotesMarkdown -> update(mut s, .ExportNotesMarkdown)
+    .StageHunk -> update(mut s, .StageCurrentHunk)
+    .UnstageHunk -> update(mut s, .UnstageCurrentHunk)
+    .AcceptOurs -> update(mut s, .ResolveActiveConflict { choice = .Ours })
+    .AcceptTheirs -> update(mut s, .ResolveActiveConflict { choice = .Theirs })
+    .AcceptBoth -> update(mut s, .ResolveActiveConflict { choice = .Both })
     .ExpandAllContext -> update(mut s, .ExpandAllGaps)
     .CollapseAllDirs -> update(mut s, .CollapseAllDirs)
     .ExpandAllDirs -> update(mut s, .ExpandAllDirs)
@@ -1144,3 +1228,182 @@ def copy_current_hunk(mut s : AppState) -> Effect =
     .None ->
       s.status_msg = "No active hunk"
       .None
+
+def collect_viewed_paths(files : Vec FileSummary) -> Vec str =
+  let out : Vec str = []
+  for f in files
+    if f.viewed then out.push(f.path.clone())
+  out
+
+def restore_viewed_paths(mut files : Vec FileSummary, viewed_paths : Vec str) =
+  if viewed_paths.is_empty() then return
+  for f in mut files
+    for vp in viewed_paths
+      if f.path == vp then
+        f.viewed = true
+        break
+
+def toggle_viewed(mut s : AppState) =
+  if s.selected_file >= s.session.files.len() then return
+  let next = not s.session.files[s.selected_file].viewed
+  s.session.files[s.selected_file].viewed = next
+  s.status_msg = if next then "Marked viewed" else "Marked unviewed"
+
+def next_unviewed_file(mut s : AppState) -> Effect =
+  let n = s.session.files.len()
+  if n == 0 then return .None
+  let step : u64 = 1
+  while step <= n
+    let idx = (s.selected_file + step) % n
+    if not s.session.files[idx].viewed then
+      if idx == s.selected_file then
+        s.status_msg = "Only unviewed file"
+        return .None
+      return select_file_at(mut s, idx)
+    step += 1
+  s.status_msg = "All files viewed!"
+  .None
+
+def clear_all_viewed(mut s : AppState) =
+  for f in mut s.session.files
+    f.viewed = false
+  s.status_msg = "Cleared all viewed marks"
+
+def find_note_index(notes : Vec ReviewNote, path : str, row_idx : u64) -> Option u64 =
+  let i : u64 = 0
+  while i < notes.len()
+    if notes[i].file_path == path and notes[i].row_idx == row_idx then return .Some(i)
+    i += 1
+  .None
+
+def open_note_editor(mut s : AppState) =
+  let path = case current_path(s) of
+    .Some(p) -> p
+    .None ->
+      s.status_msg = "No active file"
+      return
+  let target_row_opt : Option u64 =
+    case s.active_diff of
+      .None    -> .None
+      .Some(d) -> current_unified_row(s, d)
+  let target_row = case target_row_opt of
+    .Some(r) -> r
+    .None ->
+      s.status_msg = "No line to annotate"
+      return
+  s.note_target_row = target_row
+  let prefill = case find_note_index(s.notes, path, target_row) of
+    .Some(idx) -> s.notes[idx].body.clone()
+    .None      -> ""
+  s.overlay = .NoteEditor
+  s.overlay_query = prefill
+  s.overlay_cursor = 0
+  s.picker_hits = []
+
+def save_note_from_overlay(mut s : AppState) =
+  let body = s.overlay_query.trim().clone()
+  s.overlay = .None
+  s.overlay_query = ""
+  s.overlay_cursor = 0
+  s.picker_hits = []
+  let path = case current_path(s) of
+    .Some(p) -> p
+    .None    -> return
+  let row_idx = s.note_target_row
+  let existing = find_note_index(s.notes, path, row_idx)
+  if body.is_empty() then
+    case existing of
+      .Some(rm_idx) ->
+        let kept : Vec ReviewNote = Vec.with_capacity @ReviewNote(s.notes.len() - 1)
+        let i : u64 = 0
+        while i < s.notes.len()
+          if i != rm_idx then kept.push(s.notes[i].clone())
+          i += 1
+        s.notes = kept
+        s.status_msg = "Removed note"
+      .None -> ()
+    return
+  case existing of
+    .Some(ex_idx) ->
+      s.notes[ex_idx].body = body
+      s.status_msg = "Saved note"
+    .None ->
+      let (old_line, new_line) : (Option u64, Option u64) =
+        case s.active_diff of
+          .Some(d) ->
+            if row_idx < d.rows.len() then (d.rows[row_idx].old_line, d.rows[row_idx].new_line)
+            else (.None, .None)
+          .None -> (.None, .None)
+      s.notes.push(ReviewNote {
+        file_path = path,
+        old_line,
+        new_line,
+        row_idx,
+        body,
+      })
+      s.status_msg = "Saved note"
+
+def export_notes_markdown(mut s : AppState) -> Effect =
+  let md = format_notes_markdown(s.notes, s.session.title)
+  if md.is_empty() then
+    s.status_msg = "No review notes to export"
+    return .None
+  s.status_msg = "Copied ${s.notes.len()} review notes (Markdown)"
+  .CopyText { text = md, label = "review notes (Markdown)" }
+
+def stage_or_unstage_hunk(mut s : AppState, unstage : bool) -> Effect =
+  if s.is_patch_mode then
+    s.status_msg = "Cannot stage/unstage in patch mode"
+    return .None
+  if not unstage and not (s.session.target is .WorkingTree) then
+    s.status_msg = "Hunk staging requires working tree view"
+    return .None
+  if unstage and not (s.session.target is .Staged) then
+    s.status_msg = "Hunk unstaging requires --staged view"
+    return .None
+  if s.selected_file >= s.session.files.len() then
+    s.status_msg = "No active file"
+    return .None
+  let summary = s.session.files[s.selected_file]
+  if summary.status == FileStatus.Conflicted then
+    s.status_msg = "Resolve merge conflicts first (1/2/3)"
+    return .None
+  let hidx = current_hunk_index(s) ?? 0
+  let patch_opt : Option str =
+    case s.active_diff of
+      .None -> .None
+      .Some(d) ->
+        if d.is_binary then
+          s.status_msg = "Cannot stage/unstage binary file"
+          return .None
+        if not d.conflicts.is_empty() then
+          s.status_msg = "Resolve merge conflicts first (1/2/3)"
+          return .None
+        build_hunk_patch(summary, d, hidx, unstage)
+  case move patch_opt of
+    .None ->
+      s.status_msg = if unstage then "No hunk to unstage" else "No hunk to stage"
+      .None
+    .Some(patch) ->
+      let label = if unstage then "Unstaged hunk ${hidx + 1}" else "Staged hunk ${hidx + 1}"
+      .GitApplyPatch {
+        repo_root = s.session.repo_root.clone(),
+        patch,
+        cached = true,
+        reverse = unstage,
+        label,
+      }
+
+def resolve_active_conflict(mut s : AppState, choice : ConflictChoice) -> Effect =
+  if s.is_patch_mode or not (s.session.target is .WorkingTree) then
+    s.status_msg = "Conflict resolution requires working tree view"
+    return .None
+  if s.selected_file >= s.session.files.len() or s.session.files[s.selected_file].status != FileStatus.Conflicted then
+    s.status_msg = "No merge conflicts in this file"
+    return .None
+  case active_conflict_block(s) of
+    .None ->
+      s.status_msg = "No conflict blocks found"
+      .None
+    .Some(block_idx) ->
+      .ResolveConflict { file_idx = s.selected_file, block_idx, choice }

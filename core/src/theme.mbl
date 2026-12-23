@@ -199,6 +199,12 @@ def apply_vscode_colors(colors_cur : Cursor, mut t : Theme)
       t.search_active_fg = if is_light_color(t.search_active_bg) then 0x1f2328ff else 0x0d1117ff
     else if f.key_eq("editor.findMatchHighlightBackground") then
       t.search_match_bg = blend_over(parsed, t.bg)
+    else if f.key_eq("merge.currentContentBackground") then
+      t.conflict_ours_bg = blend_over(parsed, t.bg)
+    else if f.key_eq("merge.incomingContentBackground") then
+      t.conflict_theirs_bg = blend_over(parsed, t.bg)
+    else if f.key_eq("merge.currentHeaderBackground") then
+      t.conflict_marker_bg = blend_over(parsed, t.bg)
   -- Pass 2: layered overlays that blend over `surface`, `add_bg`, or `del_bg`
   let c2 = colors_cur
   while c2.next_field()? is .Some(f)

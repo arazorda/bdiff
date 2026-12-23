@@ -49,6 +49,13 @@ pub record Theme
   pub status_copied : u32
   pub status_untracked : u32
   pub status_conflict : u32
+  -- Review & merge conflict chrome
+  pub viewed_fg : u32 = 0x567d62ff
+  pub note_bg : u32 = 0x1c2333ff
+  pub note_border : u32 = 0xd29922ff
+  pub conflict_marker_bg : u32 = 0x332114ff
+  pub conflict_ours_bg : u32 = 0x112b38ff
+  pub conflict_theirs_bg : u32 = 0x251a38ff
   -- Syntax token foregrounds (one per `syntax.Tone`)
   pub keyword : u32
   pub string_lit : u32
@@ -107,6 +114,12 @@ pub def Theme.pierre_dark() -> Theme =
     status_copied = 0x56d4ddff,
     status_untracked = 0x79c0ffff,
     status_conflict = 0xf0883eff,
+    viewed_fg = 0x567d62ff,
+    note_bg = 0x1c2333ff,
+    note_border = 0xd29922ff,
+    conflict_marker_bg = 0x332114ff,
+    conflict_ours_bg = 0x112b38ff,
+    conflict_theirs_bg = 0x251a38ff,
     keyword = 0xff7b72ff,
     string_lit = 0xa5d6ffff,
     comment = 0x768390ff,
@@ -164,6 +177,12 @@ pub def Theme.pierre_light() -> Theme =
     status_copied = 0x1b7c83ff,
     status_untracked = 0x0969daff,
     status_conflict = 0xbc4c00ff,
+    viewed_fg = 0x6e8b74ff,
+    note_bg = 0xfff8e6ff,
+    note_border = 0xbf8700ff,
+    conflict_marker_bg = 0xfff1e5ff,
+    conflict_ours_bg = 0xe2f5ffff,
+    conflict_theirs_bg = 0xf3e8ffff,
     keyword = 0xcf222eff,
     string_lit = 0x0a3069ff,
     comment = 0x6e7781ff,
@@ -221,6 +240,12 @@ pub def Theme.github_dark() -> Theme =
     status_copied = 0x56d4ddff,
     status_untracked = 0x58a6ffff,
     status_conflict = 0xdb6d28ff,
+    viewed_fg = 0x4d7358ff,
+    note_bg = 0x1a2230ff,
+    note_border = 0xd29922ff,
+    conflict_marker_bg = 0x362214ff,
+    conflict_ours_bg = 0x102a3aff,
+    conflict_theirs_bg = 0x261b3dff,
     keyword = 0xff7b72ff,
     string_lit = 0xa5d6ffff,
     comment = 0x8b949eff,
@@ -278,6 +303,12 @@ pub def Theme.catppuccin_mocha() -> Theme =
     status_copied = 0x94e2d5ff,
     status_untracked = 0x89dcebff,
     status_conflict = 0xfab387ff,
+    viewed_fg = 0x7a9e82ff,
+    note_bg = 0x26263bff,
+    note_border = 0xf9e2afff,
+    conflict_marker_bg = 0x3b2a26ff,
+    conflict_ours_bg = 0x1c3242ff,
+    conflict_theirs_bg = 0x302344ff,
     keyword = 0xcba6f7ff,
     string_lit = 0xa6e3a1ff,
     comment = 0x6c7086ff,
@@ -411,6 +442,7 @@ pub def highlight_file_diff(mut loaded : LoadedFileDiff, theme : Theme) =
   let scratch : Vec Span = []
   let hunk_style = SpanStyle { fg = theme.hunk_fg, bold = true }
   let notice_style = SpanStyle { fg = theme.notice_fg, dim = true, italic = true }
+  let conflict_style = SpanStyle { fg = theme.status_conflict, bold = true }
   for row in mut loaded.rows
     row.spans = []
     case row.kind of
@@ -444,7 +476,7 @@ pub def highlight_file_diff(mut loaded : LoadedFileDiff, theme : Theme) =
         old_state.reset()
         new_state.reset()
         if row.text.len() > 0 then
-          row.spans.push(StyledSpan { start = 0, end = row.text.len(), style = hunk_style })
+          row.spans.push(StyledSpan { start = 0, end = row.text.len(), style = conflict_style })
       .ConflictOurs ->
         lex_lang_line(lang, mut old_state, row.text, mut raw)
         push_styled(raw, theme, mut row.spans)

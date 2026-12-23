@@ -212,6 +212,12 @@ priv fn apply_vscode_colors(colors_cur: std.json.Cursor, mut t: pdiff_core.highl
             t.search_active_fg = if is_light_color(t.search_active_bg) { 0x1f2328ff } else { 0x0d1117ff }
         } else if f.key_eq("editor.findMatchHighlightBackground") {
             t.search_match_bg = blend_over(parsed, t.bg)
+        } else if f.key_eq("merge.currentContentBackground") {
+            t.conflict_ours_bg = blend_over(parsed, t.bg)
+        } else if f.key_eq("merge.incomingContentBackground") {
+            t.conflict_theirs_bg = blend_over(parsed, t.bg)
+        } else if f.key_eq("merge.currentHeaderBackground") {
+            t.conflict_marker_bg = blend_over(parsed, t.bg)
         }
     }
     let c2 = colors_cur

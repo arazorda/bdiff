@@ -59,6 +59,14 @@ pub enum Action {
     SetDiffOpts { opts: pdiff_core.model.DiffOpts }
     CycleTheme
     SetThemeByName { idx: u64 }
+    ToggleViewed
+    NextUnviewedFile
+    ClearAllViewed
+    OpenNoteEditor
+    ExportNotesMarkdown
+    StageCurrentHunk
+    UnstageCurrentHunk
+    ResolveActiveConflict { choice: pdiff_core.model.ConflictChoice }
     SetWatching { on: bool }
     WatchReload
     SetViewport { rows: u64, cols: u64 }
@@ -72,6 +80,8 @@ pub enum Effect {
     None
     LoadFile { idx: u64 }
     CopyText { text: str, label: str }
+    GitApplyPatch { repo_root: str, patch: str, cached: bool, reverse: bool, label: str }
+    ResolveConflict { file_idx: u64, block_idx: u64, choice: pdiff_core.model.ConflictChoice }
     Reload
     Quit
 }
@@ -105,12 +115,14 @@ pub struct AppState {
     pub search_query: str = ""
     pub search_matches: Vec<pdiff_core.model.SearchMatch> = []
     pub active_match: Option<u64> = .None
+    pub notes: Vec<pdiff_core.model.ReviewNote> = []
+    pub note_target_row: u64 = 0
     priv cache: Vec<Option<pdiff_core.model.LoadedFileDiff>> = []
 }
 
 /// Built-in command palette catalog.
 pub fn default_commands() -> Vec<pdiff_core.model.CommandSpec> {
-    [pdiff_core.model.CommandSpec { id: .ToggleSplit, title: "Toggle split / unified view", shortcut: "s", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleWrap, title: "Toggle line wrap", shortcut: "w", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleSidebar, title: "Toggle file sidebar", shortcut: "b", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleIgnoreWhitespace, title: "Toggle ignore whitespace", shortcut: "W", category: "Diff" }, pdiff_core.model.CommandSpec { id: .ToggleDiffAlgorithm, title: "Toggle minimal diff algorithm", shortcut: "A", category: "Diff" }, pdiff_core.model.CommandSpec { id: .CycleTheme, title: "Cycle color theme", shortcut: "t", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemePierreDark, title: "Theme: Pierre Dark", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemePierreLight, title: "Theme: Pierre Light", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemeGithubDark, title: "Theme: GitHub Dark", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemeCatppuccinMocha, title: "Theme: Catppuccin Mocha", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ExpandAllContext, title: "Expand all hidden context", shortcut: "E", category: "Diff" }, pdiff_core.model.CommandSpec { id: .CollapseAllDirs, title: "Collapse all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .ExpandAllDirs, title: "Expand all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .CopyFilePath, title: "Copy active file path", shortcut: "y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentHunk, title: "Copy current hunk patch", shortcut: "Y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentLine, title: "Copy current line text", shortcut: "", category: "Copy" }, pdiff_core.model.CommandSpec { id: .ReloadDiff, title: "Reload diff", shortcut: "r", category: "Diff" }, pdiff_core.model.CommandSpec { id: .NextHunk, title: "Jump to next hunk", shortcut: "]c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevHunk, title: "Jump to previous hunk", shortcut: "[c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .NextFile, title: "Next changed file", shortcut: "]f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevFile, title: "Previous changed file", shortcut: "[f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .Quit, title: "Quit pdiff", shortcut: "q", category: "App" }]
+    [pdiff_core.model.CommandSpec { id: .ToggleSplit, title: "Toggle split / unified view", shortcut: "s", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleWrap, title: "Toggle line wrap", shortcut: "w", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleSidebar, title: "Toggle file sidebar", shortcut: "b", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleIgnoreWhitespace, title: "Toggle ignore whitespace", shortcut: "W", category: "Diff" }, pdiff_core.model.CommandSpec { id: .ToggleDiffAlgorithm, title: "Toggle minimal diff algorithm", shortcut: "A", category: "Diff" }, pdiff_core.model.CommandSpec { id: .CycleTheme, title: "Cycle color theme", shortcut: "t", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemePierreDark, title: "Theme: Pierre Dark", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemePierreLight, title: "Theme: Pierre Light", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemeGithubDark, title: "Theme: GitHub Dark", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemeCatppuccinMocha, title: "Theme: Catppuccin Mocha", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ToggleViewed, title: "Toggle file viewed", shortcut: "v", category: "Review" }, pdiff_core.model.CommandSpec { id: .NextUnviewedFile, title: "Next unviewed file", shortcut: "]v", category: "Review" }, pdiff_core.model.CommandSpec { id: .ClearAllViewed, title: "Clear all viewed marks", shortcut: "", category: "Review" }, pdiff_core.model.CommandSpec { id: .AddNote, title: "Add or edit review note", shortcut: "c", category: "Review" }, pdiff_core.model.CommandSpec { id: .ExportNotesMarkdown, title: "Export review notes (Markdown)", shortcut: "M", category: "Review" }, pdiff_core.model.CommandSpec { id: .StageHunk, title: "Stage current hunk", shortcut: "a", category: "Git" }, pdiff_core.model.CommandSpec { id: .UnstageHunk, title: "Unstage current hunk", shortcut: "x", category: "Git" }, pdiff_core.model.CommandSpec { id: .AcceptOurs, title: "Conflict: accept ours", shortcut: "1", category: "Conflict" }, pdiff_core.model.CommandSpec { id: .AcceptTheirs, title: "Conflict: accept theirs", shortcut: "2", category: "Conflict" }, pdiff_core.model.CommandSpec { id: .AcceptBoth, title: "Conflict: accept both", shortcut: "3", category: "Conflict" }, pdiff_core.model.CommandSpec { id: .ExpandAllContext, title: "Expand all hidden context", shortcut: "E", category: "Diff" }, pdiff_core.model.CommandSpec { id: .CollapseAllDirs, title: "Collapse all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .ExpandAllDirs, title: "Expand all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .CopyFilePath, title: "Copy active file path", shortcut: "y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentHunk, title: "Copy current hunk patch", shortcut: "Y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentLine, title: "Copy current line text", shortcut: "", category: "Copy" }, pdiff_core.model.CommandSpec { id: .ReloadDiff, title: "Reload diff", shortcut: "r", category: "Diff" }, pdiff_core.model.CommandSpec { id: .NextHunk, title: "Jump to next hunk", shortcut: "]c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevHunk, title: "Jump to previous hunk", shortcut: "[c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .NextFile, title: "Next changed file", shortcut: "]f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevFile, title: "Previous changed file", shortcut: "[f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .Quit, title: "Quit pdiff", shortcut: "q", category: "App" }]
 }
 
 /// Constructs initial `AppState` for `session` using `Theme.pierre_dark()`.
@@ -145,6 +157,7 @@ pub fn AppState.from_patch(move session: pdiff_core.model.DiffSession, move prel
 pub fn apply_session(mut s: AppState, move session: pdiff_core.model.DiffSession) -> Effect {
     let prev_path = current_path(s)
     let prev_scroll_y = s.scroll_y
+    let viewed_paths = collect_viewed_paths(s.session.files)
     let next_idx = find_path_index(session.files, prev_path)
     let same_file = {
         match prev_path {
@@ -153,8 +166,9 @@ pub fn apply_session(mut s: AppState, move session: pdiff_core.model.DiffSession
         }
     }
     s.cache = empty_cache(session.files.len())
-    s.tree = pdiff_core.tree.FileTree.build(session.files)
     s.session = move session
+    restore_viewed_paths(mut s.session.files, viewed_paths)
+    s.tree = pdiff_core.tree.FileTree.build(s.session.files)
     s.active_diff = .None
     if same_file {
         s.scroll_y = prev_scroll_y
@@ -515,6 +529,23 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
             set_theme(mut s, move chosen);
             .None
         }
+        .ToggleViewed => {
+            toggle_viewed(mut s);
+            .None
+        }
+        .NextUnviewedFile => next_unviewed_file(mut s),
+        .ClearAllViewed => {
+            clear_all_viewed(mut s);
+            .None
+        }
+        .OpenNoteEditor => {
+            open_note_editor(mut s);
+            .None
+        }
+        .ExportNotesMarkdown => export_notes_markdown(mut s),
+        .StageCurrentHunk => stage_or_unstage_hunk(mut s, false),
+        .UnstageCurrentHunk => stage_or_unstage_hunk(mut s, true),
+        .ResolveActiveConflict { choice } => resolve_active_conflict(mut s, choice),
         .SetWatching { on } => {
             s.watching = on;
             .None
@@ -613,6 +644,60 @@ pub fn selected_summary(s: AppState) -> Option<pdiff_core.model.FileSummary> {
 /// True when the diff for file index `idx` is already present in the in-memory cache.
 pub fn is_file_cached(s: AppState, idx: u64) -> bool {
     idx < s.cache.len() && (s.cache[idx] is .Some(_))
+}
+
+/// Number of files currently marked as viewed in `s.session.files`.
+pub fn viewed_count(s: AppState) -> u64 {
+    let count: u64 = 0
+    for f in s.session.files {
+        if f.viewed { count += 1 }
+    }
+    count
+}
+
+/// Number of review notes attached to `path`.
+pub fn notes_count_for_file(s: AppState, path: str) -> u64 {
+    let count: u64 = 0
+    for n in s.notes {
+        if n.file_path == path { count += 1 }
+    }
+    count
+}
+
+/// Returns the review note attached to `(path, row_idx)`, if any.
+pub fn note_at_row(s: AppState, path: str, row_idx: u64) -> Option<pdiff_core.model.ReviewNote> {
+    for n in s.notes {
+        if n.file_path == path && n.row_idx == row_idx { return .Some(n.clone()) }
+    };
+    .None
+}
+
+/// Returns the `block_idx` of the conflict block enclosing or nearest to `s.scroll_y`, if any.
+pub fn active_conflict_block(s: AppState) -> Option<u64> {
+    match s.active_diff {
+        .None => .None,
+        .Some(d) => {
+            if d.conflicts.is_empty() { return .None }
+            let cur_row = current_unified_row(s, d) ?? 0
+            for b in d.conflicts {
+                if cur_row >= b.start_row && cur_row <= b.end_row {
+                    return .Some(b.block_idx)
+                }
+            }
+            let best_idx = d.conflicts[0].block_idx
+            let best_dist = abs_diff(d.conflicts[0].start_row, cur_row)
+            let i: u64 = 1
+            while i < d.conflicts.len() {
+                let dist = abs_diff(d.conflicts[i].start_row, cur_row)
+                if dist < best_dist {
+                    best_dist = dist
+                    best_idx = d.conflicts[i].block_idx
+                }
+                i += 1
+            };
+            .Some(best_idx)
+        }
+    }
 }
 
 priv fn hunk_row_idx(h: pdiff_core.model.HunkAnchor, mode: pdiff_core.model.ViewMode) -> u64 {
@@ -1171,7 +1256,11 @@ priv fn overlay_move(mut s: AppState, down: bool) {
 
 priv fn overlay_confirm(mut s: AppState) -> Effect {
     match s.overlay {
-        .None | .NoteEditor => .None,
+        .None => .None,
+        .NoteEditor => {
+            save_note_from_overlay(mut s);
+            .None
+        }
         .Search => {
             s.overlay = .None
             s.overlay_query = "";
@@ -1245,16 +1334,16 @@ priv fn run_command(mut s: AppState, id: pdiff_core.model.CommandId) -> Effect {
         .ThemePierreLight => update(mut s, .SetThemeByName { idx: 1 }),
         .ThemeGithubDark => update(mut s, .SetThemeByName { idx: 2 }),
         .ThemeCatppuccinMocha => update(mut s, .SetThemeByName { idx: 3 }),
-        .ToggleViewed => .None,
-        .NextUnviewedFile => .None,
-        .ClearAllViewed => .None,
-        .AddNote => .None,
-        .ExportNotesMarkdown => .None,
-        .StageHunk => .None,
-        .UnstageHunk => .None,
-        .AcceptOurs => .None,
-        .AcceptTheirs => .None,
-        .AcceptBoth => .None,
+        .ToggleViewed => update(mut s, .ToggleViewed),
+        .NextUnviewedFile => update(mut s, .NextUnviewedFile),
+        .ClearAllViewed => update(mut s, .ClearAllViewed),
+        .AddNote => update(mut s, .OpenNoteEditor),
+        .ExportNotesMarkdown => update(mut s, .ExportNotesMarkdown),
+        .StageHunk => update(mut s, .StageCurrentHunk),
+        .UnstageHunk => update(mut s, .UnstageCurrentHunk),
+        .AcceptOurs => update(mut s, .ResolveActiveConflict { choice: .Ours }),
+        .AcceptTheirs => update(mut s, .ResolveActiveConflict { choice: .Theirs }),
+        .AcceptBoth => update(mut s, .ResolveActiveConflict { choice: .Both }),
         .ExpandAllContext => update(mut s, .ExpandAllGaps),
         .CollapseAllDirs => update(mut s, .CollapseAllDirs),
         .ExpandAllDirs => update(mut s, .ExpandAllDirs),
@@ -1394,6 +1483,229 @@ priv fn copy_current_hunk(mut s: AppState) -> Effect {
         .None => {
             s.status_msg = "No active hunk";
             .None
+        }
+    }
+}
+
+priv fn collect_viewed_paths(files: Vec<pdiff_core.model.FileSummary>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files {
+        if f.viewed { out.push(f.path.clone()) }
+    }
+    out
+}
+
+priv fn restore_viewed_paths(mut files: Vec<pdiff_core.model.FileSummary>, viewed_paths: Vec<str>) {
+    if viewed_paths.is_empty() { return }
+    for f in mut files {
+        for vp in viewed_paths {
+            if f.path == vp {
+                f.viewed = true
+                break
+            }
+        }
+    }
+}
+
+priv fn toggle_viewed(mut s: AppState) {
+    if s.selected_file >= s.session.files.len() { return }
+    let next = !s.session.files[s.selected_file].viewed
+    s.session.files[s.selected_file].viewed = next
+    s.status_msg = if next { "Marked viewed" } else { "Marked unviewed" }
+}
+
+priv fn next_unviewed_file(mut s: AppState) -> Effect {
+    let n = s.session.files.len()
+    if n == 0 { return .None }
+    let step: u64 = 1
+    while step <= n {
+        let idx = (s.selected_file + step) % n
+        if !s.session.files[idx].viewed {
+            if idx == s.selected_file {
+                s.status_msg = "Only unviewed file"
+                return .None
+            }
+            return select_file_at(mut s, idx)
+        }
+        step += 1
+    }
+    s.status_msg = "All files viewed!";
+    .None
+}
+
+priv fn clear_all_viewed(mut s: AppState) {
+    for f in mut s.session.files {
+        f.viewed = false
+    }
+    s.status_msg = "Cleared all viewed marks"
+}
+
+priv fn find_note_index(notes: Vec<pdiff_core.model.ReviewNote>, path: str, row_idx: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < notes.len() {
+        if notes[i].file_path == path && notes[i].row_idx == row_idx { return .Some(i) }
+        i += 1
+    };
+    .None
+}
+
+priv fn open_note_editor(mut s: AppState) {
+    let path = match current_path(s) {
+        .Some(p) => p,
+        .None => {
+            s.status_msg = "No active file"
+            return
+        }
+    }
+    let target_row_opt: Option<u64> = {
+        match s.active_diff {
+            .None => .None,
+            .Some(d) => current_unified_row(s, d),
+        }
+    }
+    let target_row = match target_row_opt {
+        .Some(r) => r,
+        .None => {
+            s.status_msg = "No line to annotate"
+            return
+        }
+    }
+    s.note_target_row = target_row
+    let prefill = match find_note_index(s.notes, path, target_row) {
+        .Some(idx) => s.notes[idx].body.clone(),
+        .None => "",
+    }
+    s.overlay = .NoteEditor
+    s.overlay_query = prefill
+    s.overlay_cursor = 0
+    s.picker_hits = []
+}
+
+priv fn save_note_from_overlay(mut s: AppState) {
+    let body = s.overlay_query.trim().clone()
+    s.overlay = .None
+    s.overlay_query = ""
+    s.overlay_cursor = 0
+    s.picker_hits = []
+    let path = match current_path(s) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let row_idx = s.note_target_row
+    let existing = find_note_index(s.notes, path, row_idx)
+    if body.is_empty() {
+        match existing {
+            .Some(rm_idx) => {
+                let kept: Vec<pdiff_core.model.ReviewNote> = Vec.with_capacity<pdiff_core.model.ReviewNote>(s.notes.len() - 1)
+                let i: u64 = 0
+                while i < s.notes.len() {
+                    if i != rm_idx { kept.push(s.notes[i].clone()) }
+                    i += 1
+                }
+                s.notes = kept
+                s.status_msg = "Removed note"
+            }
+            .None => (),
+        }
+        return
+    }
+    match existing {
+        .Some(ex_idx) => {
+            s.notes[ex_idx].body = body
+            s.status_msg = "Saved note"
+        }
+        .None => {
+            let (old_line, new_line): (Option<u64>, Option<u64>) = {
+                match s.active_diff {
+                    .Some(d) => {
+                        if row_idx < d.rows.len() { (d.rows[row_idx].old_line, d.rows[row_idx].new_line) } else { (.None, .None) }
+                    }
+                    .None => (.None, .None),
+                }
+            }
+            s.notes.push(pdiff_core.model.ReviewNote { file_path: path, old_line, new_line, row_idx, body })
+            s.status_msg = "Saved note"
+        }
+    }
+}
+
+priv fn export_notes_markdown(mut s: AppState) -> Effect {
+    let md = pdiff_core.review.format_notes_markdown(s.notes, s.session.title)
+    if md.is_empty() {
+        s.status_msg = "No review notes to export"
+        return .None
+    }
+    s.status_msg = "Copied ${s.notes.len()} review notes (Markdown)";
+    .CopyText { text: md, label: "review notes (Markdown)" }
+}
+
+priv fn stage_or_unstage_hunk(mut s: AppState, unstage: bool) -> Effect {
+    if s.is_patch_mode {
+        s.status_msg = "Cannot stage/unstage in patch mode"
+        return .None
+    }
+    if !unstage && !(s.session.target is .WorkingTree) {
+        s.status_msg = "Hunk staging requires working tree view"
+        return .None
+    }
+    if unstage && !(s.session.target is .Staged) {
+        s.status_msg = "Hunk unstaging requires --staged view"
+        return .None
+    }
+    if s.selected_file >= s.session.files.len() {
+        s.status_msg = "No active file"
+        return .None
+    }
+    let summary = s.session.files[s.selected_file]
+    if summary.status == pdiff_core.model.FileStatus.Conflicted {
+        s.status_msg = "Resolve merge conflicts first (1/2/3)"
+        return .None
+    }
+    let hidx = current_hunk_index(s) ?? 0
+    let patch_opt: Option<str> = {
+        match s.active_diff {
+            .None => .None,
+            .Some(d) => {
+                if d.is_binary {
+                    s.status_msg = "Cannot stage/unstage binary file"
+                    return .None
+                }
+                if !d.conflicts.is_empty() {
+                    s.status_msg = "Resolve merge conflicts first (1/2/3)"
+                    return .None
+                }
+                pdiff_core.review.build_hunk_patch(summary, d, hidx, unstage)
+            }
+        }
+    }
+    match move patch_opt {
+        .None => {
+            s.status_msg = if unstage { "No hunk to unstage" } else { "No hunk to stage" };
+            .None
+        }
+        .Some(patch) => {
+            let label = if unstage { "Unstaged hunk ${hidx + 1}" } else { "Staged hunk ${hidx + 1}" };
+            .GitApplyPatch { repo_root: s.session.repo_root.clone(), patch, cached: true, reverse: unstage, label }
+        }
+    }
+}
+
+priv fn resolve_active_conflict(mut s: AppState, choice: pdiff_core.model.ConflictChoice) -> Effect {
+    if s.is_patch_mode || !(s.session.target is .WorkingTree) {
+        s.status_msg = "Conflict resolution requires working tree view"
+        return .None
+    }
+    if s.selected_file >= s.session.files.len() || s.session.files[s.selected_file].status != pdiff_core.model.FileStatus.Conflicted {
+        s.status_msg = "No merge conflicts in this file"
+        return .None
+    }
+    match active_conflict_block(s) {
+        .None => {
+            s.status_msg = "No conflict blocks found";
+            .None
+        }
+        .Some(block_idx) => {
+            .ResolveConflict { file_idx: s.selected_file, block_idx, choice }
         }
     }
 }
