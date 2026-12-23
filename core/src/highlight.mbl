@@ -1,333 +1,180 @@
---- Renderer-agnostic syntax highlighting and curated theme palettes for `pdiff`.
+--- Renderer-agnostic syntax highlighting, curated themes, and VS Code JSONC theme loader.
 module pdiff_core.highlight
 
-import pdiff_core.lex (
-  LangId, LexState, detect_lang_id as lex_detect_lang_id, detect_lang_with_shebang,
-  lang_name as lex_lang_name, lex_line as lex_lang_line,
-)
+import color (Rgba, from_rgba_u32, parse_hex, to_rgba_u32)
+import pdiff_core.lex (LexState, detect_lang_with_shebang, lang_name as lex_lang_name, lex_line as lex_lang_line)
+import pdiff_core.model (FileStatus, IntralineSpan, LoadedFileDiff, SpanStyle, StyledSpan, rgba_a)
+import std.json (Bad, Cursor, Kind)
+import std.text (ascii_lower, eq_ignore_ascii_case)
+import syntax (Span, Tone)
 
-import pdiff_core.model (FileStatus, IntralineSpan, LoadedFileDiff, SpanStyle, StyledSpan)
-import syntax (Lang, Span, Tone)
+--- Built-in color theme presets.
+pub data ThemePreset = PierreDark | PierreLight | GithubDark | CatppuccinMocha deriving Copy, Eq, Show
 
---- Pierre-inspired color palette in packed `0xRRGGBBAA` (`0` = inherit/unset).
+--- Failure parsing an external VS Code JSONC theme.
+pub data ThemeError
+  = InvalidJson { message : str }
+  | EmptyTheme
+  deriving Eq, Show
+
+pub def ThemeError.describe(err : ThemeError) -> str =
+  case err of
+    .InvalidJson { message } -> "invalid theme JSON: ${message}"
+    .EmptyTheme -> "theme defines neither colors nor tokenColors"
+
+--- Color palette in packed `0xRRGGBBAA` (`0` = inherit/unset).
 pub record Theme
   pub name : str = "pierre-dark"
   pub is_light : bool = false
-  -- UI chrome
-  pub bg : u32
-  pub surface : u32
-  pub surface_alt : u32
-  pub border : u32
-  pub fg : u32
-  pub fg_muted : u32
-  pub accent : u32
-  pub selection_bg : u32
-  pub header_bg : u32
-  pub sticky_bg : u32
-  pub tree_dir_fg : u32
-  pub overlay_bg : u32
-  pub overlay_border : u32
-  -- Diff chrome & badges
-  pub add_bg : u32
-  pub add_word_bg : u32
-  pub add_gutter_fg : u32
-  pub del_bg : u32
-  pub del_word_bg : u32
-  pub del_gutter_fg : u32
-  pub filler_bg : u32
-  pub hunk_bg : u32
-  pub hunk_fg : u32
-  pub expand_fg : u32
-  pub notice_fg : u32
-  pub search_match_bg : u32
-  pub search_active_bg : u32
-  pub search_active_fg : u32
-  pub status_added : u32
-  pub status_modified : u32
-  pub status_deleted : u32
-  pub status_renamed : u32
-  pub status_copied : u32
-  pub status_untracked : u32
-  pub status_conflict : u32
-  -- Review & merge conflict chrome
+  pub bg : u32 = 0x0d1117ff
+  pub surface : u32 = 0x131820ff
+  pub surface_alt : u32 = 0x1a202bff
+  pub border : u32 = 0x262e3dff
+  pub fg : u32 = 0xe6edf3ff
+  pub fg_muted : u32 = 0x7d8590ff
+  pub accent : u32 = 0x58a6ffff
+  pub selection_bg : u32 = 0x1f2d42ff
+  pub header_bg : u32 = 0x161b24ff
+  pub sticky_bg : u32 = 0x19202dff
+  pub tree_dir_fg : u32 = 0x8bb9feff
+  pub overlay_bg : u32 = 0x161c26ff
+  pub overlay_border : u32 = 0x58a6ffff
+  pub add_bg : u32 = 0x12261eff
+  pub add_word_bg : u32 = 0x1f5236ff
+  pub add_gutter_fg : u32 = 0x3fb950ff
+  pub del_bg : u32 = 0x2a161aff
+  pub del_word_bg : u32 = 0x5a232bff
+  pub del_gutter_fg : u32 = 0xf85149ff
+  pub filler_bg : u32 = 0x11151dff
+  pub hunk_bg : u32 = 0x151e2eff
+  pub hunk_fg : u32 = 0x79c0ffff
+  pub expand_fg : u32 = 0x6cb6ffff
+  pub notice_fg : u32 = 0x8b949eff
+  pub search_match_bg : u32 = 0x3d3014ff
+  pub search_active_bg : u32 = 0xe3b341ff
+  pub search_active_fg : u32 = 0x0d1117ff
+  pub status_added : u32 = 0x3fb950ff
+  pub status_modified : u32 = 0xd29922ff
+  pub status_deleted : u32 = 0xf85149ff
+  pub status_renamed : u32 = 0xbc8cffff
+  pub status_copied : u32 = 0x56d4ddff
+  pub status_untracked : u32 = 0x79c0ffff
+  pub status_conflict : u32 = 0xf0883eff
   pub viewed_fg : u32 = 0x567d62ff
   pub note_bg : u32 = 0x1c2333ff
   pub note_border : u32 = 0xd29922ff
   pub conflict_marker_bg : u32 = 0x332114ff
   pub conflict_ours_bg : u32 = 0x112b38ff
   pub conflict_theirs_bg : u32 = 0x251a38ff
-  -- Syntax token foregrounds (one per `syntax.Tone`)
-  pub keyword : u32
-  pub string_lit : u32
-  pub comment : u32
-  pub number : u32
-  pub ty : u32
-  pub func : u32
-  pub property : u32
-  pub parameter : u32
-  pub variable : u32
-  pub constant : u32
-  pub operator : u32
-  pub punctuation : u32
-  pub addition : u32
-  pub deletion : u32
-  pub info : u32
-  pub plain : u32
+  pub keyword : u32 = 0xff7b72ff
+  pub string_lit : u32 = 0xa5d6ffff
+  pub comment : u32 = 0x768390ff
+  pub number : u32 = 0x79c0ffff
+  pub ty : u32 = 0xffa657ff
+  pub func : u32 = 0xd2a8ffff
+  pub property : u32 = 0x7ee787ff
+  pub parameter : u32 = 0xffa657ff
+  pub variable : u32 = 0xe6edf3ff
+  pub constant : u32 = 0x79c0ffff
+  pub operator : u32 = 0xff7b72ff
+  pub punctuation : u32 = 0x9da7b3ff
+  pub addition : u32 = 0x56d364ff
+  pub deletion : u32 = 0xff7b72ff
+  pub info : u32 = 0x79c0ffff
+  pub plain : u32 = 0xe6edf3ff
   deriving Eq, Show
 
---- Default Pierre-inspired crisp dark theme.
-pub def Theme.pierre_dark() -> Theme =
-  Theme {
-    name = "pierre-dark",
-    is_light = false,
-    bg = 0x0d1117ff,
-    surface = 0x131820ff,
-    surface_alt = 0x1a202bff,
-    border = 0x262e3dff,
-    fg = 0xe6edf3ff,
-    fg_muted = 0x7d8590ff,
-    accent = 0x58a6ffff,
-    selection_bg = 0x1f2d42ff,
-    header_bg = 0x161b24ff,
-    sticky_bg = 0x19202dff,
-    tree_dir_fg = 0x8bb9feff,
-    overlay_bg = 0x161c26ff,
-    overlay_border = 0x58a6ffff,
-    add_bg = 0x12261eff,
-    add_word_bg = 0x1f5236ff,
-    add_gutter_fg = 0x3fb950ff,
-    del_bg = 0x2a161aff,
-    del_word_bg = 0x5a232bff,
-    del_gutter_fg = 0xf85149ff,
-    filler_bg = 0x11151dff,
-    hunk_bg = 0x151e2eff,
-    hunk_fg = 0x79c0ffff,
-    expand_fg = 0x6cb6ffff,
-    notice_fg = 0x8b949eff,
-    search_match_bg = 0x3d3014ff,
-    search_active_bg = 0xe3b341ff,
-    search_active_fg = 0x0d1117ff,
-    status_added = 0x3fb950ff,
-    status_modified = 0xd29922ff,
-    status_deleted = 0xf85149ff,
-    status_renamed = 0xbc8cffff,
-    status_copied = 0x56d4ddff,
-    status_untracked = 0x79c0ffff,
-    status_conflict = 0xf0883eff,
-    viewed_fg = 0x567d62ff,
-    note_bg = 0x1c2333ff,
-    note_border = 0xd29922ff,
-    conflict_marker_bg = 0x332114ff,
-    conflict_ours_bg = 0x112b38ff,
-    conflict_theirs_bg = 0x251a38ff,
-    keyword = 0xff7b72ff,
-    string_lit = 0xa5d6ffff,
-    comment = 0x768390ff,
-    number = 0x79c0ffff,
-    ty = 0xffa657ff,
-    func = 0xd2a8ffff,
-    property = 0x7ee787ff,
-    parameter = 0xffa657ff,
-    variable = 0xe6edf3ff,
-    constant = 0x79c0ffff,
-    operator = 0xff7b72ff,
-    punctuation = 0x9da7b3ff,
-    addition = 0x56d364ff,
-    deletion = 0xff7b72ff,
-    info = 0x79c0ffff,
-    plain = 0xe6edf3ff,
-  }
+pub def Theme.pierre_dark() -> Theme = Theme {}
 
---- Pierre-inspired crisp daylight theme with high-contrast diff tints.
 pub def Theme.pierre_light() -> Theme =
   Theme {
-    name = "pierre-light",
-    is_light = true,
-    bg = 0xffffffff,
-    surface = 0xf6f8faff,
-    surface_alt = 0xeaeef2ff,
-    border = 0xd0d7deff,
-    fg = 0x1f2328ff,
-    fg_muted = 0x656d76ff,
-    accent = 0x0969daff,
-    selection_bg = 0xddf4ffff,
-    header_bg = 0xf6f8faff,
-    sticky_bg = 0xeef2f6ff,
-    tree_dir_fg = 0x0969daff,
-    overlay_bg = 0xffffffff,
-    overlay_border = 0x0969daff,
-    add_bg = 0xe6ffecff,
-    add_word_bg = 0xabf2bcff,
-    add_gutter_fg = 0x1a7f37ff,
-    del_bg = 0xffebe9ff,
-    del_word_bg = 0xffcecbff,
-    del_gutter_fg = 0xcf222eff,
-    filler_bg = 0xf6f8faff,
-    hunk_bg = 0xddf4ffff,
-    hunk_fg = 0x0969daff,
-    expand_fg = 0x0550aeff,
-    notice_fg = 0x656d76ff,
-    search_match_bg = 0xfff8c5ff,
-    search_active_bg = 0xd4a72cff,
-    search_active_fg = 0x1f2328ff,
-    status_added = 0x1a7f37ff,
-    status_modified = 0x9a6700ff,
-    status_deleted = 0xcf222eff,
-    status_renamed = 0x8250dfff,
-    status_copied = 0x1b7c83ff,
-    status_untracked = 0x0969daff,
-    status_conflict = 0xbc4c00ff,
-    viewed_fg = 0x6e8b74ff,
-    note_bg = 0xfff8e6ff,
-    note_border = 0xbf8700ff,
-    conflict_marker_bg = 0xfff1e5ff,
-    conflict_ours_bg = 0xe2f5ffff,
-    conflict_theirs_bg = 0xf3e8ffff,
-    keyword = 0xcf222eff,
-    string_lit = 0x0a3069ff,
-    comment = 0x6e7781ff,
-    number = 0x0550aeff,
-    ty = 0x953800ff,
-    func = 0x8250dfff,
-    property = 0x116329ff,
-    parameter = 0x953800ff,
-    variable = 0x1f2328ff,
-    constant = 0x0550aeff,
-    operator = 0xcf222eff,
-    punctuation = 0x57606aff,
-    addition = 0x1a7f37ff,
-    deletion = 0xcf222eff,
-    info = 0x0969daff,
-    plain = 0x1f2328ff,
+    name = "pierre-light", is_light = true,
+    bg = 0xffffffff, surface = 0xf6f8faff, surface_alt = 0xeaeef2ff, border = 0xd0d7deff,
+    fg = 0x1f2328ff, fg_muted = 0x656d76ff, accent = 0x0969daff, selection_bg = 0xddf4ffff,
+    header_bg = 0xf6f8faff, sticky_bg = 0xeef2f6ff, tree_dir_fg = 0x0969daff,
+    overlay_bg = 0xffffffff, overlay_border = 0x0969daff,
+    add_bg = 0xe6ffecff, add_word_bg = 0xabf2bcff, add_gutter_fg = 0x1a7f37ff,
+    del_bg = 0xffebe9ff, del_word_bg = 0xffcecbff, del_gutter_fg = 0xcf222eff,
+    filler_bg = 0xf6f8faff, hunk_bg = 0xddf4ffff, hunk_fg = 0x0969daff, expand_fg = 0x0550aeff,
+    notice_fg = 0x656d76ff, search_match_bg = 0xfff8c5ff, search_active_bg = 0xd4a72cff,
+    search_active_fg = 0x1f2328ff, status_added = 0x1a7f37ff, status_modified = 0x9a6700ff,
+    status_deleted = 0xcf222eff, status_renamed = 0x8250dfff, status_copied = 0x1b7c83ff,
+    status_untracked = 0x0969daff, status_conflict = 0xbc4c00ff, viewed_fg = 0x6e8b74ff,
+    note_bg = 0xfff8e6ff, note_border = 0xbf8700ff, conflict_marker_bg = 0xfff1e5ff,
+    conflict_ours_bg = 0xe2f5ffff, conflict_theirs_bg = 0xf3e8ffff,
+    keyword = 0xcf222eff, string_lit = 0x0a3069ff, comment = 0x6e7781ff, number = 0x0550aeff,
+    ty = 0x953800ff, func = 0x8250dfff, property = 0x116329ff, parameter = 0x953800ff,
+    variable = 0x1f2328ff, constant = 0x0550aeff, operator = 0xcf222eff, punctuation = 0x57606aff,
+    addition = 0x1a7f37ff, deletion = 0xcf222eff, info = 0x0969daff, plain = 0x1f2328ff,
   }
 
---- Authentic GitHub Dark Default theme.
 pub def Theme.github_dark() -> Theme =
   Theme {
     name = "github-dark",
-    is_light = false,
-    bg = 0x0d1117ff,
-    surface = 0x161b22ff,
-    surface_alt = 0x21262dff,
-    border = 0x30363dff,
-    fg = 0xc9d1d9ff,
-    fg_muted = 0x8b949eff,
-    accent = 0x58a6ffff,
-    selection_bg = 0x132c54ff,
-    header_bg = 0x161b22ff,
-    sticky_bg = 0x1c2128ff,
-    tree_dir_fg = 0x79c0ffff,
-    overlay_bg = 0x161b22ff,
-    overlay_border = 0x58a6ffff,
-    add_bg = 0x0f2d1eff,
-    add_word_bg = 0x1d5b37ff,
-    add_gutter_fg = 0x3fb950ff,
-    del_bg = 0x34161aff,
-    del_word_bg = 0x6b252cff,
-    del_gutter_fg = 0xf85149ff,
-    filler_bg = 0x13171eff,
-    hunk_bg = 0x12263aff,
-    hunk_fg = 0x58a6ffff,
-    expand_fg = 0x79c0ffff,
-    notice_fg = 0x8b949eff,
-    search_match_bg = 0x3b2e10ff,
-    search_active_bg = 0xd29922ff,
-    search_active_fg = 0x0d1117ff,
-    status_added = 0x3fb950ff,
-    status_modified = 0xd29922ff,
-    status_deleted = 0xf85149ff,
-    status_renamed = 0xd2a8ffff,
-    status_copied = 0x56d4ddff,
-    status_untracked = 0x58a6ffff,
-    status_conflict = 0xdb6d28ff,
-    viewed_fg = 0x4d7358ff,
-    note_bg = 0x1a2230ff,
-    note_border = 0xd29922ff,
-    conflict_marker_bg = 0x362214ff,
-    conflict_ours_bg = 0x102a3aff,
-    conflict_theirs_bg = 0x261b3dff,
-    keyword = 0xff7b72ff,
-    string_lit = 0xa5d6ffff,
-    comment = 0x8b949eff,
-    number = 0x79c0ffff,
-    ty = 0xffa657ff,
-    func = 0xd2a8ffff,
-    property = 0x79c0ffff,
-    parameter = 0xffa657ff,
-    variable = 0xc9d1d9ff,
-    constant = 0x79c0ffff,
-    operator = 0xff7b72ff,
-    punctuation = 0x8b949eff,
-    addition = 0x56d364ff,
-    deletion = 0xffa198ff,
-    info = 0x79c0ffff,
-    plain = 0xc9d1d9ff,
+    surface = 0x161b22ff, surface_alt = 0x21262dff, border = 0x30363dff, fg = 0xc9d1d9ff,
+    fg_muted = 0x8b949eff, selection_bg = 0x132c54ff, header_bg = 0x161b22ff, sticky_bg = 0x1c2128ff,
+    tree_dir_fg = 0x79c0ffff, overlay_bg = 0x161b22ff,
+    add_bg = 0x0f2d1eff, add_word_bg = 0x1d5b37ff, del_bg = 0x34161aff, del_word_bg = 0x6b252cff,
+    filler_bg = 0x13171eff, hunk_bg = 0x12263aff, hunk_fg = 0x58a6ffff, expand_fg = 0x79c0ffff,
+    search_match_bg = 0x3b2e10ff, search_active_bg = 0xd29922ff,
+    status_renamed = 0xd2a8ffff, status_untracked = 0x58a6ffff, status_conflict = 0xdb6d28ff,
+    viewed_fg = 0x4d7358ff, note_bg = 0x1a2230ff, conflict_marker_bg = 0x362214ff,
+    conflict_ours_bg = 0x102a3aff, conflict_theirs_bg = 0x261b3dff,
+    comment = 0x8b949eff, property = 0x79c0ffff, variable = 0xc9d1d9ff,
+    punctuation = 0x8b949eff, deletion = 0xffa198ff, plain = 0xc9d1d9ff,
   }
 
---- Authentic Catppuccin Mocha dark pastel theme.
 pub def Theme.catppuccin_mocha() -> Theme =
   Theme {
     name = "catppuccin-mocha",
-    is_light = false,
-    bg = 0x1e1e2eff,
-    surface = 0x181825ff,
-    surface_alt = 0x313244ff,
-    border = 0x45475aff,
-    fg = 0xcdd6f4ff,
-    fg_muted = 0xa6adc8ff,
-    accent = 0x89b4faff,
-    selection_bg = 0x313244ff,
-    header_bg = 0x181825ff,
-    sticky_bg = 0x242537ff,
-    tree_dir_fg = 0x89b4faff,
-    overlay_bg = 0x181825ff,
-    overlay_border = 0xcba6f7ff,
-    add_bg = 0x22332cff,
-    add_word_bg = 0x335346ff,
-    add_gutter_fg = 0xa6e3a1ff,
-    del_bg = 0x38242fff,
-    del_word_bg = 0x5c3445ff,
-    del_gutter_fg = 0xf38ba8ff,
-    filler_bg = 0x1a1a28ff,
-    hunk_bg = 0x242942ff,
-    hunk_fg = 0x89b4faff,
-    expand_fg = 0x94e2d5ff,
-    notice_fg = 0x9399b2ff,
-    search_match_bg = 0x453b2cff,
-    search_active_bg = 0xf9e2afff,
-    search_active_fg = 0x1e1e2eff,
-    status_added = 0xa6e3a1ff,
-    status_modified = 0xf9e2afff,
-    status_deleted = 0xf38ba8ff,
-    status_renamed = 0xcba6f7ff,
-    status_copied = 0x94e2d5ff,
-    status_untracked = 0x89dcebff,
-    status_conflict = 0xfab387ff,
-    viewed_fg = 0x7a9e82ff,
-    note_bg = 0x26263bff,
-    note_border = 0xf9e2afff,
-    conflict_marker_bg = 0x3b2a26ff,
-    conflict_ours_bg = 0x1c3242ff,
-    conflict_theirs_bg = 0x302344ff,
-    keyword = 0xcba6f7ff,
-    string_lit = 0xa6e3a1ff,
-    comment = 0x6c7086ff,
-    number = 0xfab387ff,
-    ty = 0xf9e2afff,
-    func = 0x89b4faff,
-    property = 0x94e2d5ff,
-    parameter = 0xeba0acff,
-    variable = 0xcdd6f4ff,
-    constant = 0xfab387ff,
-    operator = 0x89dcebff,
-    punctuation = 0x9399b2ff,
-    addition = 0xa6e3a1ff,
-    deletion = 0xf38ba8ff,
-    info = 0x89b4faff,
-    plain = 0xcdd6f4ff,
+    bg = 0x1e1e2eff, surface = 0x181825ff, surface_alt = 0x313244ff, border = 0x45475aff,
+    fg = 0xcdd6f4ff, fg_muted = 0xa6adc8ff, accent = 0x89b4faff, selection_bg = 0x313244ff,
+    header_bg = 0x181825ff, sticky_bg = 0x242537ff, tree_dir_fg = 0x89b4faff,
+    overlay_bg = 0x181825ff, overlay_border = 0xcba6f7ff,
+    add_bg = 0x22332cff, add_word_bg = 0x335346ff, add_gutter_fg = 0xa6e3a1ff,
+    del_bg = 0x38242fff, del_word_bg = 0x5c3445ff, del_gutter_fg = 0xf38ba8ff,
+    filler_bg = 0x1a1a28ff, hunk_bg = 0x242942ff, hunk_fg = 0x89b4faff, expand_fg = 0x94e2d5ff,
+    notice_fg = 0x9399b2ff, search_match_bg = 0x453b2cff, search_active_bg = 0xf9e2afff,
+    search_active_fg = 0x1e1e2eff, status_added = 0xa6e3a1ff, status_modified = 0xf9e2afff,
+    status_deleted = 0xf38ba8ff, status_renamed = 0xcba6f7ff, status_copied = 0x94e2d5ff,
+    status_untracked = 0x89dcebff, status_conflict = 0xfab387ff, viewed_fg = 0x7a9e82ff,
+    note_bg = 0x26263bff, note_border = 0xf9e2afff, conflict_marker_bg = 0x3b2a26ff,
+    conflict_ours_bg = 0x1c3242ff, conflict_theirs_bg = 0x302344ff,
+    keyword = 0xcba6f7ff, string_lit = 0xa6e3a1ff, comment = 0x6c7086ff, number = 0xfab387ff,
+    ty = 0xf9e2afff, func = 0x89b4faff, property = 0x94e2d5ff, parameter = 0xeba0acff,
+    variable = 0xcdd6f4ff, constant = 0xfab387ff, operator = 0x89dcebff, punctuation = 0x9399b2ff,
+    addition = 0xa6e3a1ff, deletion = 0xf38ba8ff, info = 0x89b4faff, plain = 0xcdd6f4ff,
   }
 
---- Maps a file status badge to its theme color.
+pub def Theme.from_preset(preset : ThemePreset) -> Theme =
+  case preset of
+    .PierreDark      -> Theme.pierre_dark()
+    .PierreLight     -> Theme.pierre_light()
+    .GithubDark      -> Theme.github_dark()
+    .CatppuccinMocha -> Theme.catppuccin_mocha()
+
+pub def builtin_theme_names() -> Vec str =
+  ["pierre-dark", "pierre-light", "github-dark", "catppuccin-mocha"]
+
+pub def builtin_theme(name : str) -> Option Theme =
+  let key = name.trim()
+  if eq_ignore_ascii_case(key, "pierre-dark") or eq_ignore_ascii_case(key, "dark") or eq_ignore_ascii_case(key, "pierre") then
+    .Some(Theme.pierre_dark())
+  else if eq_ignore_ascii_case(key, "pierre-light") or eq_ignore_ascii_case(key, "light") then
+    .Some(Theme.pierre_light())
+  else if eq_ignore_ascii_case(key, "github-dark") or eq_ignore_ascii_case(key, "github") then
+    .Some(Theme.github_dark())
+  else if eq_ignore_ascii_case(key, "catppuccin-mocha") or eq_ignore_ascii_case(key, "catppuccin") or eq_ignore_ascii_case(key, "mocha") then
+    .Some(Theme.catppuccin_mocha())
+  else .None
+
+pub def next_builtin_theme(current_name : str) -> Theme =
+  let key = current_name.trim()
+  if eq_ignore_ascii_case(key, "pierre-dark") then Theme.pierre_light()
+  else if eq_ignore_ascii_case(key, "pierre-light") then Theme.github_dark()
+  else if eq_ignore_ascii_case(key, "github-dark") then Theme.catppuccin_mocha()
+  else Theme.pierre_dark()
+
 pub def status_color(status : FileStatus, theme : Theme) -> u32 =
   case status of
     .Added       -> theme.status_added
@@ -339,11 +186,249 @@ pub def status_color(status : FileStatus, theme : Theme) -> u32 =
     .Untracked   -> theme.status_untracked
     .Conflicted  -> theme.status_conflict
 
---- Maps a `syntax.Tone` to a `SpanStyle` with `bg = 0` so renderers can layer row diff tints.
-pub def tone_style(tone : Tone, theme : Theme) -> SpanStyle =
+--- Alpha-blends `fg_rgba` over opaque `bg_rgba` in linear sRGB, returning opaque `0xRRGGBBFF`.
+pub def blend_over(fg_rgba, bg_rgba : u32) -> u32 =
+  let a_byte = rgba_a(fg_rgba)
+  if a_byte == 255u8 then return fg_rgba
+  if a_byte == 0u8 then return bg_rgba | 0xffu32
+  let fg = from_rgba_u32(fg_rgba)
+  let bg = from_rgba_u32(bg_rgba)
+  let inv = 1.0f32 - fg.a
+  to_rgba_u32(Rgba.new(fg.r * fg.a + bg.r * inv, fg.g * fg.a + bg.g * inv, fg.b * fg.a + bg.b * inv, 1.0f32))
+
+--- True when `rgba` has light-background relative luminance in linear sRGB.
+pub def is_light_color(rgba : u32) -> bool =
+  let c = from_rgba_u32(rgba)
+  0.2126f32 * c.r + 0.7152f32 * c.g + 0.0722f32 * c.b > 0.22f32
+
+--- Single-pass JSONC stripper removing `//`, `/* */`, and trailing commas while preserving strings.
+pub def strip_jsonc(raw : str) -> str =
+  let n = raw.len()
+  let out = std.bytes.Bytes.with_capacity(n)
+  let i : u64 = 0
+  let in_str = false
+  let escaped = false
+  while i < n
+    let b = raw.byte(i)
+    if in_str then
+      out.push_byte(b)
+      if escaped then escaped = false
+      else if b == '\\' then escaped = true
+      else if b == '"' then in_str = false
+      i += 1
+    else if b == '"' then
+      in_str = true
+      out.push_byte(b)
+      i += 1
+    else if b == '/' and i + 1 < n and raw.byte(i + 1) == '/' then
+      i += 2
+      while i < n and raw.byte(i) != '\n'
+        i += 1
+    else if b == '/' and i + 1 < n and raw.byte(i + 1) == '*' then
+      i += 2
+      while i < n
+        let cb = raw.byte(i)
+        if cb == '*' and i + 1 < n and raw.byte(i + 1) == '/' then
+          i += 2
+          break
+        if cb == '\n' then out.push_byte('\n')
+        i += 1
+    else if b == ',' then
+      let j = skip_ws_and_comments(raw, i + 1)
+      if j < n and (raw.byte(j) == '}' or raw.byte(j) == ']') then i += 1
+      else
+        out.push_byte(b)
+        i += 1
+    else
+      out.push_byte(b)
+      i += 1
+  std.text.from_utf8_lossy(out.view_of())
+
+def skip_ws_and_comments(raw : str, start : u64) -> u64 =
+  let n = raw.len()
+  let j = start
+  while j < n
+    let b = raw.byte(j)
+    if b == ' ' or b == '\t' or b == '\n' or b == '\r' then j += 1
+    else if b == '/' and j + 1 < n and raw.byte(j + 1) == '/' then
+      j += 2
+      while j < n and raw.byte(j) != '\n'
+        j += 1
+    else if b == '/' and j + 1 < n and raw.byte(j + 1) == '*' then
+      j += 2
+      while j < n
+        if raw.byte(j) == '*' and j + 1 < n and raw.byte(j + 1) == '/' then
+          j += 2
+          break
+        j += 1
+    else return j
+  n
+
+--- Parses a VS Code / TextMate JSONC theme string into a complete `Theme`.
+pub def parse_vscode_theme(raw : str, fallback_name : str) -> Theme
+  fails ThemeError =
+  let cleaned = strip_jsonc(raw)
+  try
+    parse_vscode_json(cleaned, fallback_name)?
+  catch
+    ThemeError.InvalidJson { message } -> fail ThemeError.InvalidJson { message }
+    ThemeError.EmptyTheme -> fail ThemeError.EmptyTheme
+    err -> fail ThemeError.InvalidJson { message = err.format() }
+
+def parse_vscode_json(cleaned : str, fallback_name : str) -> Theme
+  fails Bad, ThemeError =
+  let root = Cursor.new(cleaned)
+  let _ = root.raw()?
+  if root.kind()? != Kind.Object then
+    fail ThemeError.InvalidJson { message = "root JSON value must be an object" }
+  let colors_opt = root.opt_field("colors")?
+  let tokens_opt = root.opt_field("tokenColors")?
+  if colors_opt.is_none() and tokens_opt.is_none() then
+    fail ThemeError.EmptyTheme
+  let raw_name = root.opt_str("name")? ?? ""
+  let theme_name =
+    if not raw_name.trim().is_empty() then raw_name.trim().clone()
+    else if not fallback_name.trim().is_empty() then fallback_name.trim().clone()
+    else "custom"
+  let type_str = root.opt_str("type")? ?? ""
+  let explicit_bg : Option u32 =
+    case colors_opt of
+      .Some(c) ->
+        if c.kind()? == Kind.Object then
+          case c.opt_str("editor.background")? of
+            .Some(hex) -> parse_hex(hex.trim())
+            .None      -> .None
+        else .None
+      .None -> .None
+  let light =
+    if eq_ignore_ascii_case(type_str, "light") or eq_ignore_ascii_case(type_str, "hclight") then true
+    else if eq_ignore_ascii_case(type_str, "dark") or eq_ignore_ascii_case(type_str, "hcdark") then false
+    else
+      case explicit_bg of
+        .Some(bg_c) -> is_light_color(bg_c)
+        .None       -> false
+  let t = if light then Theme.pierre_light() else Theme.pierre_dark()
+  t.name = theme_name
+  t.is_light = light
+  if explicit_bg is .Some(bg_c) then t.bg = bg_c | 0xffu32
+  if colors_opt is .Some(c) and c.kind()? == Kind.Object then
+    apply_vscode_colors(c, mut t)?
+  if tokens_opt is .Some(tk) and tk.kind()? == Kind.Array then
+    apply_vscode_token_colors(tk, mut t)?
+  t
+
+def apply_vscode_colors(colors_cur : Cursor, mut t : Theme)
+  fails Bad =
+  let c = colors_cur
+  let sel_raw : Option u32 = .None
+  let add_word_raw : Option u32 = .None
+  let del_word_raw : Option u32 = .None
+  while c.next_field()? is .Some(f)
+    if f.value.kind()? != Kind.Str then continue
+    let val = f.value.as_str()?
+    let parsed = case parse_hex(val.trim()) of
+      .Some(col) -> col
+      .None      -> continue
+    if f.key_eq("list.activeSelectionBackground") then sel_raw = .Some(parsed)
+    else if f.key_eq("diffEditor.insertedTextBackground") then add_word_raw = .Some(parsed)
+    else if f.key_eq("diffEditor.removedTextBackground") then del_word_raw = .Some(parsed)
+    else
+      let col = blend_over(parsed, t.bg)
+      if f.key_eq("editor.foreground") then
+        t.fg = col
+        t.plain = col
+        t.variable = col
+      else if f.key_eq("sideBar.background") then t.surface = col
+      else if f.key_eq("editorWidget.background") then t.overlay_bg = col
+      else if f.key_eq("sideBar.border") or f.key_eq("panel.border") then t.border = col
+      else if f.key_eq("editorLineNumber.foreground") then
+        t.fg_muted = col
+        t.notice_fg = col
+      else if f.key_eq("focusBorder") then
+        t.accent = col
+        t.overlay_border = col
+        t.expand_fg = col
+      else if f.key_eq("editorGroupHeader.tabsBackground") then
+        t.header_bg = col
+        t.sticky_bg = col
+      else if f.key_eq("diffEditor.insertedLineBackground") then t.add_bg = col
+      else if f.key_eq("diffEditor.removedLineBackground") then t.del_bg = col
+      else if f.key_eq("diffEditor.diagonalFill") then t.filler_bg = col
+      else if f.key_eq("editorGutter.addedBackground") or f.key_eq("gitDecoration.addedResourceForeground") then
+        t.add_gutter_fg = col
+        t.status_added = col
+      else if f.key_eq("editorGutter.deletedBackground") or f.key_eq("gitDecoration.deletedResourceForeground") then
+        t.del_gutter_fg = col
+        t.status_deleted = col
+      else if f.key_eq("gitDecoration.modifiedResourceForeground") then t.status_modified = col
+      else if f.key_eq("gitDecoration.untrackedResourceForeground") then t.status_untracked = col
+      else if f.key_eq("gitDecoration.conflictingResourceForeground") then t.status_conflict = col
+      else if f.key_eq("gitDecoration.renamedResourceForeground") then t.status_renamed = col
+      else if f.key_eq("editor.findMatchBackground") then
+        t.search_active_bg = col
+        t.search_active_fg = if is_light_color(col) then 0x1f2328ff else 0x0d1117ff
+      else if f.key_eq("editor.findMatchHighlightBackground") then t.search_match_bg = col
+      else if f.key_eq("merge.currentContentBackground") then t.conflict_ours_bg = col
+      else if f.key_eq("merge.incomingContentBackground") then t.conflict_theirs_bg = col
+      else if f.key_eq("merge.currentHeaderBackground") then t.conflict_marker_bg = col
+  if sel_raw is .Some(p) then t.selection_bg = blend_over(p, t.surface)
+  if add_word_raw is .Some(p) then t.add_word_bg = blend_over(p, t.add_bg)
+  if del_word_raw is .Some(p) then t.del_word_bg = blend_over(p, t.del_bg)
+
+def apply_vscode_token_colors(tokens_cur : Cursor, mut t : Theme)
+  fails Bad =
+  let arr = tokens_cur
+  while arr.next_elem()? is .Some(entry)
+    if entry.kind()? != Kind.Object then continue
+    let settings = case entry.opt_field("settings")? of
+      .Some(s) -> s
+      .None    -> continue
+    if settings.kind()? != Kind.Object then continue
+    let fg_hex = case settings.opt_str("foreground")? of
+      .Some(s) -> s
+      .None    -> continue
+    let fg = case parse_hex(fg_hex.trim()) of
+      .Some(col) -> blend_over(col, t.bg)
+      .None      -> continue
+    if entry.opt_field("scope")? is .Some(sc_cur) then
+      case sc_cur.kind()? of
+        .Str -> apply_scope_csv(sc_cur.as_str()?, fg, mut t)
+        .Array ->
+          let sc_arr = sc_cur
+          while sc_arr.next_elem()? is .Some(el)
+            if el.kind()? == Kind.Str then apply_scope_csv(el.as_str()?, fg, mut t)
+        _ -> ()
+
+def apply_scope_csv(scope_csv : str, fg : u32, mut t : Theme) =
+  for part in scope_csv.split(",")
+    let sc = part.trim()
+    if sc.is_empty() then continue
+    if scope_has(sc, "comment") then t.comment = fg
+    else if scope_has(sc, "string") then t.string_lit = fg
+    else if scope_has(sc, "constant.numeric") then t.number = fg
+    else if scope_has(sc, "keyword.operator") then t.operator = fg
+    else if scope_has(sc, "keyword") or scope_has(sc, "storage") then t.keyword = fg
+    else if scope_has(sc, "entity.name.type") or scope_has(sc, "entity.name.class") or scope_has(sc, "entity.name.struct") or scope_has(sc, "entity.name.enum") or scope_has(sc, "support.type") or scope_has(sc, "support.class") then t.ty = fg
+    else if scope_has(sc, "entity.name.function") or scope_has(sc, "support.function") or scope_has(sc, "meta.function-call") then t.func = fg
+    else if scope_has(sc, "variable.parameter") then t.parameter = fg
+    else if scope_has(sc, "variable.other.property") or scope_has(sc, "variable.other.member") or scope_has(sc, "entity.other.attribute-name") or scope_has(sc, "support.type.property-name") then t.property = fg
+    else if scope_has(sc, "constant.language") or scope_has(sc, "constant") then t.constant = fg
+    else if scope_has(sc, "variable") then t.variable = fg
+    else if scope_has(sc, "punctuation") then t.punctuation = fg
+    else if scope_has(sc, "markup.inserted") then t.addition = fg
+    else if scope_has(sc, "markup.deleted") then t.deletion = fg
+    else if scope_has(sc, "markup.heading") or scope_has(sc, "meta.diff.header") then t.info = fg
+
+def scope_has(sc, prefix : str) -> bool =
+  if sc.len() < prefix.len() then return false
+  for i in 0u64..prefix.len()
+    if ascii_lower(sc.byte(i)) != ascii_lower(prefix.byte(i)) then return false
+  sc.len() == prefix.len() or sc.byte(prefix.len()) == '.' or sc.byte(prefix.len()) == ' '
+
+def tone_style(tone : Tone, theme : Theme) -> SpanStyle =
   case tone of
     .Plain       -> SpanStyle.with_fg(theme.plain)
-    .Space       -> SpanStyle.plain()
+    .Space       -> SpanStyle {}
     .Keyword     -> SpanStyle.with_fg(theme.keyword)
     .StringLit   -> SpanStyle.with_fg(theme.string_lit)
     .Comment     -> SpanStyle { fg = theme.comment, italic = true }
@@ -359,23 +444,6 @@ pub def tone_style(tone : Tone, theme : Theme) -> SpanStyle =
     .Addition    -> SpanStyle.with_fg(theme.addition)
     .Deletion    -> SpanStyle.with_fg(theme.deletion)
     .Info        -> SpanStyle.with_fg(theme.info)
-
---- Detects the `pkg/syntax` language for a file path (kept for backward compatibility).
-pub def detect_lang(path : str) -> Lang =
-  case lex_detect_lang_id(path) of
-    .Blood | .BloodMl -> Lang.Blood
-    .Rust -> Lang.Rust
-    .WebScript -> Lang.WebScript
-    .Python -> Lang.Python
-    .Shell -> Lang.Shell
-    .Json -> Lang.Json
-    .C | .Cpp -> Lang.C
-    .Sql -> Lang.Sql
-    .Diff -> Lang.Diff
-    _ -> Lang.Plain
-
---- Detects the full 30-language `pdiff_core.lex.LangId` for a file path.
-pub def detect_lang_id(path : str) -> LangId = lex_detect_lang_id(path)
 
 --- Splits and merges `spans` with sorted `intraline` byte ranges, applying `word_bg` while
 --- preserving each token's syntax foreground and font attributes.
@@ -406,8 +474,7 @@ pub def merge_intraline_spans(
       else
         let is_lo = if intraline[j].start < text_len then intraline[j].start else text_len
         let is_hi = if intraline[j].end < text_len then intraline[j].end else text_len
-        if is_hi <= is_lo or is_hi <= cur then
-          j += 1
+        if is_hi <= is_lo or is_hi <= cur then j += 1
         else if is_lo >= end then
           out.push(StyledSpan { start = cur, end, style = sp.style })
           cur = end
@@ -430,11 +497,9 @@ pub def merge_intraline_spans(
   out
 
 --- Highlights every row in `loaded` in place using the 30-language stateful `pdiff_core.lex`
---- engine with separate old-side and new-side states, sets `loaded.lang_name`, and layers
---- `add_word_bg` / `del_word_bg` over syntax spans wherever `row.intraline` is present.
+--- engine with separate old/new states, sets `loaded.lang_name`, and layers intraline `word_bg`.
 pub def highlight_file_diff(mut loaded : LoadedFileDiff, theme : Theme) =
-  let first_line = first_code_line(loaded)
-  let lang = detect_lang_with_shebang(loaded.path, first_line)
+  let lang = detect_lang_with_shebang(loaded.path, first_code_line(loaded))
   loaded.lang_name = lex_lang_name(lang)
   let old_state = LexState.initial()
   let new_state = LexState.initial()
@@ -454,6 +519,11 @@ pub def highlight_file_diff(mut loaded : LoadedFileDiff, theme : Theme) =
       .Notice ->
         if row.text.len() > 0 then
           row.spans.push(StyledSpan { start = 0, end = row.text.len(), style = notice_style })
+      .ConflictMarker ->
+        old_state.reset()
+        new_state.reset()
+        if row.text.len() > 0 then
+          row.spans.push(StyledSpan { start = 0, end = row.text.len(), style = conflict_style })
       .Context ->
         if old_state == new_state then
           lex_lang_line(lang, mut new_state, row.text, mut raw)
@@ -472,11 +542,6 @@ pub def highlight_file_diff(mut loaded : LoadedFileDiff, theme : Theme) =
         push_styled(raw, theme, mut row.spans)
         if not row.intraline.is_empty() then
           row.spans = merge_intraline_spans(row.spans, row.intraline, row.text.len(), theme.add_word_bg, theme.plain)
-      .ConflictMarker ->
-        old_state.reset()
-        new_state.reset()
-        if row.text.len() > 0 then
-          row.spans.push(StyledSpan { start = 0, end = row.text.len(), style = conflict_style })
       .ConflictOurs ->
         lex_lang_line(lang, mut old_state, row.text, mut raw)
         push_styled(raw, theme, mut row.spans)

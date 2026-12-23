@@ -8,6 +8,16 @@ pub enum FocusPane {
     Diff
 }
 
+/// Strict discriminated union for active modal or inline overlay state.
+@derive(Eq, Show)
+pub enum Overlay {
+    None
+    FilePicker { query: str, cursor: u64, hits: Vec<pdiff_core.model.FuzzyHit> }
+    CommandPalette { query: str, cursor: u64, hits: Vec<pdiff_core.model.FuzzyHit> }
+    Search { query: str }
+    NoteEditor { row_idx: u64, body: str }
+}
+
 /// Pure user/UI actions processed by `update`.
 @derive(Copy, Eq, Show)
 pub enum Action {
@@ -32,7 +42,6 @@ pub enum Action {
     ToggleViewMode
     SetViewMode { mode: pdiff_core.model.ViewMode }
     ToggleWrap
-    SetWrap { wrap: bool }
     ScrollX { delta: i64 }
     ScrollXReset
     ExpandGap { gap_idx: u64 }
@@ -50,15 +59,13 @@ pub enum Action {
     OverlayConfirm
     NextMatch
     PrevMatch
-    RunCommand { id: pdiff_core.model.CommandId }
     CopyFilePath
     CopyCurrentHunk
     CopyCurrentLine
     ToggleIgnoreWhitespace
     ToggleDiffAlgorithm
-    SetDiffOpts { opts: pdiff_core.model.DiffOpts }
     CycleTheme
-    SetThemeByName { idx: u64 }
+    SetTheme { preset: pdiff_core.highlight.ThemePreset }
     ToggleViewed
     NextUnviewedFile
     ClearAllViewed
@@ -67,11 +74,18 @@ pub enum Action {
     StageCurrentHunk
     UnstageCurrentHunk
     ResolveActiveConflict { choice: pdiff_core.model.ConflictChoice }
-    SetWatching { on: bool }
-    WatchReload
     SetViewport { rows: u64, cols: u64 }
     Reload
     Quit
+}
+
+/// Command palette entry dispatching an `Action` directly.
+@derive(Eq, Show)
+pub struct CommandSpec {
+    pub title: str
+    pub shortcut: str
+    pub category: str
+    pub action: Action
 }
 
 /// Side effects requested by `update` for the shell/runtime to perform.
@@ -86,13 +100,15 @@ pub enum Effect {
     Quit
 }
 
-/// Full UI-independent application state.
+/// Full UI-independent application state. `diffs[selected_file]` is the single source of truth
+/// for loaded file diffs (zero clones on file switch or theme re-highlight).
 pub struct AppState {
     pub session: pdiff_core.model.DiffSession
     pub theme: pdiff_core.highlight.Theme
     pub tree: pdiff_core.tree.FileTree
+    pub diffs: Vec<Option<pdiff_core.model.LoadedFileDiff>> = []
+    pub diff_rev: u64 = 0
     pub selected_file: u64 = 0
-    pub sidebar_cursor: u64 = 0
     pub tree_cursor: u64 = 0
     pub tree_scroll: u64 = 0
     pub sidebar_open: bool = true
@@ -102,109 +118,106 @@ pub struct AppState {
     pub diff_opts: pdiff_core.model.DiffOpts = pdiff_core.model.DiffOpts {}
     pub watching: bool = false
     pub is_patch_mode: bool = false
-    pub active_diff: Option<pdiff_core.model.LoadedFileDiff> = .None
     pub scroll_y: u64 = 0
     pub scroll_x: u64 = 0
     pub viewport_rows: u64 = 24
     pub viewport_cols: u64 = 80
     pub status_msg: str = ""
-    pub overlay: pdiff_core.model.OverlayMode = .None
-    pub overlay_query: str = ""
-    pub overlay_cursor: u64 = 0
-    pub picker_hits: Vec<pdiff_core.model.FuzzyHit> = []
-    pub commands: Vec<pdiff_core.model.CommandSpec> = []
+    pub overlay: Overlay = .None
+    pub commands: Vec<CommandSpec> = []
     pub search_query: str = ""
     pub search_matches: Vec<pdiff_core.model.SearchMatch> = []
     pub active_match: Option<u64> = .None
     pub notes: Vec<pdiff_core.model.ReviewNote> = []
-    pub note_target_row: u64 = 0
-    priv cache: Vec<Option<pdiff_core.model.LoadedFileDiff>> = []
 }
 
 /// Built-in command palette catalog.
-pub fn default_commands() -> Vec<pdiff_core.model.CommandSpec> {
-    [pdiff_core.model.CommandSpec { id: .ToggleSplit, title: "Toggle split / unified view", shortcut: "s", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleWrap, title: "Toggle line wrap", shortcut: "w", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleSidebar, title: "Toggle file sidebar", shortcut: "b", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleIgnoreWhitespace, title: "Toggle ignore whitespace", shortcut: "W", category: "Diff" }, pdiff_core.model.CommandSpec { id: .ToggleDiffAlgorithm, title: "Toggle minimal diff algorithm", shortcut: "A", category: "Diff" }, pdiff_core.model.CommandSpec { id: .CycleTheme, title: "Cycle color theme", shortcut: "t", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemePierreDark, title: "Theme: Pierre Dark", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemePierreLight, title: "Theme: Pierre Light", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemeGithubDark, title: "Theme: GitHub Dark", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemeCatppuccinMocha, title: "Theme: Catppuccin Mocha", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ToggleViewed, title: "Toggle file viewed", shortcut: "v", category: "Review" }, pdiff_core.model.CommandSpec { id: .NextUnviewedFile, title: "Next unviewed file", shortcut: "]v", category: "Review" }, pdiff_core.model.CommandSpec { id: .ClearAllViewed, title: "Clear all viewed marks", shortcut: "", category: "Review" }, pdiff_core.model.CommandSpec { id: .AddNote, title: "Add or edit review note", shortcut: "c", category: "Review" }, pdiff_core.model.CommandSpec { id: .ExportNotesMarkdown, title: "Export review notes (Markdown)", shortcut: "M", category: "Review" }, pdiff_core.model.CommandSpec { id: .StageHunk, title: "Stage current hunk", shortcut: "a", category: "Git" }, pdiff_core.model.CommandSpec { id: .UnstageHunk, title: "Unstage current hunk", shortcut: "x", category: "Git" }, pdiff_core.model.CommandSpec { id: .AcceptOurs, title: "Conflict: accept ours", shortcut: "1", category: "Conflict" }, pdiff_core.model.CommandSpec { id: .AcceptTheirs, title: "Conflict: accept theirs", shortcut: "2", category: "Conflict" }, pdiff_core.model.CommandSpec { id: .AcceptBoth, title: "Conflict: accept both", shortcut: "3", category: "Conflict" }, pdiff_core.model.CommandSpec { id: .ExpandAllContext, title: "Expand all hidden context", shortcut: "E", category: "Diff" }, pdiff_core.model.CommandSpec { id: .CollapseAllDirs, title: "Collapse all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .ExpandAllDirs, title: "Expand all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .CopyFilePath, title: "Copy active file path", shortcut: "y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentHunk, title: "Copy current hunk patch", shortcut: "Y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentLine, title: "Copy current line text", shortcut: "", category: "Copy" }, pdiff_core.model.CommandSpec { id: .ReloadDiff, title: "Reload diff", shortcut: "r", category: "Diff" }, pdiff_core.model.CommandSpec { id: .NextHunk, title: "Jump to next hunk", shortcut: "]c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevHunk, title: "Jump to previous hunk", shortcut: "[c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .NextFile, title: "Next changed file", shortcut: "]f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevFile, title: "Previous changed file", shortcut: "[f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .Quit, title: "Quit pdiff", shortcut: "q", category: "App" }]
+pub fn default_commands() -> Vec<CommandSpec> {
+    [CommandSpec { title: "Toggle split / unified view", shortcut: "s", category: "View", action: .ToggleViewMode }, CommandSpec { title: "Toggle line wrap", shortcut: "w", category: "View", action: .ToggleWrap }, CommandSpec { title: "Toggle file sidebar", shortcut: "b", category: "View", action: .ToggleSidebar }, CommandSpec { title: "Toggle ignore whitespace", shortcut: "W", category: "Diff", action: .ToggleIgnoreWhitespace }, CommandSpec { title: "Toggle minimal diff algorithm", shortcut: "A", category: "Diff", action: .ToggleDiffAlgorithm }, CommandSpec { title: "Cycle color theme", shortcut: "t", category: "Theme", action: .CycleTheme }, CommandSpec { title: "Theme: Pierre Dark", shortcut: "", category: "Theme", action: .SetTheme { preset: .PierreDark } }, CommandSpec { title: "Theme: Pierre Light", shortcut: "", category: "Theme", action: .SetTheme { preset: .PierreLight } }, CommandSpec { title: "Theme: GitHub Dark", shortcut: "", category: "Theme", action: .SetTheme { preset: .GithubDark } }, CommandSpec { title: "Theme: Catppuccin Mocha", shortcut: "", category: "Theme", action: .SetTheme { preset: .CatppuccinMocha } }, CommandSpec { title: "Toggle file viewed", shortcut: "v", category: "Review", action: .ToggleViewed }, CommandSpec { title: "Next unviewed file", shortcut: "]v", category: "Review", action: .NextUnviewedFile }, CommandSpec { title: "Clear all viewed marks", shortcut: "", category: "Review", action: .ClearAllViewed }, CommandSpec { title: "Add or edit review note", shortcut: "c", category: "Review", action: .OpenNoteEditor }, CommandSpec { title: "Export review notes (Markdown)", shortcut: "M", category: "Review", action: .ExportNotesMarkdown }, CommandSpec { title: "Stage current hunk", shortcut: "a", category: "Git", action: .StageCurrentHunk }, CommandSpec { title: "Unstage current hunk", shortcut: "x", category: "Git", action: .UnstageCurrentHunk }, CommandSpec { title: "Conflict: accept ours", shortcut: "1", category: "Conflict", action: .ResolveActiveConflict { choice: .Ours } }, CommandSpec { title: "Conflict: accept theirs", shortcut: "2", category: "Conflict", action: .ResolveActiveConflict { choice: .Theirs } }, CommandSpec { title: "Conflict: accept both", shortcut: "3", category: "Conflict", action: .ResolveActiveConflict { choice: .Both } }, CommandSpec { title: "Expand all hidden context", shortcut: "E", category: "Diff", action: .ExpandAllGaps }, CommandSpec { title: "Collapse all folders", shortcut: "", category: "Tree", action: .CollapseAllDirs }, CommandSpec { title: "Expand all folders", shortcut: "", category: "Tree", action: .ExpandAllDirs }, CommandSpec { title: "Copy active file path", shortcut: "y", category: "Copy", action: .CopyFilePath }, CommandSpec { title: "Copy current hunk patch", shortcut: "Y", category: "Copy", action: .CopyCurrentHunk }, CommandSpec { title: "Copy current line text", shortcut: "", category: "Copy", action: .CopyCurrentLine }, CommandSpec { title: "Reload diff", shortcut: "r", category: "Diff", action: .Reload }, CommandSpec { title: "Jump to next hunk", shortcut: "]c", category: "Navigate", action: .NextHunk }, CommandSpec { title: "Jump to previous hunk", shortcut: "[c", category: "Navigate", action: .PrevHunk }, CommandSpec { title: "Next changed file", shortcut: "]f", category: "Navigate", action: .NextFile }, CommandSpec { title: "Previous changed file", shortcut: "[f", category: "Navigate", action: .PrevFile }, CommandSpec { title: "Quit pdiff", shortcut: "q", category: "App", action: .Quit }]
 }
 
-/// Constructs initial `AppState` for `session` using `Theme.pierre_dark()`.
-pub fn AppState.new(move session: pdiff_core.model.DiffSession) -> AppState {
-    AppState.with_theme(move session, pdiff_core.highlight.Theme.pierre_dark())
-}
-
-/// Constructs initial `AppState` for `session` with a custom `theme`.
-pub fn AppState.with_theme(move session: pdiff_core.model.DiffSession, move theme: pdiff_core.highlight.Theme) -> AppState {
+/// Constructs initial `AppState` for `session` with `theme` (defaults to `Theme.pierre_dark()`).
+pub fn AppState.new(move session: pdiff_core.model.DiffSession, move theme: pdiff_core.highlight.Theme = pdiff_core.highlight.Theme.pierre_dark()) -> AppState {
     let tree = pdiff_core.tree.FileTree.build(session.files)
     let init_cursor = tree.reveal_file(0) ?? 0
-    let cache = empty_cache(session.files.len())
-    let commands = default_commands()
-    let s = AppState { session, theme, tree, sidebar_cursor: init_cursor, tree_cursor: init_cursor, commands, cache }
+    let diffs = empty_diffs(session.files.len())
+    let s = AppState { session, theme, tree, diffs, tree_cursor: init_cursor, commands: default_commands() }
     sync_tree_scroll(mut s)
     s
 }
 
-/// Constructs initial `AppState` for a pre-parsed patch (`pdiff foo.patch` / `git diff | pdiff`),
-/// highlighting and caching every file diff immediately so switching files needs no I/O.
-pub fn AppState.from_patch(move session: pdiff_core.model.DiffSession, move preloaded: Vec<pdiff_core.model.LoadedFileDiff>) -> AppState {
-    let s = AppState.new(move session)
+/// Constructs initial `AppState` for a pre-parsed patch (`pdiff foo.patch` / `git diff | pdiff`).
+pub fn AppState.from_patch(move session: pdiff_core.model.DiffSession, move preloaded: Vec<pdiff_core.model.LoadedFileDiff>, move theme: pdiff_core.highlight.Theme = pdiff_core.highlight.Theme.pierre_dark()) -> AppState {
+    let s = AppState.new(move session, move theme)
     s.is_patch_mode = true
-    let i: u64 = 0
-    while i < preloaded.len() {
+    for i in 0u64..preloaded.len() {
         apply_loaded_diff(mut s, i, preloaded[i].clone())
-        i += 1
     }
     s
 }
 
-/// Replaces `s.session` (e.g. after `Effect.Reload`), preserving UI layout, `diff_opts`,
-/// `watching`, and scroll position when staying on the same file path.
+/// Replaces `s.session` (e.g. after `Effect.Reload`), preserving UI layout, `viewed` flags,
+/// `notes`, `diff_opts`, `watching`, and `scroll_y` when staying on the same file path.
 pub fn apply_session(mut s: AppState, move session: pdiff_core.model.DiffSession) -> Effect {
-    let prev_path = current_path(s)
+    let prev_path: Option<str> = if s.selected_file < s.session.files.len() { .Some(s.session.files[s.selected_file].path.clone()) } else { .None }
     let prev_scroll_y = s.scroll_y
-    let viewed_paths = collect_viewed_paths(s.session.files)
-    let next_idx = find_path_index(session.files, prev_path)
+    let viewed_paths: Vec<str> = []
+    for f in s.session.files {
+        if f.viewed { viewed_paths.push(f.path.clone()) }
+    }
+    let next_idx: u64 = 0
+    if prev_path is .Some(p) {
+        for i in 0u64..session.files.len() {
+            if session.files[i].path == p {
+                next_idx = i
+                break
+            }
+        }
+    }
     let same_file = {
         match prev_path {
             .Some(p) => next_idx < session.files.len() && session.files[next_idx].path == p,
             .None => false,
         }
     }
-    s.cache = empty_cache(session.files.len())
+    s.diffs = empty_diffs(session.files.len())
+    s.diff_rev += 1
     s.session = move session
-    restore_viewed_paths(mut s.session.files, viewed_paths)
+    if !viewed_paths.is_empty() {
+        for f in mut s.session.files {
+            for vp in viewed_paths {
+                if f.path == vp {
+                    f.viewed = true
+                    break
+                }
+            }
+        }
+    }
     s.tree = pdiff_core.tree.FileTree.build(s.session.files)
-    s.active_diff = .None
-    if same_file {
-        s.scroll_y = prev_scroll_y
-    } else {
+    if same_file { s.scroll_y = prev_scroll_y } else {
         s.scroll_y = 0
         s.scroll_x = 0
     }
     s.status_msg = ""
     s.overlay = .None
-    s.overlay_query = ""
-    s.overlay_cursor = 0
-    s.picker_hits = []
     s.search_matches = []
     s.active_match = .None
     if s.session.files.is_empty() {
         s.selected_file = 0
         s.tree_cursor = 0
-        s.sidebar_cursor = 0
         s.tree_scroll = 0
         s.scroll_y = 0
         s.scroll_x = 0;
         .None
     } else {
         s.selected_file = next_idx
-        let cur = s.tree.reveal_file(next_idx) ?? 0
-        s.tree_cursor = cur
-        s.sidebar_cursor = cur
+        s.tree_cursor = s.tree.reveal_file(next_idx) ?? 0
         sync_tree_scroll(mut s);
         .LoadFile { idx: next_idx }
     }
 }
 
-/// Highlights `loaded`, caches it at `idx`, syncs summary & tree stats, and installs it if selected.
+/// Highlights `loaded`, installs it into `s.diffs[idx]` (zero duplicate clone), and syncs stats.
 pub fn apply_loaded_diff(mut s: AppState, idx: u64, move loaded: pdiff_core.model.LoadedFileDiff) {
     pdiff_core.highlight.highlight_file_diff(mut loaded, s.theme)
     if idx < s.session.files.len() {
@@ -213,41 +226,33 @@ pub fn apply_loaded_diff(mut s: AppState, idx: u64, move loaded: pdiff_core.mode
         s.session.files[idx].is_binary = loaded.is_binary
     }
     s.tree.update_file_stats(idx, loaded.added, loaded.deleted)
-    ensure_cache_slot(mut s.cache, idx)
-    s.cache[idx] = .Some(loaded.clone())
-    if idx == s.selected_file {
-        s.active_diff = .Some(move loaded)
-        clamp_scroll_in_bounds(mut s)
-        if !s.search_query.is_empty() {
-            refresh_search(mut s, false)
+    if idx >= s.diffs.len() {
+        s.diffs.reserve(idx + 1 - s.diffs.len())
+        while s.diffs.len() <= idx {
+            s.diffs.push(.None)
         }
+    }
+    s.diffs[idx] = .Some(move loaded)
+    s.diff_rev += 1
+    if idx == s.selected_file {
+        clamp_scroll_in_bounds(mut s)
+        if !s.search_query.is_empty() { refresh_search(mut s, false) }
     }
 }
 
-/// Switches the active color `theme`, re-highlights `active_diff` and every cached file diff,
-/// and updates `s.status_msg`.
+/// Switches `s.theme` and re-highlights every loaded diff in `s.diffs` once (no double work).
 pub fn set_theme(mut s: AppState, move t: pdiff_core.highlight.Theme) {
     s.theme = move t
-    let taken = s.active_diff.take()
-    match move taken {
-        .None => (),
-        .Some(loaded) => {
-            pdiff_core.highlight.highlight_file_diff(mut loaded, s.theme)
-            s.active_diff = .Some(move loaded)
-        }
-    }
-    let i: u64 = 0
-    while i < s.cache.len() {
-        let entry = s.cache[i].take()
-        match move entry {
-            .None => (),
-            .Some(cached) => {
-                pdiff_core.highlight.highlight_file_diff(mut cached, s.theme)
-                s.cache[i] = .Some(move cached)
+    for slot in mut s.diffs {
+        match move slot.take() {
+            .Some(loaded) => {
+                pdiff_core.highlight.highlight_file_diff(mut loaded, s.theme)
+                slot = .Some(move loaded)
             }
+            .None => (),
         }
-        i += 1
     }
+    s.diff_rev += 1
     s.status_msg = "Theme: ${s.theme.name}"
 }
 
@@ -259,11 +264,11 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
             .None
         }
         .PageDown => {
-            scroll_down(mut s, page_step(s));
+            scroll_down(mut s, if s.viewport_rows > 1 { s.viewport_rows / 2 } else { 1 });
             .None
         }
         .PageUp => {
-            scroll_up(mut s, page_step(s));
+            scroll_up(mut s, if s.viewport_rows > 1 { s.viewport_rows / 2 } else { 1 });
             .None
         }
         .JumpTop => {
@@ -275,35 +280,27 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
             .None
         }
         .NextHunk => {
-            jump_next_hunk(mut s);
+            jump_hunk(mut s, true);
             .None
         }
         .PrevHunk => {
-            jump_prev_hunk(mut s);
+            jump_hunk(mut s, false);
             .None
         }
         .NextFile => {
-            let n = s.session.files.len()
-            if n > 0 && s.selected_file + 1 < n { select_file_at(mut s, s.selected_file + 1) } else { .None }
+            if s.selected_file + 1 < s.session.files.len() { select_file_at(mut s, s.selected_file + 1) } else { .None }
         }
         .PrevFile => {
-            if s.session.files.len() > 0 && s.selected_file > 0 { select_file_at(mut s, s.selected_file - 1) } else { .None }
+            if !s.session.files.is_empty() && s.selected_file > 0 { select_file_at(mut s, s.selected_file - 1) } else { .None }
         }
         .SelectFile { idx } => select_file_at(mut s, idx),
         .SidebarUp => {
-            if s.tree_cursor > 0 {
-                s.tree_cursor -= 1
-                s.sidebar_cursor = s.tree_cursor
-            }
+            if s.tree_cursor > 0 { s.tree_cursor -= 1 }
             sync_tree_scroll(mut s);
             .None
         }
         .SidebarDown => {
-            let n = s.tree.visible_len()
-            if n > 0 && s.tree_cursor + 1 < n {
-                s.tree_cursor += 1
-                s.sidebar_cursor = s.tree_cursor
-            }
+            if s.tree_cursor + 1 < s.tree.visible_len() { s.tree_cursor += 1 }
             sync_tree_scroll(mut s);
             .None
         }
@@ -323,7 +320,6 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
             match s.tree.reveal_file(s.selected_file) {
                 .Some(row) => {
                     s.tree_cursor = row
-                    s.sidebar_cursor = row
                     sync_tree_scroll(mut s)
                 }
                 .None => clamp_tree_cursor(mut s),
@@ -336,20 +332,11 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
             .None
         }
         .ToggleFocus => {
-            if s.sidebar_open {
-                s.focus = match s.focus {
-                    .Sidebar => .Diff,
-                    .Diff => .Sidebar,
-                }
-            } else { s.focus = .Diff };
+            s.focus = if s.sidebar_open && s.focus == .Diff { FocusPane.Sidebar } else { FocusPane.Diff };
             .None
         }
         .ToggleViewMode => {
-            let next = match s.view_mode {
-                .Unified => pdiff_core.model.ViewMode.Split,
-                .Split => pdiff_core.model.ViewMode.Unified,
-            }
-            set_view_mode(mut s, next);
+            set_view_mode(mut s, if s.view_mode == .Unified { pdiff_core.model.ViewMode.Split } else { pdiff_core.model.ViewMode.Unified });
             .None
         }
         .SetViewMode { mode } => {
@@ -365,14 +352,6 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
             };
             .None
         }
-        .SetWrap { wrap } => {
-            s.wrap_lines = wrap
-            if wrap { s.scroll_x = 0 } else {
-                let limit = max_scroll(s)
-                if s.scroll_y > limit { s.scroll_y = limit }
-            };
-            .None
-        }
         .ScrollX { delta } => {
             scroll_x_by(mut s, delta);
             .None
@@ -382,69 +361,51 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
             .None
         }
         .ExpandGap { gap_idx } => {
-            expand_active_gap(mut s, gap_idx);
+            expand_active(mut s, .Some(gap_idx));
             .None
         }
         .ExpandNearestGap => {
-            expand_nearest_gap(mut s);
+            if find_nearest_gap(s) is .Some(g) { expand_active(mut s, .Some(g)) };
             .None
         }
         .ExpandAllGaps => {
-            expand_all_active_gaps(mut s);
+            expand_active(mut s, .None);
             .None
         }
         .OpenFilePicker => {
-            s.overlay = .FilePicker
-            s.overlay_query = ""
-            s.overlay_cursor = 0
-            s.picker_hits = pdiff_core.tree.fuzzy_filter_files(s.session.files, "");
+            s.overlay = .FilePicker { query: "", cursor: 0, hits: pdiff_core.tree.fuzzy_filter_files(s.session.files, "") };
             .None
         }
         .OpenCommandPalette => {
-            s.overlay = .CommandPalette
-            s.overlay_query = ""
-            s.overlay_cursor = 0
-            s.picker_hits = pdiff_core.tree.fuzzy_filter_commands(s.commands, "");
+            s.overlay = .CommandPalette { query: "", cursor: 0, hits: filter_commands(s.commands, "") };
             .None
         }
         .OpenSearch => {
-            s.overlay = .Search
-            s.overlay_query = s.search_query.clone()
-            s.overlay_cursor = 0
-            s.picker_hits = [];
+            s.overlay = .Search { query: s.search_query.clone() };
             .None
         }
         .CloseOverlay => {
-            if s.overlay == .Search {
-                s.overlay = .None
-                s.overlay_query = ""
+            if (s.overlay is .Search { .. }) {
                 s.search_query = ""
                 s.search_matches = []
                 s.active_match = .None
-            } else {
-                s.overlay = .None
-                s.overlay_query = ""
-                s.overlay_cursor = 0
-                s.picker_hits = []
-            };
+            }
+            s.overlay = .None;
             .None
         }
         .ClearSearch => {
             s.search_query = ""
             s.search_matches = []
             s.active_match = .None
-            if s.overlay == .Search {
-                s.overlay = .None
-                s.overlay_query = ""
-            };
+            if (s.overlay is .Search { .. }) { s.overlay = .None };
             .None
         }
         .OverlayChar { ch } => {
-            overlay_type_char(mut s, ch);
+            overlay_edit(mut s, .Some(ch));
             .None
         }
         .OverlayBackspace => {
-            overlay_backspace(mut s);
+            overlay_edit(mut s, .None);
             .None
         }
         .OverlayUp => {
@@ -464,7 +425,6 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
             jump_match(mut s, false);
             .None
         }
-        .RunCommand { id } => run_command(mut s, id),
         .CopyFilePath => copy_file_path(mut s),
         .CopyCurrentHunk => copy_current_hunk(mut s),
         .CopyCurrentLine => copy_current_line(mut s),
@@ -473,20 +433,9 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
                 s.status_msg = "Patch input is pre-diffed";
                 .None
             } else {
-                let next_space = {
-                    match s.diff_opts.space {
-                        .Exact => pdiff_core.model.SpaceMode.IgnoreAll,
-                        .IgnoreAll => pdiff_core.model.SpaceMode.Exact,
-                    }
-                }
-                s.diff_opts = pdiff_core.model.DiffOpts { space: next_space, algo: s.diff_opts.algo }
-                let msg = {
-                    match next_space {
-                        .Exact => "Whitespace: exact",
-                        .IgnoreAll => "Whitespace: ignore all",
-                    }
-                }
-                apply_diff_opts_change(mut s, msg)
+                let next = if s.diff_opts.space == .Exact { pdiff_core.model.SpaceMode.IgnoreAll } else { pdiff_core.model.SpaceMode.Exact }
+                s.diff_opts = pdiff_core.model.DiffOpts { space: next, algo: s.diff_opts.algo }
+                invalidate_for_opts(mut s, if next == .Exact { "Whitespace: exact" } else { "Whitespace: ignore all" })
             }
         }
         .ToggleDiffAlgorithm => {
@@ -494,73 +443,52 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
                 s.status_msg = "Patch input is pre-diffed";
                 .None
             } else {
-                let next_algo = {
-                    match s.diff_opts.algo {
-                        .Standard => pdiff_core.model.AlgoMode.Minimal,
-                        .Minimal => pdiff_core.model.AlgoMode.Standard,
-                    }
-                }
-                s.diff_opts = pdiff_core.model.DiffOpts { space: s.diff_opts.space, algo: next_algo }
-                let msg = {
-                    match next_algo {
-                        .Standard => "Diff algorithm: standard",
-                        .Minimal => "Diff algorithm: minimal",
-                    }
-                }
-                apply_diff_opts_change(mut s, msg)
-            }
-        }
-        .SetDiffOpts { opts } => {
-            if s.is_patch_mode {
-                s.status_msg = "Patch input is pre-diffed";
-                .None
-            } else if s.diff_opts == opts { .None } else {
-                s.diff_opts = opts
-                apply_diff_opts_change(mut s, "")
+                let next = if s.diff_opts.algo == .Standard { pdiff_core.model.AlgoMode.Minimal } else { pdiff_core.model.AlgoMode.Standard }
+                s.diff_opts = pdiff_core.model.DiffOpts { space: s.diff_opts.space, algo: next }
+                invalidate_for_opts(mut s, if next == .Standard { "Diff algorithm: standard" } else { "Diff algorithm: minimal" })
             }
         }
         .CycleTheme => {
-            let next = pdiff_core.theme.next_builtin_theme(s.theme.name)
-            set_theme(mut s, move next);
+            set_theme(mut s, pdiff_core.highlight.next_builtin_theme(s.theme.name));
             .None
         }
-        .SetThemeByName { idx } => {
-            let chosen = {
-                match idx {
-                    0 => pdiff_core.highlight.Theme.pierre_dark(),
-                    1 => pdiff_core.highlight.Theme.pierre_light(),
-                    2 => pdiff_core.highlight.Theme.github_dark(),
-                    3 => pdiff_core.highlight.Theme.catppuccin_mocha(),
-                    _ => pdiff_core.highlight.Theme.pierre_dark(),
-                }
-            }
-            set_theme(mut s, move chosen);
+        .SetTheme { preset } => {
+            set_theme(mut s, pdiff_core.highlight.Theme.from_preset(preset));
             .None
         }
         .ToggleViewed => {
-            toggle_viewed(mut s);
+            if s.selected_file < s.session.files.len() {
+                let next = !s.session.files[s.selected_file].viewed
+                s.session.files[s.selected_file].viewed = next
+                s.status_msg = if next { "Marked viewed" } else { "Marked unviewed" }
+            };
             .None
         }
         .NextUnviewedFile => next_unviewed_file(mut s),
         .ClearAllViewed => {
-            clear_all_viewed(mut s);
+            for f in mut s.session.files {
+                f.viewed = false
+            }
+            s.status_msg = "Cleared all viewed marks";
             .None
         }
         .OpenNoteEditor => {
             open_note_editor(mut s);
             .None
         }
-        .ExportNotesMarkdown => export_notes_markdown(mut s),
+        .ExportNotesMarkdown => {
+            let md = pdiff_core.review.format_notes_markdown(s.notes, s.session.title)
+            if md.is_empty() {
+                s.status_msg = "No review notes to export";
+                .None
+            } else {
+                s.status_msg = "Copied ${s.notes.len()} review notes (Markdown)";
+                .CopyText { text: md, label: "review notes (Markdown)" }
+            }
+        }
         .StageCurrentHunk => stage_or_unstage_hunk(mut s, false),
         .UnstageCurrentHunk => stage_or_unstage_hunk(mut s, true),
         .ResolveActiveConflict { choice } => resolve_active_conflict(mut s, choice),
-        .SetWatching { on } => {
-            s.watching = on;
-            .None
-        }
-        .WatchReload => {
-            if s.is_patch_mode { .None } else { .Reload }
-        }
         .SetViewport { rows, cols } => {
             s.viewport_rows = if rows > 0 { rows } else { 1 }
             s.viewport_cols = if cols > 0 { cols } else { 1 }
@@ -578,25 +506,23 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
     }
 }
 
-/// Total rendered rows in the currently active file diff (`0` if none loaded).
-/// Uses `split_rows.len()` in `.Split` mode (when present) and `rows.len()` in `.Unified` mode.
+/// True when `s.diffs[s.selected_file]` holds a loaded diff.
+pub fn has_active_diff(s: AppState) -> bool {
+    s.selected_file < s.diffs.len() && (s.diffs[s.selected_file] is .Some(_))
+}
+
+/// Total rendered rows in the active file diff (`split_rows.len()` in `.Split`, else `rows.len()`).
 pub fn total_rows(s: AppState) -> u64 {
-    match s.active_diff {
+    if s.selected_file >= s.diffs.len() { return 0 }
+    match s.diffs[s.selected_file] {
         .None => 0,
         .Some(d) => {
-            match s.view_mode {
-                .Unified => d.rows.len(),
-                .Split => {
-                    if !d.split_rows.is_empty() { d.split_rows.len() } else { d.rows.len() }
-                }
-            }
+            if s.view_mode == .Split && !d.split_rows.is_empty() { d.split_rows.len() } else { d.rows.len() }
         }
     }
 }
 
-/// Maximum normal scroll offset.
-/// In unwrapped mode, aligns the last row with the bottom of the viewport (`total - viewport_rows`).
-/// In soft-wrap mode, logical rows may span multiple visual lines, so allows scrolling down to `total - 1`.
+/// Maximum normal scroll offset (`total - 1` when soft-wrapped; `total - viewport_rows` unwrapped).
 pub fn max_scroll(s: AppState) -> u64 {
     let total = total_rows(s)
     if s.wrap_lines {
@@ -604,9 +530,10 @@ pub fn max_scroll(s: AppState) -> u64 {
     } else if total > s.viewport_rows { total - s.viewport_rows } else { 0 }
 }
 
-/// Number of hunk anchors in the currently active file diff.
+/// Number of hunk anchors in the active file diff.
 pub fn hunk_count(s: AppState) -> u64 {
-    match s.active_diff {
+    if s.selected_file >= s.diffs.len() { return 0 }
+    match s.diffs[s.selected_file] {
         .Some(d) => d.hunks.len(),
         .None => 0,
     }
@@ -614,32 +541,29 @@ pub fn hunk_count(s: AppState) -> u64 {
 
 /// Zero-based index of the hunk at or immediately preceding `s.scroll_y`, if any hunks exist.
 pub fn current_hunk_index(s: AppState) -> Option<u64> {
-    match s.active_diff {
+    if s.selected_file >= s.diffs.len() { return .None }
+    match s.diffs[s.selected_file] {
         .None => .None,
         .Some(d) => {
-            if d.hunks.is_empty() { .None } else {
-                let best: u64 = 0
-                let i: u64 = 0
-                while i < d.hunks.len() {
-                    if hunk_row_idx(d.hunks[i], s.view_mode) <= s.scroll_y { best = i }
-                    i += 1
-                };
-                .Some(best)
-            }
+            if d.hunks.is_empty() { return .None }
+            let best: u64 = 0
+            for i in 0u64..d.hunks.len() {
+                if hunk_row_idx(d.hunks[i], s.view_mode) <= s.scroll_y { best = i }
+            };
+            .Some(best)
         }
     }
 }
 
 /// Header text (`@@ ... @@`) of the active hunk at `s.scroll_y` for the sticky hunk bar.
 pub fn active_hunk_header(s: AppState) -> Option<str> {
-    match s.active_diff {
+    if s.selected_file >= s.diffs.len() { return .None }
+    match s.diffs[s.selected_file] {
         .None => .None,
         .Some(d) => {
             match current_hunk_index(s) {
+                .Some(idx) => if idx < d.hunks.len() { .Some(d.hunks[idx].header.clone()) } else { .None },
                 .None => .None,
-                .Some(idx) => {
-                    if idx < d.hunks.len() { .Some(d.hunks[idx].header.clone()) } else { .None }
-                }
             }
         }
     }
@@ -650,12 +574,7 @@ pub fn selected_summary(s: AppState) -> Option<pdiff_core.model.FileSummary> {
     if s.selected_file < s.session.files.len() { .Some(s.session.files[s.selected_file].clone()) } else { .None }
 }
 
-/// True when the diff for file index `idx` is already present in the in-memory cache.
-pub fn is_file_cached(s: AppState, idx: u64) -> bool {
-    idx < s.cache.len() && (s.cache[idx] is .Some(_))
-}
-
-/// Number of files currently marked as viewed in `s.session.files`.
+/// Number of files currently marked as viewed.
 pub fn viewed_count(s: AppState) -> u64 {
     let count: u64 = 0
     for f in s.session.files {
@@ -683,61 +602,25 @@ pub fn note_at_row(s: AppState, path: str, row_idx: u64) -> Option<pdiff_core.mo
 
 /// Returns the `block_idx` of the conflict block enclosing or nearest to `s.scroll_y`, if any.
 pub fn active_conflict_block(s: AppState) -> Option<u64> {
-    match s.active_diff {
+    if s.selected_file >= s.diffs.len() { return .None }
+    match s.diffs[s.selected_file] {
         .None => .None,
         .Some(d) => {
             if d.conflicts.is_empty() { return .None }
-            let cur_row = current_unified_row(s, d) ?? 0
+            let cur_row = display_row_to_unified(d, s.view_mode, s.scroll_y) ?? 0
             for b in d.conflicts {
-                if cur_row >= b.start_row && cur_row <= b.end_row {
-                    return .Some(b.block_idx)
-                }
+                if cur_row >= b.start_row && cur_row <= b.end_row { return .Some(b.block_idx) }
             }
             let best_idx = d.conflicts[0].block_idx
-            let best_dist = abs_diff(d.conflicts[0].start_row, cur_row)
-            let i: u64 = 1
-            while i < d.conflicts.len() {
-                let dist = abs_diff(d.conflicts[i].start_row, cur_row)
+            let best_dist = abs_u64(d.conflicts[0].start_row, cur_row)
+            for i in 1u64..d.conflicts.len() {
+                let dist = abs_u64(d.conflicts[i].start_row, cur_row)
                 if dist < best_dist {
                     best_dist = dist
                     best_idx = d.conflicts[i].block_idx
                 }
-                i += 1
             };
             .Some(best_idx)
-        }
-    }
-}
-
-priv fn hunk_row_idx(h: pdiff_core.model.HunkAnchor, mode: pdiff_core.model.ViewMode) -> u64 {
-    match mode {
-        .Unified => h.row_idx,
-        .Split => h.split_row_idx,
-    }
-}
-
-priv fn match_display_row(m: pdiff_core.model.SearchMatch, mode: pdiff_core.model.ViewMode) -> u64 {
-    match mode {
-        .Unified => m.row_idx,
-        .Split => m.split_row_idx,
-    }
-}
-
-priv fn empty_cache(n: u64) -> Vec<Option<pdiff_core.model.LoadedFileDiff>> {
-    let out: Vec<Option<pdiff_core.model.LoadedFileDiff>> = Vec.with_capacity<Option<pdiff_core.model.LoadedFileDiff>>(n)
-    let i: u64 = 0
-    while i < n {
-        out.push(.None)
-        i += 1
-    }
-    out
-}
-
-priv fn ensure_cache_slot(mut cache: Vec<Option<pdiff_core.model.LoadedFileDiff>>, idx: u64) {
-    if idx >= cache.len() {
-        cache.reserve(idx + 1 - cache.len())
-        while cache.len() <= idx {
-            cache.push(.None)
         }
     }
 }
@@ -747,8 +630,7 @@ pub fn sidebar_visible_rows(s: AppState) -> u64 {
     if s.viewport_rows > 1 { s.viewport_rows - 1 } else { 1 }
 }
 
-/// Keeps `s.tree_cursor` visible within `[s.tree_scroll, s.tree_scroll + sidebar_visible_rows(s))`
-/// and clamps `s.tree_scroll` whenever the visible tree shrinks.
+/// Keeps `s.tree_cursor` visible within `[s.tree_scroll, s.tree_scroll + sidebar_visible_rows(s))`.
 pub fn sync_tree_scroll(mut s: AppState) {
     let total = s.tree.visible_len()
     let rows = sidebar_visible_rows(s)
@@ -756,21 +638,56 @@ pub fn sync_tree_scroll(mut s: AppState) {
         s.tree_scroll = 0
         return
     }
-    if s.tree_cursor < s.tree_scroll {
-        s.tree_scroll = s.tree_cursor
-    } else if s.tree_cursor >= s.tree_scroll + rows {
-        s.tree_scroll = s.tree_cursor - rows + 1
-    }
+    if s.tree_cursor < s.tree_scroll { s.tree_scroll = s.tree_cursor } else if s.tree_cursor >= s.tree_scroll + rows { s.tree_scroll = s.tree_cursor - rows + 1 }
     let max_top = if total > rows { total - rows } else { 0 }
-    if s.tree_scroll > max_top {
-        s.tree_scroll = max_top
+    if s.tree_scroll > max_top { s.tree_scroll = max_top }
+}
+
+priv fn hunk_row_idx(h: pdiff_core.model.HunkAnchor, mode: pdiff_core.model.ViewMode) -> u64 {
+    if mode == .Split { h.split_row_idx } else { h.row_idx }
+}
+
+priv fn match_display_row(m: pdiff_core.model.SearchMatch, mode: pdiff_core.model.ViewMode) -> u64 {
+    if mode == .Split { m.split_row_idx } else { m.row_idx }
+}
+
+priv fn abs_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn empty_diffs(n: u64) -> Vec<Option<pdiff_core.model.LoadedFileDiff>> {
+    let out: Vec<Option<pdiff_core.model.LoadedFileDiff>> = Vec.with_capacity<Option<pdiff_core.model.LoadedFileDiff>>(n)
+    for _ in 0u64..n {
+        out.push(.None)
     }
+    out
+}
+
+priv fn filter_commands(cmds: Vec<CommandSpec>, query: str) -> Vec<pdiff_core.model.FuzzyHit> {
+    let n = cmds.len()
+    if query.trim().is_empty() {
+        let out: Vec<pdiff_core.model.FuzzyHit> = Vec.with_capacity<pdiff_core.model.FuzzyHit>(n)
+        for i in 0u64..n {
+            out.push(pdiff_core.model.FuzzyHit { idx: i, score: 0 })
+        }
+        return out
+    }
+    let lines: Vec<str> = Vec.with_capacity<str>(n)
+    for c in cmds {
+        lines.push("${c.title} ${c.category} ${c.shortcut}")
+    }
+    let m = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+    let ranked = m.rank_lines(query, lines.view_of(), 0, fuzzy.QueryMode.Fuzzy)
+    let out: Vec<pdiff_core.model.FuzzyHit> = Vec.with_capacity<pdiff_core.model.FuzzyHit>(ranked.len())
+    for r in ranked {
+        out.push(pdiff_core.model.FuzzyHit { idx: r.index, score: r.score })
+    }
+    out
 }
 
 priv fn clamp_tree_cursor(mut s: AppState) {
     let n = s.tree.visible_len()
     if n == 0 { s.tree_cursor = 0 } else if s.tree_cursor >= n { s.tree_cursor = n - 1 }
-    s.sidebar_cursor = s.tree_cursor
     sync_tree_scroll(mut s)
 }
 
@@ -796,41 +713,17 @@ priv fn sidebar_open(mut s: AppState) -> Effect {
     }
 }
 
-priv fn current_path(s: AppState) -> Option<str> {
-    if s.selected_file < s.session.files.len() { .Some(s.session.files[s.selected_file].path.clone()) } else { .None }
-}
-
-priv fn find_path_index(files: Vec<pdiff_core.model.FileSummary>, target: Option<str>) -> u64 {
-    match target {
-        .None => 0,
-        .Some(p) => {
-            let i: u64 = 0
-            while i < files.len() {
-                if files[i].path == p { return i }
-                i += 1
-            }
-            0
-        }
-    }
-}
-
-priv fn page_step(s: AppState) -> u64 {
-    let half = s.viewport_rows / 2
-    if half > 0 { half } else { 1 }
-}
-
 priv fn scroll_by(mut s: AppState, delta: i64) {
     if delta > 0 { scroll_down(mut s, delta.to_u64()) } else if delta < 0 {
-        let mag: u64 = if delta < -1_000_000_000 { 1_000_000_000 } else { (-delta).to_u64() }
-        scroll_up(mut s, mag)
+        scroll_up(mut s, if delta < -1_000_000_000 { 1_000_000_000 } else { (-delta).to_u64() })
     }
 }
 
 priv fn scroll_down(mut s: AppState, step: u64) {
     let normal_max = max_scroll(s)
     let limit = if s.scroll_y > normal_max { s.scroll_y } else { normal_max }
-    let remaining = limit - s.scroll_y
-    if step >= remaining { s.scroll_y = limit } else { s.scroll_y += step }
+    let rem = limit - s.scroll_y
+    if step >= rem { s.scroll_y = limit } else { s.scroll_y += step }
 }
 
 priv fn scroll_up(mut s: AppState, step: u64) {
@@ -840,10 +733,9 @@ priv fn scroll_up(mut s: AppState, step: u64) {
 priv fn scroll_x_by(mut s: AppState, delta: i64) {
     if s.wrap_lines { return }
     if delta > 0 {
-        let step: u64 = delta.to_u64()
-        let cap: u64 = 1_000_000
-        let remaining = if s.scroll_x < cap { cap - s.scroll_x } else { 0 }
-        if step >= remaining { s.scroll_x = cap } else { s.scroll_x += step }
+        let step = delta.to_u64()
+        let rem = if s.scroll_x < 1_000_000 { 1_000_000 - s.scroll_x } else { 0 }
+        if step >= rem { s.scroll_x = 1_000_000 } else { s.scroll_x += step }
     } else if delta < 0 {
         let mag: u64 = if delta < -1_000_000_000 { 1_000_000_000 } else { (-delta).to_u64() }
         if mag >= s.scroll_x { s.scroll_x = 0 } else { s.scroll_x -= mag }
@@ -855,51 +747,59 @@ priv fn clamp_scroll_in_bounds(mut s: AppState) {
     if total == 0 { s.scroll_y = 0 } else if s.scroll_y >= total { s.scroll_y = total - 1 }
 }
 
-priv fn set_view_mode(mut s: AppState, next: pdiff_core.model.ViewMode) {
-    if s.view_mode == next { return }
-    let mapped = map_scroll_for_mode(s, next)
-    s.view_mode = next
-    let limit = max_scroll(s)
-    s.scroll_y = if mapped > limit { limit } else { mapped }
+priv fn display_row_to_unified(d: pdiff_core.model.LoadedFileDiff, mode: pdiff_core.model.ViewMode, disp_row: u64) -> Option<u64> {
+    if mode == .Unified || d.split_rows.is_empty() {
+        if disp_row < d.rows.len() { .Some(disp_row) } else { .None }
+    } else if disp_row < d.split_rows.len() {
+        match d.split_rows[disp_row] {
+            .Full { row_idx } => if row_idx < d.rows.len() { .Some(row_idx) } else { .None },
+            .Pair { left, right } => {
+                match right {
+                    .Some(ri) => if ri < d.rows.len() { .Some(ri) } else { .None },
+                    .None => {
+                        match left {
+                            .Some(li) => if li < d.rows.len() { .Some(li) } else { .None },
+                            .None => .None,
+                        }
+                    }
+                }
+            }
+        }
+    } else { .None }
 }
 
-priv fn map_scroll_for_mode(s: AppState, next: pdiff_core.model.ViewMode) -> u64 {
-    match s.active_diff {
-        .None => 0,
-        .Some(d) => {
-            if d.split_rows.is_empty() { s.scroll_y } else {
-                match next {
-                    .Split => {
+priv fn set_view_mode(mut s: AppState, next: pdiff_core.model.ViewMode) {
+    if s.view_mode == next { return }
+    let mapped: u64 = {
+        if s.selected_file >= s.diffs.len() { 0 } else {
+            match s.diffs[s.selected_file] {
+                .None => 0,
+                .Some(d) => {
+                    if d.split_rows.is_empty() { s.scroll_y } else if next == .Split {
                         let target = s.scroll_y
-                        let i: u64 = 0
-                        while i < d.split_rows.len() {
+                        let found = target
+                        for i in 0u64..d.split_rows.len() {
                             match d.split_rows[i] {
                                 .Full { row_idx } => {
-                                    if row_idx == target { return i }
+                                    if row_idx == target {
+                                        found = i
+                                        break
+                                    }
                                 }
                                 .Pair { left, right } => {
-                                    if left == .Some(target) || right == .Some(target) { return i }
+                                    if left == .Some(target) || right == .Some(target) {
+                                        found = i
+                                        break
+                                    }
                                 }
                             }
-                            i += 1
                         }
-                        s.scroll_y
-                    }
-                    .Unified => {
+                        found
+                    } else {
                         if s.scroll_y < d.split_rows.len() {
                             match d.split_rows[s.scroll_y] {
                                 .Full { row_idx } => row_idx,
-                                .Pair { left, right } => {
-                                    match left {
-                                        .Some(li) => li,
-                                        .None => {
-                                            match right {
-                                                .Some(ri) => ri,
-                                                .None => 0,
-                                            }
-                                        }
-                                    }
-                                }
+                                .Pair { left, right } => left ?? right ?? 0,
                             }
                         } else { s.scroll_y }
                     }
@@ -907,157 +807,73 @@ priv fn map_scroll_for_mode(s: AppState, next: pdiff_core.model.ViewMode) -> u64
             }
         }
     }
+    s.view_mode = next
+    let limit = max_scroll(s)
+    s.scroll_y = if mapped > limit { limit } else { mapped }
 }
 
-priv fn jump_next_hunk(mut s: AppState) {
-    match s.active_diff {
+priv fn jump_hunk(mut s: AppState, forward: bool) {
+    if s.selected_file >= s.diffs.len() { return }
+    match s.diffs[s.selected_file] {
         .None => (),
         .Some(d) => {
-            for h in d.hunks {
-                let pos = hunk_row_idx(h, s.view_mode)
-                if pos > s.scroll_y {
-                    s.scroll_y = pos
-                    return
+            if forward {
+                for h in d.hunks {
+                    let pos = hunk_row_idx(h, s.view_mode)
+                    if pos > s.scroll_y {
+                        s.scroll_y = pos
+                        return
+                    }
                 }
+            } else {
+                let found = false
+                let target: u64 = 0
+                for h in d.hunks {
+                    let pos = hunk_row_idx(h, s.view_mode)
+                    if pos < s.scroll_y {
+                        found = true
+                        target = pos
+                    }
+                }
+                if found { s.scroll_y = target }
             }
         }
     }
-}
-
-priv fn jump_prev_hunk(mut s: AppState) {
-    match s.active_diff {
-        .None => (),
-        .Some(d) => {
-            let found = false
-            let target: u64 = 0
-            for h in d.hunks {
-                let pos = hunk_row_idx(h, s.view_mode)
-                if pos < s.scroll_y {
-                    found = true
-                    target = pos
-                }
-            }
-            if found { s.scroll_y = target }
-        }
-    }
-}
-
-priv fn abs_diff(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { b - a }
 }
 
 priv fn find_gap_display_row(s: AppState, gap_idx: u64) -> Option<u64> {
-    match s.active_diff {
+    if s.selected_file >= s.diffs.len() { return .None }
+    match s.diffs[s.selected_file] {
         .None => .None,
         .Some(d) => {
-            match s.view_mode {
-                .Unified => {
-                    let i: u64 = 0
-                    while i < d.rows.len() {
-                        if d.rows[i].gap_idx == .Some(gap_idx) { return .Some(i) }
-                        i += 1
-                    };
-                    .None
+            let n = total_rows(s)
+            for disp in 0u64..n {
+                if (display_row_to_unified(d, s.view_mode, disp) is .Some(r)) && d.rows[r].gap_idx == .Some(gap_idx) {
+                    return .Some(disp)
                 }
-                .Split => {
-                    if d.split_rows.is_empty() {
-                        let i: u64 = 0
-                        while i < d.rows.len() {
-                            if d.rows[i].gap_idx == .Some(gap_idx) { return .Some(i) }
-                            i += 1
-                        };
-                        .None
-                    } else {
-                        let si: u64 = 0
-                        while si < d.split_rows.len() {
-                            match d.split_rows[si] {
-                                .Full { row_idx } => {
-                                    if row_idx < d.rows.len() && d.rows[row_idx].gap_idx == .Some(gap_idx) {
-                                        return .Some(si)
-                                    }
-                                }
-                                .Pair { .. } => (),
-                            }
-                            si += 1
-                        };
-                        .None
-                    }
-                }
-            }
+            };
+            .None
         }
     }
 }
 
 priv fn find_nearest_gap(s: AppState) -> Option<u64> {
-    match s.active_diff {
+    if s.selected_file >= s.diffs.len() { return .None }
+    match s.diffs[s.selected_file] {
         .None => .None,
         .Some(d) => {
             let found = false
             let best_gap: u64 = 0
             let best_dist: u64 = 0
-            match s.view_mode {
-                .Unified => {
-                    let i: u64 = 0
-                    while i < d.rows.len() {
-                        match d.rows[i].gap_idx {
-                            .Some(g) => {
-                                if g < d.gaps.len() && d.gaps[g].hidden_lines() > 0 {
-                                    let dist = abs_diff(i, s.scroll_y)
-                                    if !found || dist < best_dist {
-                                        found = true
-                                        best_gap = g
-                                        best_dist = dist
-                                    }
-                                }
-                            }
-                            .None => (),
-                        }
-                        i += 1
-                    }
-                }
-                .Split => {
-                    if d.split_rows.is_empty() {
-                        let i: u64 = 0
-                        while i < d.rows.len() {
-                            match d.rows[i].gap_idx {
-                                .Some(g) => {
-                                    if g < d.gaps.len() && d.gaps[g].hidden_lines() > 0 {
-                                        let dist = abs_diff(i, s.scroll_y)
-                                        if !found || dist < best_dist {
-                                            found = true
-                                            best_gap = g
-                                            best_dist = dist
-                                        }
-                                    }
-                                }
-                                .None => (),
-                            }
-                            i += 1
-                        }
-                    } else {
-                        let si: u64 = 0
-                        while si < d.split_rows.len() {
-                            match d.split_rows[si] {
-                                .Full { row_idx } => {
-                                    if row_idx < d.rows.len() {
-                                        match d.rows[row_idx].gap_idx {
-                                            .Some(g) => {
-                                                if g < d.gaps.len() && d.gaps[g].hidden_lines() > 0 {
-                                                    let dist = abs_diff(si, s.scroll_y)
-                                                    if !found || dist < best_dist {
-                                                        found = true
-                                                        best_gap = g
-                                                        best_dist = dist
-                                                    }
-                                                }
-                                            }
-                                            .None => (),
-                                        }
-                                    }
-                                }
-                                .Pair { .. } => (),
-                            }
-                            si += 1
+            let n = total_rows(s)
+            for disp in 0u64..n {
+                if display_row_to_unified(d, s.view_mode, disp) is .Some(r) {
+                    if (d.rows[r].gap_idx is .Some(g)) && g < d.gaps.len() && d.gaps[g].hidden_lines() > 0 {
+                        let dist = abs_u64(disp, s.scroll_y)
+                        if !found || dist < best_dist {
+                            found = true
+                            best_gap = g
+                            best_dist = dist
                         }
                     }
                 }
@@ -1067,271 +883,191 @@ priv fn find_nearest_gap(s: AppState) -> Option<u64> {
     }
 }
 
-priv fn expand_active_gap(mut s: AppState, gap_idx: u64) {
+priv fn expand_active(mut s: AppState, gap_opt: Option<u64>) {
+    let idx = s.selected_file
+    if idx >= s.diffs.len() { return }
     let old_total = total_rows(s)
-    let gap_row = find_gap_display_row(s, gap_idx)
-    let taken = s.active_diff.take()
-    match move taken {
+    let gap_row: Option<u64> = match gap_opt {
+        .Some(g) => find_gap_display_row(s, g),
+        .None => .None,
+    }
+    match move s.diffs[idx].take() {
         .None => (),
         .Some(loaded) => {
-            let changed = pdiff_core.diff_view.expand_gap(mut loaded, gap_idx, pdiff_core.diff_view.EXPAND_STEP)
-            if changed {
-                pdiff_core.highlight.highlight_file_diff(mut loaded, s.theme)
-                ensure_cache_slot(mut s.cache, s.selected_file)
-                s.cache[s.selected_file] = .Some(loaded.clone())
+            let changed = match gap_opt {
+                .Some(g) => pdiff_core.diff_view.expand_gap(mut loaded, g, pdiff_core.diff_view.EXPAND_STEP),
+                .None => pdiff_core.diff_view.expand_all_gaps(mut loaded),
             }
-            s.active_diff = .Some(move loaded)
+            if changed { pdiff_core.highlight.highlight_file_diff(mut loaded, s.theme) }
+            s.diffs[idx] = .Some(move loaded)
             if changed {
+                s.diff_rev += 1
                 let new_total = total_rows(s)
-                match gap_row {
-                    .Some(gr) => {
-                        if gr < s.scroll_y && new_total > old_total {
-                            s.scroll_y += new_total - old_total
-                        }
-                    }
-                    .None => (),
+                if (gap_row is .Some(gr)) && gr < s.scroll_y && new_total > old_total {
+                    s.scroll_y += new_total - old_total
                 }
                 clamp_scroll_in_bounds(mut s)
-                if !s.search_query.is_empty() {
-                    refresh_search(mut s, false)
-                }
+                if !s.search_query.is_empty() { refresh_search(mut s, false) }
             }
         }
     }
 }
 
-priv fn expand_nearest_gap(mut s: AppState) {
-    match find_nearest_gap(s) {
-        .Some(g) => expand_active_gap(mut s, g),
-        .None => (),
-    }
-}
-
-priv fn expand_all_active_gaps(mut s: AppState) {
-    let taken = s.active_diff.take()
-    match move taken {
-        .None => (),
-        .Some(loaded) => {
-            let changed = pdiff_core.diff_view.expand_all_gaps(mut loaded)
-            if changed {
-                pdiff_core.highlight.highlight_file_diff(mut loaded, s.theme)
-                ensure_cache_slot(mut s.cache, s.selected_file)
-                s.cache[s.selected_file] = .Some(loaded.clone())
-            }
-            s.active_diff = .Some(move loaded)
-            if changed {
-                clamp_scroll_in_bounds(mut s)
-                if !s.search_query.is_empty() {
-                    refresh_search(mut s, false)
-                }
-            }
-        }
-    }
-}
-
-priv fn apply_diff_opts_change(mut s: AppState, move msg: str) -> Effect {
-    s.cache = empty_cache(s.session.files.len())
-    s.active_diff = .None
+priv fn invalidate_for_opts(mut s: AppState, move msg: str) -> Effect {
+    s.diffs = empty_diffs(s.session.files.len())
+    s.diff_rev += 1
     s.search_matches = []
     s.active_match = .None
-    s.status_msg = msg
+    s.status_msg = move msg
     if s.selected_file < s.session.files.len() { .LoadFile { idx: s.selected_file } } else { .None }
 }
 
 priv fn select_file_at(mut s: AppState, idx: u64) -> Effect {
     if idx >= s.session.files.len() { return .None }
-    match s.tree.reveal_file(idx) {
-        .Some(row) => {
-            s.tree_cursor = row
-            s.sidebar_cursor = row
-            sync_tree_scroll(mut s)
-        }
-        .None => (),
+    if s.tree.reveal_file(idx) is .Some(row) {
+        s.tree_cursor = row
+        sync_tree_scroll(mut s)
     }
-    if idx == s.selected_file && (s.active_diff is .Some(_)) { return .None }
+    if idx == s.selected_file && has_active_diff(s) { return .None }
     s.selected_file = idx
+    s.diff_rev += 1
     s.scroll_y = 0
     s.scroll_x = 0
     s.status_msg = ""
-    if idx < s.cache.len() {
-        match s.cache[idx] {
-            .Some(cached) => {
-                s.active_diff = .Some(cached.clone())
-                if !s.search_query.is_empty() {
-                    refresh_search(mut s, false)
-                } else {
-                    s.search_matches = []
-                    s.active_match = .None
-                };
-                .None
-            }
-            .None => {
-                s.active_diff = .None
-                s.search_matches = []
-                s.active_match = .None;
-                .LoadFile { idx }
-            }
-        }
+    if idx < s.diffs.len() && (s.diffs[idx] is .Some(_)) {
+        if !s.search_query.is_empty() { refresh_search(mut s, false) } else {
+            s.search_matches = []
+            s.active_match = .None
+        };
+        .None
     } else {
-        s.active_diff = .None
         s.search_matches = []
         s.active_match = .None;
         .LoadFile { idx }
     }
 }
 
-priv fn append_unicode_char(s: str, ch: u32) -> str {
-    if ch < 32u32 || ch == 127u32 || ch > 0x10ffffu32 { return s.clone() }
-    if ch >= 0xd800u32 && ch <= 0xdfffu32 { return s.clone() }
-    let r#buf = std.bytes.Bytes.with_capacity(s.len() + 4)
-    r#buf.push_str(s)
-    if ch < 0x80u32 {
-        r#buf.push_byte(ch.to_u8())
-    } else if ch < 0x800u32 {
-        r#buf.push_byte((0xc0u32 | (ch >> 6)).to_u8())
-        r#buf.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
-    } else if ch < 0x10000u32 {
-        r#buf.push_byte((0xe0u32 | (ch >> 12)).to_u8())
-        r#buf.push_byte((0x80u32 | ((ch >> 6) & 0x3fu32)).to_u8())
-        r#buf.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
-    } else {
-        r#buf.push_byte((0xf0u32 | (ch >> 18)).to_u8())
-        r#buf.push_byte((0x80u32 | ((ch >> 12) & 0x3fu32)).to_u8())
-        r#buf.push_byte((0x80u32 | ((ch >> 6) & 0x3fu32)).to_u8())
-        r#buf.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
+priv fn edit_text(mut s: str, ch_opt: Option<u32>) -> bool {
+    match ch_opt {
+        .Some(ch) => {
+            if ch >= 32u32 && ch != 127u32 && (std.text.Char.check(ch) is .Some(c)) {
+                std.text.push_char(mut s, c)
+                true
+            } else { false }
+        }
+        .None => {
+            if s.is_empty() { false } else {
+                let prev = std.text.char_start_before(s, s.len())
+                s = s[0..prev].clone()
+                true
+            }
+        }
     }
-    std.text.from_utf8_lossy(r#buf.view_of())
 }
 
-priv fn pop_unicode_char(s: str) -> str {
-    let n = s.len()
-    if n == 0 { return "" }
-    let i = n - 1
-    while i > 0 && (s.byte(i) & 0xc0u8) == 0x80u8 {
-        i -= 1
-    }
-    s[0..i].clone()
-}
-
-priv fn refresh_overlay(mut s: AppState) {
-    match s.overlay {
+priv fn overlay_edit(mut s: AppState, ch_opt: Option<u32>) {
+    let cur = move s.overlay
+    s.overlay = .None
+    match move cur {
         .None => (),
-        .FilePicker => {
-            s.picker_hits = pdiff_core.tree.fuzzy_filter_files(s.session.files, s.overlay_query)
-            s.overlay_cursor = 0
+        .FilePicker { query, cursor, hits } => {
+            if edit_text(mut query, ch_opt) {
+                let next_hits = pdiff_core.tree.fuzzy_filter_files(s.session.files, query)
+                s.overlay = .FilePicker { query, cursor: 0, hits: next_hits }
+            } else { s.overlay = .FilePicker { query, cursor, hits } }
         }
-        .CommandPalette => {
-            s.picker_hits = pdiff_core.tree.fuzzy_filter_commands(s.commands, s.overlay_query)
-            s.overlay_cursor = 0
+        .CommandPalette { query, cursor, hits } => {
+            if edit_text(mut query, ch_opt) {
+                let next_hits = filter_commands(s.commands, query)
+                s.overlay = .CommandPalette { query, cursor: 0, hits: next_hits }
+            } else { s.overlay = .CommandPalette { query, cursor, hits } }
         }
-        .Search => {
-            s.search_query = s.overlay_query.clone()
-            refresh_search(mut s, true)
+        .Search { query } => {
+            let changed = edit_text(mut query, ch_opt)
+            let sq = query.clone()
+            s.overlay = .Search { query }
+            if changed {
+                s.search_query = sq
+                refresh_search(mut s, true)
+            }
         }
-        .NoteEditor => (),
+        .NoteEditor { row_idx, body } => {
+            let _ = edit_text(mut body, ch_opt)
+            s.overlay = .NoteEditor { row_idx, body }
+        }
+    }
+}
+
+priv fn overlay_move(mut s: AppState, down: bool) {
+    match s.overlay {
+        .None | .NoteEditor { .. } => (),
+        .Search { .. } => jump_match(mut s, down),
+        .FilePicker { .. } | .CommandPalette { .. } => {
+            let cur = move s.overlay
+            s.overlay = .None
+            match move cur {
+                .FilePicker { query, cursor, hits } => {
+                    let next_c = step_cursor(cursor, hits.len(), down)
+                    s.overlay = .FilePicker { query, cursor: next_c, hits }
+                }
+                .CommandPalette { query, cursor, hits } => {
+                    let next_c = step_cursor(cursor, hits.len(), down)
+                    s.overlay = .CommandPalette { query, cursor: next_c, hits }
+                }
+                other => { s.overlay = other }
+            }
+        }
+    }
+}
+
+priv fn step_cursor(cursor: u64, n: u64, down: bool) -> u64 {
+    if n == 0 { 0 } else if down { if cursor + 1 < n { cursor + 1 } else { cursor } } else if cursor > 0 { cursor - 1 } else { 0 }
+}
+
+priv fn overlay_confirm(mut s: AppState) -> Effect {
+    let cur = move s.overlay
+    s.overlay = .None
+    match move cur {
+        .None => .None,
+        .Search { .. } => .None,
+        .NoteEditor { row_idx, body } => {
+            save_note(mut s, row_idx, body);
+            .None
+        }
+        .FilePicker { cursor, hits, .. } => {
+            if cursor < hits.len() {
+                s.focus = .Diff
+                select_file_at(mut s, hits[cursor].idx)
+            } else { .None }
+        }
+        .CommandPalette { cursor, hits, .. } => {
+            if cursor < hits.len() {
+                let cidx = hits[cursor].idx
+                if cidx < s.commands.len() { update(mut s, s.commands[cidx].action) } else { .None }
+            } else { .None }
+        }
     }
 }
 
 priv fn refresh_search(mut s: AppState, jump_to_first: bool) {
-    if s.search_query.is_empty() {
+    if s.search_query.is_empty() || s.selected_file >= s.diffs.len() {
         s.search_matches = []
         s.active_match = .None
         return
     }
-    match s.active_diff {
+    match s.diffs[s.selected_file] {
         .None => {
             s.search_matches = []
             s.active_match = .None
         }
         .Some(d) => {
-            s.search_matches = pdiff_core.search.search_diff(d, s.search_query)
-            if s.search_matches.is_empty() {
-                s.active_match = .None
-            } else {
+            s.search_matches = pdiff_core.diff_view.search_diff(d, s.search_query)
+            if s.search_matches.is_empty() { s.active_match = .None } else {
                 s.active_match = .Some(0)
                 if jump_to_first {
                     s.scroll_y = match_display_row(s.search_matches[0], s.view_mode)
                     clamp_scroll_in_bounds(mut s)
                 }
-            }
-        }
-    }
-}
-
-priv fn overlay_type_char(mut s: AppState, ch: u32) {
-    if s.overlay == .None { return }
-    let next_q = append_unicode_char(s.overlay_query, ch)
-    if next_q != s.overlay_query {
-        s.overlay_query = next_q
-        refresh_overlay(mut s)
-    }
-}
-
-priv fn overlay_backspace(mut s: AppState) {
-    if s.overlay == .None || s.overlay_query.is_empty() { return }
-    s.overlay_query = pop_unicode_char(s.overlay_query)
-    refresh_overlay(mut s)
-}
-
-priv fn overlay_move(mut s: AppState, down: bool) {
-    match s.overlay {
-        .None | .NoteEditor => (),
-        .Search => jump_match(mut s, down),
-        .FilePicker | .CommandPalette => {
-            let n = s.picker_hits.len()
-            if n == 0 {
-                s.overlay_cursor = 0
-            } else if down {
-                if s.overlay_cursor + 1 < n { s.overlay_cursor += 1 }
-            } else if s.overlay_cursor > 0 {
-                s.overlay_cursor -= 1
-            }
-        }
-    }
-}
-
-priv fn overlay_confirm(mut s: AppState) -> Effect {
-    match s.overlay {
-        .None => .None,
-        .NoteEditor => {
-            save_note_from_overlay(mut s);
-            .None
-        }
-        .Search => {
-            s.overlay = .None
-            s.overlay_query = "";
-            .None
-        }
-        .FilePicker => {
-            let picked: Option<u64> = {
-                if s.overlay_cursor < s.picker_hits.len() { .Some(s.picker_hits[s.overlay_cursor].idx) } else { .None }
-            }
-            s.overlay = .None
-            s.overlay_query = ""
-            s.overlay_cursor = 0
-            s.picker_hits = []
-            match picked {
-                .Some(fidx) => {
-                    s.focus = .Diff
-                    select_file_at(mut s, fidx)
-                }
-                .None => .None,
-            }
-        }
-        .CommandPalette => {
-            let picked: Option<pdiff_core.model.CommandId> = {
-                if s.overlay_cursor < s.picker_hits.len() {
-                    let cidx = s.picker_hits[s.overlay_cursor].idx
-                    if cidx < s.commands.len() { .Some(s.commands[cidx].id) } else { .None }
-                } else { .None }
-            }
-            s.overlay = .None
-            s.overlay_query = ""
-            s.overlay_cursor = 0
-            s.picker_hits = []
-            match picked {
-                .Some(cid) => run_command(mut s, cid),
-                .None => .None,
             }
         }
     }
@@ -1347,9 +1083,7 @@ priv fn jump_match(mut s: AppState, forward: bool) {
         match s.active_match {
             .None => if forward { 0 } else { n - 1 },
             .Some(cur) => {
-                if forward {
-                    if cur + 1 < n { cur + 1 } else { 0 }
-                } else if cur > 0 { cur - 1 } else { n - 1 }
+                if forward { if cur + 1 < n { cur + 1 } else { 0 } } else if cur > 0 { cur - 1 } else { n - 1 }
             }
         }
     }
@@ -1358,203 +1092,90 @@ priv fn jump_match(mut s: AppState, forward: bool) {
     clamp_scroll_in_bounds(mut s)
 }
 
-priv fn run_command(mut s: AppState, id: pdiff_core.model.CommandId) -> Effect {
-    match id {
-        .ToggleSplit => update(mut s, .ToggleViewMode),
-        .ToggleWrap => update(mut s, .ToggleWrap),
-        .ToggleSidebar => update(mut s, .ToggleSidebar),
-        .ToggleIgnoreWhitespace => update(mut s, .ToggleIgnoreWhitespace),
-        .ToggleDiffAlgorithm => update(mut s, .ToggleDiffAlgorithm),
-        .CycleTheme => update(mut s, .CycleTheme),
-        .ThemePierreDark => update(mut s, .SetThemeByName { idx: 0 }),
-        .ThemePierreLight => update(mut s, .SetThemeByName { idx: 1 }),
-        .ThemeGithubDark => update(mut s, .SetThemeByName { idx: 2 }),
-        .ThemeCatppuccinMocha => update(mut s, .SetThemeByName { idx: 3 }),
-        .ToggleViewed => update(mut s, .ToggleViewed),
-        .NextUnviewedFile => update(mut s, .NextUnviewedFile),
-        .ClearAllViewed => update(mut s, .ClearAllViewed),
-        .AddNote => update(mut s, .OpenNoteEditor),
-        .ExportNotesMarkdown => update(mut s, .ExportNotesMarkdown),
-        .StageHunk => update(mut s, .StageCurrentHunk),
-        .UnstageHunk => update(mut s, .UnstageCurrentHunk),
-        .AcceptOurs => update(mut s, .ResolveActiveConflict { choice: .Ours }),
-        .AcceptTheirs => update(mut s, .ResolveActiveConflict { choice: .Theirs }),
-        .AcceptBoth => update(mut s, .ResolveActiveConflict { choice: .Both }),
-        .ExpandAllContext => update(mut s, .ExpandAllGaps),
-        .CollapseAllDirs => update(mut s, .CollapseAllDirs),
-        .ExpandAllDirs => update(mut s, .ExpandAllDirs),
-        .CopyFilePath => copy_file_path(mut s),
-        .CopyCurrentHunk => copy_current_hunk(mut s),
-        .CopyCurrentLine => copy_current_line(mut s),
-        .ReloadDiff => .Reload,
-        .NextHunk => update(mut s, .NextHunk),
-        .PrevHunk => update(mut s, .PrevHunk),
-        .NextFile => update(mut s, .NextFile),
-        .PrevFile => update(mut s, .PrevFile),
-        .Quit => .Quit,
-    }
-}
-
 priv fn copy_file_path(mut s: AppState) -> Effect {
-    match current_path(s) {
-        .Some(path) => {
-            s.status_msg = "Copied path: ${path}";
-            .CopyText { text: path, label: "path" }
-        }
-        .None => {
-            s.status_msg = "No active file";
-            .None
-        }
-    }
-}
-
-priv fn current_unified_row(s: AppState, d: pdiff_core.model.LoadedFileDiff) -> Option<u64> {
-    match s.view_mode {
-        .Unified => {
-            if s.scroll_y < d.rows.len() { .Some(s.scroll_y) } else { .None }
-        }
-        .Split => {
-            if d.split_rows.is_empty() {
-                if s.scroll_y < d.rows.len() { .Some(s.scroll_y) } else { .None }
-            } else if s.scroll_y < d.split_rows.len() {
-                match d.split_rows[s.scroll_y] {
-                    .Full { row_idx } => {
-                        if row_idx < d.rows.len() { .Some(row_idx) } else { .None }
-                    }
-                    .Pair { left, right } => {
-                        match right {
-                            .Some(ri) => if ri < d.rows.len() { .Some(ri) } else { .None },
-                            .None => {
-                                match left {
-                                    .Some(li) => if li < d.rows.len() { .Some(li) } else { .None },
-                                    .None => .None,
-                                }
-                            }
-                        }
-                    }
-                }
-            } else { .None }
-        }
+    if s.selected_file < s.session.files.len() {
+        let path = s.session.files[s.selected_file].path.clone()
+        s.status_msg = "Copied path: ${path}";
+        .CopyText { text: path, label: "path" }
+    } else {
+        s.status_msg = "No active file";
+        .None
     }
 }
 
 priv fn copy_current_line(mut s: AppState) -> Effect {
-    let text_opt: Option<str> = {
-        match s.active_diff {
-            .None => .None,
+    if s.selected_file < s.diffs.len() {
+        match s.diffs[s.selected_file] {
             .Some(d) => {
-                match current_unified_row(s, d) {
-                    .Some(ridx) => .Some(d.rows[ridx].text.clone()),
-                    .None => .None,
+                if display_row_to_unified(d, s.view_mode, s.scroll_y) is .Some(ridx) {
+                    s.status_msg = "Copied line"
+                    return .CopyText { text: d.rows[ridx].text.clone(), label: "line" }
                 }
             }
+            .None => (),
         }
     }
-    match move text_opt {
-        .Some(text) => {
-            s.status_msg = "Copied line";
-            .CopyText { text, label: "line" }
-        }
-        .None => {
-            s.status_msg = "No line to copy";
-            .None
-        }
-    }
+    s.status_msg = "No line to copy";
+    .None
 }
 
 priv fn copy_current_hunk(mut s: AppState) -> Effect {
-    let hunk_idx_opt = current_hunk_index(s)
-    let result: Option<(str, u64, u64)> = {
-        match s.active_diff {
-            .None => .None,
+    let hidx = match current_hunk_index(s) {
+        .Some(i) => i,
+        .None => {
+            s.status_msg = "No active hunk"
+            return .None
+        }
+    }
+    if s.selected_file < s.diffs.len() {
+        match s.diffs[s.selected_file] {
             .Some(d) => {
-                match hunk_idx_opt {
-                    .None => .None,
-                    .Some(hidx) => {
-                        if hidx >= d.hunks.len() { .None } else {
-                            let start_row = d.hunks[hidx].row_idx
-                            let end_row = if hidx + 1 < d.hunks.len() { d.hunks[hidx + 1].row_idx } else { d.rows.len() }
-                            let r#buf = std.bytes.Bytes.new()
-                            let r = start_row
-                            while r < end_row {
-                                let row = d.rows[r]
-                                match row.kind {
-                                    .HunkHeader => {
-                                        if r == start_row {
-                                            r#buf.push_str(row.text)
-                                            r#buf.push_byte('\n')
-                                        }
-                                    }
-                                    .Context => {
-                                        r#buf.push_byte(' ')
-                                        r#buf.push_str(row.text)
-                                        r#buf.push_byte('\n')
-                                    }
-                                    .Added => {
-                                        r#buf.push_byte('+')
-                                        r#buf.push_str(row.text)
-                                        r#buf.push_byte('\n')
-                                    }
-                                    .Deleted => {
-                                        r#buf.push_byte('-')
-                                        r#buf.push_str(row.text)
-                                        r#buf.push_byte('\n')
-                                    }
-                                    .Notice | .ConflictMarker | .ConflictOurs | .ConflictTheirs => (),
+                if hidx < d.hunks.len() {
+                    let start_row = d.hunks[hidx].row_idx
+                    let end_row = if hidx + 1 < d.hunks.len() { d.hunks[hidx + 1].row_idx } else { d.rows.len() }
+                    let r#buf = std.bytes.Bytes.new()
+                    for r in start_row..end_row {
+                        let row = d.rows[r]
+                        match row.kind {
+                            .HunkHeader => {
+                                if r == start_row {
+                                    r#buf.push_str(row.text)
+                                    r#buf.push_byte('\n')
                                 }
-                                r += 1
-                            };
-                            .Some((std.text.from_utf8_lossy(r#buf.view_of()), hidx + 1, d.hunks.len()))
+                            }
+                            .Context => {
+                                r#buf.push_byte(' ')
+                                r#buf.push_str(row.text)
+                                r#buf.push_byte('\n')
+                            }
+                            .Added => {
+                                r#buf.push_byte('+')
+                                r#buf.push_str(row.text)
+                                r#buf.push_byte('\n')
+                            }
+                            .Deleted => {
+                                r#buf.push_byte('-')
+                                r#buf.push_str(row.text)
+                                r#buf.push_byte('\n')
+                            }
+                            .Notice | .ConflictMarker | .ConflictOurs | .ConflictTheirs => (),
                         }
                     }
+                    s.status_msg = "Copied hunk ${hidx + 1}/${d.hunks.len()}"
+                    return .CopyText { text: std.text.from_utf8_lossy(r#buf.view_of()), label: "hunk" }
                 }
             }
+            .None => (),
         }
     }
-    match move result {
-        .Some((text, num, total)) => {
-            s.status_msg = "Copied hunk ${num}/${total}";
-            .CopyText { text, label: "hunk" }
-        }
-        .None => {
-            s.status_msg = "No active hunk";
-            .None
-        }
-    }
-}
-
-priv fn collect_viewed_paths(files: Vec<pdiff_core.model.FileSummary>) -> Vec<str> {
-    let out: Vec<str> = []
-    for f in files {
-        if f.viewed { out.push(f.path.clone()) }
-    }
-    out
-}
-
-priv fn restore_viewed_paths(mut files: Vec<pdiff_core.model.FileSummary>, viewed_paths: Vec<str>) {
-    if viewed_paths.is_empty() { return }
-    for f in mut files {
-        for vp in viewed_paths {
-            if f.path == vp {
-                f.viewed = true
-                break
-            }
-        }
-    }
-}
-
-priv fn toggle_viewed(mut s: AppState) {
-    if s.selected_file >= s.session.files.len() { return }
-    let next = !s.session.files[s.selected_file].viewed
-    s.session.files[s.selected_file].viewed = next
-    s.status_msg = if next { "Marked viewed" } else { "Marked unviewed" }
+    s.status_msg = "No active hunk";
+    .None
 }
 
 priv fn next_unviewed_file(mut s: AppState) -> Effect {
     let n = s.session.files.len()
     if n == 0 { return .None }
-    let step: u64 = 1
-    while step <= n {
+    for step in 1u64..(n + 1) {
         let idx = (s.selected_file + step) % n
         if !s.session.files[idx].viewed {
             if idx == s.selected_file {
@@ -1563,41 +1184,30 @@ priv fn next_unviewed_file(mut s: AppState) -> Effect {
             }
             return select_file_at(mut s, idx)
         }
-        step += 1
     }
     s.status_msg = "All files viewed!";
     .None
 }
 
-priv fn clear_all_viewed(mut s: AppState) {
-    for f in mut s.session.files {
-        f.viewed = false
-    }
-    s.status_msg = "Cleared all viewed marks"
-}
-
-priv fn find_note_index(notes: Vec<pdiff_core.model.ReviewNote>, path: str, row_idx: u64) -> Option<u64> {
-    let i: u64 = 0
-    while i < notes.len() {
+priv fn find_note_idx(notes: Vec<pdiff_core.model.ReviewNote>, path: str, row_idx: u64) -> Option<u64> {
+    for i in 0u64..notes.len() {
         if notes[i].file_path == path && notes[i].row_idx == row_idx { return .Some(i) }
-        i += 1
     };
     .None
 }
 
 priv fn open_note_editor(mut s: AppState) {
-    let path = match current_path(s) {
-        .Some(p) => p,
-        .None => {
-            s.status_msg = "No active file"
-            return
-        }
+    if s.selected_file >= s.session.files.len() {
+        s.status_msg = "No active file"
+        return
     }
     let target_row_opt: Option<u64> = {
-        match s.active_diff {
-            .None => .None,
-            .Some(d) => current_unified_row(s, d),
-        }
+        if s.selected_file < s.diffs.len() {
+            match s.diffs[s.selected_file] {
+                .Some(d) => display_row_to_unified(d, s.view_mode, s.scroll_y),
+                .None => .None,
+            }
+        } else { .None }
     }
     let target_row = match target_row_opt {
         .Some(r) => r,
@@ -1606,73 +1216,53 @@ priv fn open_note_editor(mut s: AppState) {
             return
         }
     }
-    s.note_target_row = target_row
-    let prefill = match find_note_index(s.notes, path, target_row) {
-        .Some(idx) => s.notes[idx].body.clone(),
+    let path = s.session.files[s.selected_file].path
+    let body = match find_note_idx(s.notes, path, target_row) {
+        .Some(i) => s.notes[i].body.clone(),
         .None => "",
     }
-    s.overlay = .NoteEditor
-    s.overlay_query = prefill
-    s.overlay_cursor = 0
-    s.picker_hits = []
+    s.overlay = .NoteEditor { row_idx: target_row, body }
 }
 
-priv fn save_note_from_overlay(mut s: AppState) {
-    let body = s.overlay_query.trim().clone()
-    s.overlay = .None
-    s.overlay_query = ""
-    s.overlay_cursor = 0
-    s.picker_hits = []
-    let path = match current_path(s) {
-        .Some(p) => p,
-        .None => return,
-    }
-    let row_idx = s.note_target_row
-    let existing = find_note_index(s.notes, path, row_idx)
+priv fn save_note(mut s: AppState, row_idx: u64, raw_body: str) {
+    if s.selected_file >= s.session.files.len() { return }
+    let path = s.session.files[s.selected_file].path.clone()
+    let body = raw_body.trim().clone()
+    let existing = find_note_idx(s.notes, path, row_idx)
     if body.is_empty() {
-        match existing {
-            .Some(rm_idx) => {
-                let kept: Vec<pdiff_core.model.ReviewNote> = Vec.with_capacity<pdiff_core.model.ReviewNote>(s.notes.len() - 1)
-                let i: u64 = 0
-                while i < s.notes.len() {
-                    if i != rm_idx { kept.push(s.notes[i].clone()) }
-                    i += 1
-                }
-                s.notes = kept
-                s.status_msg = "Removed note"
+        if existing is .Some(rm_idx) {
+            let kept: Vec<pdiff_core.model.ReviewNote> = Vec.with_capacity<pdiff_core.model.ReviewNote>(s.notes.len() - 1)
+            for i in 0u64..s.notes.len() {
+                if i != rm_idx { kept.push(s.notes[i].clone()) }
             }
-            .None => (),
+            s.notes = kept
+            s.diff_rev += 1
+            s.status_msg = "Removed note"
         }
         return
     }
     match existing {
         .Some(ex_idx) => {
             s.notes[ex_idx].body = body
+            s.diff_rev += 1
             s.status_msg = "Saved note"
         }
         .None => {
             let (old_line, new_line): (Option<u64>, Option<u64>) = {
-                match s.active_diff {
-                    .Some(d) => {
-                        if row_idx < d.rows.len() { (d.rows[row_idx].old_line, d.rows[row_idx].new_line) } else { (.None, .None) }
+                if s.selected_file < s.diffs.len() {
+                    match s.diffs[s.selected_file] {
+                        .Some(d) => {
+                            if row_idx < d.rows.len() { (d.rows[row_idx].old_line, d.rows[row_idx].new_line) } else { (.None, .None) }
+                        }
+                        .None => (.None, .None),
                     }
-                    .None => (.None, .None),
-                }
+                } else { (.None, .None) }
             }
             s.notes.push(pdiff_core.model.ReviewNote { file_path: path, old_line, new_line, row_idx, body })
+            s.diff_rev += 1
             s.status_msg = "Saved note"
         }
     }
-}
-
-priv fn export_notes_markdown(mut s: AppState) -> Effect {
-    let md = pdiff_core.review.format_notes_markdown(s.notes, s.session.title)
-    if md.is_empty() {
-        s.status_msg = "No review notes to export"
-        return .None
-    }
-    s.status_msg = "Copied ${s.notes.len()} review notes (Markdown)";
-    .CopyText { text: md, label: "review notes (Markdown)" }
 }
 
 priv fn stage_or_unstage_hunk(mut s: AppState, unstage: bool) -> Effect {
@@ -1688,7 +1278,7 @@ priv fn stage_or_unstage_hunk(mut s: AppState, unstage: bool) -> Effect {
         s.status_msg = "Hunk unstaging requires --staged view"
         return .None
     }
-    if s.selected_file >= s.session.files.len() {
+    if s.selected_file >= s.session.files.len() || s.selected_file >= s.diffs.len() {
         s.status_msg = "No active file"
         return .None
     }
@@ -1698,30 +1288,30 @@ priv fn stage_or_unstage_hunk(mut s: AppState, unstage: bool) -> Effect {
         return .None
     }
     let hidx = current_hunk_index(s) ?? 0
-    let patch_opt: Option<str> = {
-        match s.active_diff {
-            .None => .None,
-            .Some(d) => {
-                if d.is_binary {
-                    s.status_msg = "Cannot stage/unstage binary file"
-                    return .None
-                }
-                if !d.conflicts.is_empty() {
-                    s.status_msg = "Resolve merge conflicts first (1/2/3)"
-                    return .None
-                }
-                pdiff_core.review.build_hunk_patch(summary, d, hidx, unstage)
-            }
-        }
-    }
-    match move patch_opt {
+    match s.diffs[s.selected_file] {
         .None => {
             s.status_msg = if unstage { "No hunk to unstage" } else { "No hunk to stage" };
             .None
         }
-        .Some(patch) => {
-            let label = if unstage { "Unstaged hunk ${hidx + 1}" } else { "Staged hunk ${hidx + 1}" };
-            .GitApplyPatch { repo_root: s.session.repo_root.clone(), patch, cached: true, reverse: unstage, label }
+        .Some(d) => {
+            if d.is_binary {
+                s.status_msg = "Cannot stage/unstage binary file"
+                return .None
+            }
+            if !d.conflicts.is_empty() {
+                s.status_msg = "Resolve merge conflicts first (1/2/3)"
+                return .None
+            }
+            match pdiff_core.review.build_hunk_patch(summary, d, hidx, unstage) {
+                .None => {
+                    s.status_msg = if unstage { "No hunk to unstage" } else { "No hunk to stage" };
+                    .None
+                }
+                .Some(patch) => {
+                    let label = if unstage { "Unstaged hunk ${hidx + 1}" } else { "Staged hunk ${hidx + 1}" };
+                    .GitApplyPatch { repo_root: s.session.repo_root.clone(), patch, cached: true, reverse: unstage, label }
+                }
+            }
         }
     }
 }
@@ -1740,8 +1330,6 @@ priv fn resolve_active_conflict(mut s: AppState, choice: pdiff_core.model.Confli
             s.status_msg = "No conflict blocks found";
             .None
         }
-        .Some(block_idx) => {
-            .ResolveConflict { file_idx: s.selected_file, block_idx, choice }
-        }
+        .Some(block_idx) => .ResolveConflict { file_idx: s.selected_file, block_idx, choice },
     }
 }

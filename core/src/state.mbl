@@ -1,25 +1,29 @@
 --- Pure, renderer-agnostic application state machine for `pdiff`.
 module pdiff_core.state
 
-import pdiff_core.diff_view (EXPAND_STEP, expand_all_gaps, expand_gap)
-import pdiff_core.highlight (Theme, highlight_file_diff)
+import fuzzy (CaseMode, Matcher, QueryMode)
+import pdiff_core.diff_view (EXPAND_STEP, expand_all_gaps, expand_gap, search_diff)
+import pdiff_core.highlight (Theme, ThemePreset, highlight_file_diff, next_builtin_theme)
 
 import pdiff_core.model (
-  AlgoMode, CommandId, CommandSpec, ConflictChoice, DiffOpts, DiffSession, FileStatus,
-  FileSummary, FuzzyHit, HunkAnchor, LoadedFileDiff, OverlayMode, ReviewNote, SearchMatch,
-  SpaceMode, ViewMode,
+  AlgoMode, ConflictChoice, DiffOpts, DiffSession, FileStatus, FileSummary, FuzzyHit, HunkAnchor,
+  LoadedFileDiff, ReviewNote, SearchMatch, SpaceMode, ViewMode,
 )
 
 import pdiff_core.review (build_hunk_patch, format_notes_markdown)
-import pdiff_core.search (search_diff)
-import pdiff_core.theme (next_builtin_theme)
-import pdiff_core.tree (FileTree, fuzzy_filter_commands, fuzzy_filter_files)
+import pdiff_core.tree (FileTree, fuzzy_filter_files)
 
 --- Which pane currently receives keyboard navigation.
-pub data FocusPane
-  = Sidebar
-  | Diff
-  deriving Copy, Eq, Show
+pub data FocusPane = Sidebar | Diff deriving Copy, Eq, Show
+
+--- Strict discriminated union for active modal or inline overlay state.
+pub data Overlay
+  = None
+  | FilePicker { query : str, cursor : u64, hits : Vec FuzzyHit }
+  | CommandPalette { query : str, cursor : u64, hits : Vec FuzzyHit }
+  | Search { query : str }
+  | NoteEditor { row_idx : u64, body : str }
+  deriving Eq, Show
 
 --- Pure user/UI actions processed by `update`.
 pub data Action
@@ -44,7 +48,6 @@ pub data Action
   | ToggleViewMode
   | SetViewMode { mode : ViewMode }
   | ToggleWrap
-  | SetWrap { wrap : bool }
   | ScrollX { delta : i64 }
   | ScrollXReset
   | ExpandGap { gap_idx : u64 }
@@ -62,15 +65,13 @@ pub data Action
   | OverlayConfirm
   | NextMatch
   | PrevMatch
-  | RunCommand { id : CommandId }
   | CopyFilePath
   | CopyCurrentHunk
   | CopyCurrentLine
   | ToggleIgnoreWhitespace
   | ToggleDiffAlgorithm
-  | SetDiffOpts { opts : DiffOpts }
   | CycleTheme
-  | SetThemeByName { idx : u64 }
+  | SetTheme { preset : ThemePreset }
   | ToggleViewed
   | NextUnviewedFile
   | ClearAllViewed
@@ -79,12 +80,18 @@ pub data Action
   | StageCurrentHunk
   | UnstageCurrentHunk
   | ResolveActiveConflict { choice : ConflictChoice }
-  | SetWatching { on : bool }
-  | WatchReload
   | SetViewport { rows : u64, cols : u64 }
   | Reload
   | Quit
   deriving Copy, Eq, Show
+
+--- Command palette entry dispatching an `Action` directly.
+pub record CommandSpec
+  pub title    : str
+  pub shortcut : str
+  pub category : str
+  pub action   : Action
+  deriving Eq, Show
 
 --- Side effects requested by `update` for the shell/runtime to perform.
 pub data Effect
@@ -97,155 +104,151 @@ pub data Effect
   | Quit
   deriving Eq, Show
 
---- Full UI-independent application state.
+--- Full UI-independent application state. `diffs[selected_file]` is the single source of truth
+--- for loaded file diffs (zero clones on file switch or theme re-highlight).
 pub record AppState
-  pub session : DiffSession
-  pub theme : Theme
-  pub tree : FileTree
-  pub selected_file : u64 = 0
-  pub sidebar_cursor : u64 = 0
-  pub tree_cursor : u64 = 0
-  pub tree_scroll : u64 = 0
-  pub sidebar_open : bool = true
-  pub focus : FocusPane = .Diff
-  pub view_mode : ViewMode = .Unified
-  pub wrap_lines : bool = false
-  pub diff_opts : DiffOpts = DiffOpts {}
-  pub watching : bool = false
-  pub is_patch_mode : bool = false
-  pub active_diff : Option LoadedFileDiff = .None
-  pub scroll_y : u64 = 0
-  pub scroll_x : u64 = 0
-  pub viewport_rows : u64 = 24
-  pub viewport_cols : u64 = 80
-  pub status_msg : str = ""
-  pub overlay : OverlayMode = .None
-  pub overlay_query : str = ""
-  pub overlay_cursor : u64 = 0
-  pub picker_hits : Vec FuzzyHit = []
-  pub commands : Vec CommandSpec = []
-  pub search_query : str = ""
+  pub session        : DiffSession
+  pub theme          : Theme
+  pub tree           : FileTree
+  pub diffs          : Vec (Option LoadedFileDiff) = []
+  pub diff_rev       : u64 = 0
+  pub selected_file  : u64 = 0
+  pub tree_cursor    : u64 = 0
+  pub tree_scroll    : u64 = 0
+  pub sidebar_open   : bool = true
+  pub focus          : FocusPane = .Diff
+  pub view_mode      : ViewMode = .Unified
+  pub wrap_lines     : bool = false
+  pub diff_opts      : DiffOpts = DiffOpts {}
+  pub watching       : bool = false
+  pub is_patch_mode  : bool = false
+  pub scroll_y       : u64 = 0
+  pub scroll_x       : u64 = 0
+  pub viewport_rows  : u64 = 24
+  pub viewport_cols  : u64 = 80
+  pub status_msg     : str = ""
+  pub overlay        : Overlay = .None
+  pub commands       : Vec CommandSpec = []
+  pub search_query   : str = ""
   pub search_matches : Vec SearchMatch = []
-  pub active_match : Option u64 = .None
-  pub notes : Vec ReviewNote = []
-  pub note_target_row : u64 = 0
-  cache : Vec (Option LoadedFileDiff) = []
+  pub active_match   : Option u64 = .None
+  pub notes          : Vec ReviewNote = []
 
 --- Built-in command palette catalog.
 pub def default_commands() -> Vec CommandSpec =
   [
-    CommandSpec { id = .ToggleSplit, title = "Toggle split / unified view", shortcut = "s", category = "View" },
-    CommandSpec { id = .ToggleWrap, title = "Toggle line wrap", shortcut = "w", category = "View" },
-    CommandSpec { id = .ToggleSidebar, title = "Toggle file sidebar", shortcut = "b", category = "View" },
-    CommandSpec { id = .ToggleIgnoreWhitespace, title = "Toggle ignore whitespace", shortcut = "W", category = "Diff" },
-    CommandSpec { id = .ToggleDiffAlgorithm, title = "Toggle minimal diff algorithm", shortcut = "A", category = "Diff" },
-    CommandSpec { id = .CycleTheme, title = "Cycle color theme", shortcut = "t", category = "Theme" },
-    CommandSpec { id = .ThemePierreDark, title = "Theme: Pierre Dark", shortcut = "", category = "Theme" },
-    CommandSpec { id = .ThemePierreLight, title = "Theme: Pierre Light", shortcut = "", category = "Theme" },
-    CommandSpec { id = .ThemeGithubDark, title = "Theme: GitHub Dark", shortcut = "", category = "Theme" },
-    CommandSpec { id = .ThemeCatppuccinMocha, title = "Theme: Catppuccin Mocha", shortcut = "", category = "Theme" },
-    CommandSpec { id = .ToggleViewed, title = "Toggle file viewed", shortcut = "v", category = "Review" },
-    CommandSpec { id = .NextUnviewedFile, title = "Next unviewed file", shortcut = "]v", category = "Review" },
-    CommandSpec { id = .ClearAllViewed, title = "Clear all viewed marks", shortcut = "", category = "Review" },
-    CommandSpec { id = .AddNote, title = "Add or edit review note", shortcut = "c", category = "Review" },
-    CommandSpec { id = .ExportNotesMarkdown, title = "Export review notes (Markdown)", shortcut = "M", category = "Review" },
-    CommandSpec { id = .StageHunk, title = "Stage current hunk", shortcut = "a", category = "Git" },
-    CommandSpec { id = .UnstageHunk, title = "Unstage current hunk", shortcut = "x", category = "Git" },
-    CommandSpec { id = .AcceptOurs, title = "Conflict: accept ours", shortcut = "1", category = "Conflict" },
-    CommandSpec { id = .AcceptTheirs, title = "Conflict: accept theirs", shortcut = "2", category = "Conflict" },
-    CommandSpec { id = .AcceptBoth, title = "Conflict: accept both", shortcut = "3", category = "Conflict" },
-    CommandSpec { id = .ExpandAllContext, title = "Expand all hidden context", shortcut = "E", category = "Diff" },
-    CommandSpec { id = .CollapseAllDirs, title = "Collapse all folders", shortcut = "", category = "Tree" },
-    CommandSpec { id = .ExpandAllDirs, title = "Expand all folders", shortcut = "", category = "Tree" },
-    CommandSpec { id = .CopyFilePath, title = "Copy active file path", shortcut = "y", category = "Copy" },
-    CommandSpec { id = .CopyCurrentHunk, title = "Copy current hunk patch", shortcut = "Y", category = "Copy" },
-    CommandSpec { id = .CopyCurrentLine, title = "Copy current line text", shortcut = "", category = "Copy" },
-    CommandSpec { id = .ReloadDiff, title = "Reload diff", shortcut = "r", category = "Diff" },
-    CommandSpec { id = .NextHunk, title = "Jump to next hunk", shortcut = "]c", category = "Navigate" },
-    CommandSpec { id = .PrevHunk, title = "Jump to previous hunk", shortcut = "[c", category = "Navigate" },
-    CommandSpec { id = .NextFile, title = "Next changed file", shortcut = "]f", category = "Navigate" },
-    CommandSpec { id = .PrevFile, title = "Previous changed file", shortcut = "[f", category = "Navigate" },
-    CommandSpec { id = .Quit, title = "Quit pdiff", shortcut = "q", category = "App" },
+    CommandSpec { title = "Toggle split / unified view", shortcut = "s", category = "View", action = .ToggleViewMode },
+    CommandSpec { title = "Toggle line wrap", shortcut = "w", category = "View", action = .ToggleWrap },
+    CommandSpec { title = "Toggle file sidebar", shortcut = "b", category = "View", action = .ToggleSidebar },
+    CommandSpec { title = "Toggle ignore whitespace", shortcut = "W", category = "Diff", action = .ToggleIgnoreWhitespace },
+    CommandSpec { title = "Toggle minimal diff algorithm", shortcut = "A", category = "Diff", action = .ToggleDiffAlgorithm },
+    CommandSpec { title = "Cycle color theme", shortcut = "t", category = "Theme", action = .CycleTheme },
+    CommandSpec { title = "Theme: Pierre Dark", shortcut = "", category = "Theme", action = .SetTheme { preset = .PierreDark } },
+    CommandSpec { title = "Theme: Pierre Light", shortcut = "", category = "Theme", action = .SetTheme { preset = .PierreLight } },
+    CommandSpec { title = "Theme: GitHub Dark", shortcut = "", category = "Theme", action = .SetTheme { preset = .GithubDark } },
+    CommandSpec { title = "Theme: Catppuccin Mocha", shortcut = "", category = "Theme", action = .SetTheme { preset = .CatppuccinMocha } },
+    CommandSpec { title = "Toggle file viewed", shortcut = "v", category = "Review", action = .ToggleViewed },
+    CommandSpec { title = "Next unviewed file", shortcut = "]v", category = "Review", action = .NextUnviewedFile },
+    CommandSpec { title = "Clear all viewed marks", shortcut = "", category = "Review", action = .ClearAllViewed },
+    CommandSpec { title = "Add or edit review note", shortcut = "c", category = "Review", action = .OpenNoteEditor },
+    CommandSpec { title = "Export review notes (Markdown)", shortcut = "M", category = "Review", action = .ExportNotesMarkdown },
+    CommandSpec { title = "Stage current hunk", shortcut = "a", category = "Git", action = .StageCurrentHunk },
+    CommandSpec { title = "Unstage current hunk", shortcut = "x", category = "Git", action = .UnstageCurrentHunk },
+    CommandSpec { title = "Conflict: accept ours", shortcut = "1", category = "Conflict", action = .ResolveActiveConflict { choice = .Ours } },
+    CommandSpec { title = "Conflict: accept theirs", shortcut = "2", category = "Conflict", action = .ResolveActiveConflict { choice = .Theirs } },
+    CommandSpec { title = "Conflict: accept both", shortcut = "3", category = "Conflict", action = .ResolveActiveConflict { choice = .Both } },
+    CommandSpec { title = "Expand all hidden context", shortcut = "E", category = "Diff", action = .ExpandAllGaps },
+    CommandSpec { title = "Collapse all folders", shortcut = "", category = "Tree", action = .CollapseAllDirs },
+    CommandSpec { title = "Expand all folders", shortcut = "", category = "Tree", action = .ExpandAllDirs },
+    CommandSpec { title = "Copy active file path", shortcut = "y", category = "Copy", action = .CopyFilePath },
+    CommandSpec { title = "Copy current hunk patch", shortcut = "Y", category = "Copy", action = .CopyCurrentHunk },
+    CommandSpec { title = "Copy current line text", shortcut = "", category = "Copy", action = .CopyCurrentLine },
+    CommandSpec { title = "Reload diff", shortcut = "r", category = "Diff", action = .Reload },
+    CommandSpec { title = "Jump to next hunk", shortcut = "]c", category = "Navigate", action = .NextHunk },
+    CommandSpec { title = "Jump to previous hunk", shortcut = "[c", category = "Navigate", action = .PrevHunk },
+    CommandSpec { title = "Next changed file", shortcut = "]f", category = "Navigate", action = .NextFile },
+    CommandSpec { title = "Previous changed file", shortcut = "[f", category = "Navigate", action = .PrevFile },
+    CommandSpec { title = "Quit pdiff", shortcut = "q", category = "App", action = .Quit },
   ]
 
---- Constructs initial `AppState` for `session` using `Theme.pierre_dark()`.
-pub def AppState.new(move session : DiffSession) -> AppState =
-  AppState.with_theme(move session, Theme.pierre_dark())
-
---- Constructs initial `AppState` for `session` with a custom `theme`.
-pub def AppState.with_theme(move session : DiffSession, move theme : Theme) -> AppState =
+--- Constructs initial `AppState` for `session` with `theme` (defaults to `Theme.pierre_dark()`).
+pub def AppState.new(move session : DiffSession, move theme : Theme = Theme.pierre_dark()) -> AppState =
   let tree = FileTree.build(session.files)
   let init_cursor = tree.reveal_file(0) ?? 0
-  let cache = empty_cache(session.files.len())
-  let commands = default_commands()
+  let diffs = empty_diffs(session.files.len())
   let s = AppState {
     session,
     theme,
     tree,
-    sidebar_cursor = init_cursor,
+    diffs,
     tree_cursor = init_cursor,
-    commands,
-    cache,
+    commands = default_commands(),
   }
   sync_tree_scroll(mut s)
   s
 
---- Constructs initial `AppState` for a pre-parsed patch (`pdiff foo.patch` / `git diff | pdiff`),
---- highlighting and caching every file diff immediately so switching files needs no I/O.
-pub def AppState.from_patch(move session : DiffSession, move preloaded : Vec LoadedFileDiff) -> AppState =
-  let s = AppState.new(move session)
+--- Constructs initial `AppState` for a pre-parsed patch (`pdiff foo.patch` / `git diff | pdiff`).
+pub def AppState.from_patch(
+  move session : DiffSession,
+  move preloaded : Vec LoadedFileDiff,
+  move theme : Theme = Theme.pierre_dark(),
+) -> AppState =
+  let s = AppState.new(move session, move theme)
   s.is_patch_mode = true
-  let i : u64 = 0
-  while i < preloaded.len()
+  for i in 0u64..preloaded.len()
     apply_loaded_diff(mut s, i, preloaded[i].clone())
-    i += 1
   s
 
---- Replaces `s.session` (e.g. after `Effect.Reload`), preserving UI layout, `diff_opts`,
---- `watching`, and scroll position when staying on the same file path.
+--- Replaces `s.session` (e.g. after `Effect.Reload`), preserving UI layout, `viewed` flags,
+--- `notes`, `diff_opts`, `watching`, and `scroll_y` when staying on the same file path.
 pub def apply_session(mut s : AppState, move session : DiffSession) -> Effect =
-  let prev_path = current_path(s)
+  let prev_path : Option str = if s.selected_file < s.session.files.len() then .Some(s.session.files[s.selected_file].path.clone()) else .None
   let prev_scroll_y = s.scroll_y
-  let viewed_paths = collect_viewed_paths(s.session.files)
-  let next_idx = find_path_index(session.files, prev_path)
+  let viewed_paths : Vec str = []
+  for f in s.session.files
+    if f.viewed then viewed_paths.push(f.path.clone())
+  let next_idx : u64 = 0
+  if prev_path is .Some(p) then
+    for i in 0u64..session.files.len()
+      if session.files[i].path == p then
+        next_idx = i
+        break
   let same_file =
     case prev_path of
       .Some(p) -> next_idx < session.files.len() and session.files[next_idx].path == p
       .None    -> false
-  s.cache = empty_cache(session.files.len())
+  s.diffs = empty_diffs(session.files.len())
+  s.diff_rev += 1
   s.session = move session
-  restore_viewed_paths(mut s.session.files, viewed_paths)
+  if not viewed_paths.is_empty() then
+    for f in mut s.session.files
+      for vp in viewed_paths
+        if f.path == vp then
+          f.viewed = true
+          break
   s.tree = FileTree.build(s.session.files)
-  s.active_diff = .None
-  if same_file then
-    s.scroll_y = prev_scroll_y
+  if same_file then s.scroll_y = prev_scroll_y
   else
     s.scroll_y = 0
     s.scroll_x = 0
   s.status_msg = ""
   s.overlay = .None
-  s.overlay_query = ""
-  s.overlay_cursor = 0
-  s.picker_hits = []
   s.search_matches = []
   s.active_match = .None
   if s.session.files.is_empty() then
     s.selected_file = 0
     s.tree_cursor = 0
-    s.sidebar_cursor = 0
     s.tree_scroll = 0
     s.scroll_y = 0
     s.scroll_x = 0
     .None
   else
     s.selected_file = next_idx
-    let cur = s.tree.reveal_file(next_idx) ?? 0
-    s.tree_cursor = cur
-    s.sidebar_cursor = cur
+    s.tree_cursor = s.tree.reveal_file(next_idx) ?? 0
     sync_tree_scroll(mut s)
     .LoadFile { idx = next_idx }
 
---- Highlights `loaded`, caches it at `idx`, syncs summary & tree stats, and installs it if selected.
+--- Highlights `loaded`, installs it into `s.diffs[idx]` (zero duplicate clone), and syncs stats.
 pub def apply_loaded_diff(mut s : AppState, idx : u64, move loaded : LoadedFileDiff) =
   highlight_file_diff(mut loaded, s.theme)
   if idx < s.session.files.len() then
@@ -253,33 +256,26 @@ pub def apply_loaded_diff(mut s : AppState, idx : u64, move loaded : LoadedFileD
     s.session.files[idx].deleted = loaded.deleted
     s.session.files[idx].is_binary = loaded.is_binary
   s.tree.update_file_stats(idx, loaded.added, loaded.deleted)
-  ensure_cache_slot(mut s.cache, idx)
-  s.cache[idx] = .Some(loaded.clone())
+  if idx >= s.diffs.len() then
+    s.diffs.reserve(idx + 1 - s.diffs.len())
+    while s.diffs.len() <= idx
+      s.diffs.push(.None)
+  s.diffs[idx] = .Some(move loaded)
+  s.diff_rev += 1
   if idx == s.selected_file then
-    s.active_diff = .Some(move loaded)
     clamp_scroll_in_bounds(mut s)
-    if not s.search_query.is_empty() then
-      refresh_search(mut s, false)
+    if not s.search_query.is_empty() then refresh_search(mut s, false)
 
---- Switches the active color `theme`, re-highlights `active_diff` and every cached file diff,
---- and updates `s.status_msg`.
+--- Switches `s.theme` and re-highlights every loaded diff in `s.diffs` once (no double work).
 pub def set_theme(mut s : AppState, move t : Theme) =
   s.theme = move t
-  let taken = s.active_diff.take()
-  case move taken of
-    .None -> ()
-    .Some(loaded) ->
-      highlight_file_diff(mut loaded, s.theme)
-      s.active_diff = .Some(move loaded)
-  let i : u64 = 0
-  while i < s.cache.len()
-    let entry = s.cache[i].take()
-    case move entry of
+  for slot in mut s.diffs
+    case move slot.take() of
+      .Some(loaded) ->
+        highlight_file_diff(mut loaded, s.theme)
+        slot = .Some(move loaded)
       .None -> ()
-      .Some(cached) ->
-        highlight_file_diff(mut cached, s.theme)
-        s.cache[i] = .Some(move cached)
-    i += 1
+  s.diff_rev += 1
   s.status_msg = "Theme: ${s.theme.name}"
 
 --- Pure state transition function returning the next `Effect` to execute.
@@ -289,10 +285,10 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       scroll_by(mut s, delta)
       .None
     .PageDown ->
-      scroll_down(mut s, page_step(s))
+      scroll_down(mut s, if s.viewport_rows > 1 then s.viewport_rows / 2 else 1)
       .None
     .PageUp ->
-      scroll_up(mut s, page_step(s))
+      scroll_up(mut s, if s.viewport_rows > 1 then s.viewport_rows / 2 else 1)
       .None
     .JumpTop ->
       s.scroll_y = 0
@@ -301,30 +297,24 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       s.scroll_y = max_scroll(s)
       .None
     .NextHunk ->
-      jump_next_hunk(mut s)
+      jump_hunk(mut s, true)
       .None
     .PrevHunk ->
-      jump_prev_hunk(mut s)
+      jump_hunk(mut s, false)
       .None
     .NextFile ->
-      let n = s.session.files.len()
-      if n > 0 and s.selected_file + 1 < n then select_file_at(mut s, s.selected_file + 1)
+      if s.selected_file + 1 < s.session.files.len() then select_file_at(mut s, s.selected_file + 1)
       else .None
     .PrevFile ->
-      if s.session.files.len() > 0 and s.selected_file > 0 then select_file_at(mut s, s.selected_file - 1)
+      if not s.session.files.is_empty() and s.selected_file > 0 then select_file_at(mut s, s.selected_file - 1)
       else .None
     .SelectFile { idx } -> select_file_at(mut s, idx)
     .SidebarUp ->
-      if s.tree_cursor > 0 then
-        s.tree_cursor -= 1
-        s.sidebar_cursor = s.tree_cursor
+      if s.tree_cursor > 0 then s.tree_cursor -= 1
       sync_tree_scroll(mut s)
       .None
     .SidebarDown ->
-      let n = s.tree.visible_len()
-      if n > 0 and s.tree_cursor + 1 < n then
-        s.tree_cursor += 1
-        s.sidebar_cursor = s.tree_cursor
+      if s.tree_cursor + 1 < s.tree.visible_len() then s.tree_cursor += 1
       sync_tree_scroll(mut s)
       .None
     .SidebarOpen -> sidebar_open(mut s)
@@ -341,7 +331,6 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       case s.tree.reveal_file(s.selected_file) of
         .Some(row) ->
           s.tree_cursor = row
-          s.sidebar_cursor = row
           sync_tree_scroll(mut s)
         .None -> clamp_tree_cursor(mut s)
       .None
@@ -350,17 +339,10 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       if not s.sidebar_open and s.focus == .Sidebar then s.focus = .Diff
       .None
     .ToggleFocus ->
-      if s.sidebar_open then
-        s.focus = case s.focus of
-          .Sidebar -> .Diff
-          .Diff    -> .Sidebar
-      else s.focus = .Diff
+      s.focus = if s.sidebar_open and s.focus == .Diff then FocusPane.Sidebar else FocusPane.Diff
       .None
     .ToggleViewMode ->
-      let next = case s.view_mode of
-        .Unified -> ViewMode.Split
-        .Split   -> ViewMode.Unified
-      set_view_mode(mut s, next)
+      set_view_mode(mut s, if s.view_mode == .Unified then ViewMode.Split else ViewMode.Unified)
       .None
     .SetViewMode { mode } ->
       set_view_mode(mut s, mode)
@@ -372,13 +354,6 @@ pub def update(mut s : AppState, action : Action) -> Effect =
         let limit = max_scroll(s)
         if s.scroll_y > limit then s.scroll_y = limit
       .None
-    .SetWrap { wrap } ->
-      s.wrap_lines = wrap
-      if wrap then s.scroll_x = 0
-      else
-        let limit = max_scroll(s)
-        if s.scroll_y > limit then s.scroll_y = limit
-      .None
     .ScrollX { delta } ->
       scroll_x_by(mut s, delta)
       .None
@@ -386,58 +361,41 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       s.scroll_x = 0
       .None
     .ExpandGap { gap_idx } ->
-      expand_active_gap(mut s, gap_idx)
+      expand_active(mut s, .Some(gap_idx))
       .None
     .ExpandNearestGap ->
-      expand_nearest_gap(mut s)
+      if find_nearest_gap(s) is .Some(g) then expand_active(mut s, .Some(g))
       .None
     .ExpandAllGaps ->
-      expand_all_active_gaps(mut s)
+      expand_active(mut s, .None)
       .None
     .OpenFilePicker ->
-      s.overlay = .FilePicker
-      s.overlay_query = ""
-      s.overlay_cursor = 0
-      s.picker_hits = fuzzy_filter_files(s.session.files, "")
+      s.overlay = .FilePicker { query = "", cursor = 0, hits = fuzzy_filter_files(s.session.files, "") }
       .None
     .OpenCommandPalette ->
-      s.overlay = .CommandPalette
-      s.overlay_query = ""
-      s.overlay_cursor = 0
-      s.picker_hits = fuzzy_filter_commands(s.commands, "")
+      s.overlay = .CommandPalette { query = "", cursor = 0, hits = filter_commands(s.commands, "") }
       .None
     .OpenSearch ->
-      s.overlay = .Search
-      s.overlay_query = s.search_query.clone()
-      s.overlay_cursor = 0
-      s.picker_hits = []
+      s.overlay = .Search { query = s.search_query.clone() }
       .None
     .CloseOverlay ->
-      if s.overlay == .Search then
-        s.overlay = .None
-        s.overlay_query = ""
+      if s.overlay is .Search { .. } then
         s.search_query = ""
         s.search_matches = []
         s.active_match = .None
-      else
-        s.overlay = .None
-        s.overlay_query = ""
-        s.overlay_cursor = 0
-        s.picker_hits = []
+      s.overlay = .None
       .None
     .ClearSearch ->
       s.search_query = ""
       s.search_matches = []
       s.active_match = .None
-      if s.overlay == .Search then
-        s.overlay = .None
-        s.overlay_query = ""
+      if s.overlay is .Search { .. } then s.overlay = .None
       .None
     .OverlayChar { ch } ->
-      overlay_type_char(mut s, ch)
+      overlay_edit(mut s, .Some(ch))
       .None
     .OverlayBackspace ->
-      overlay_backspace(mut s)
+      overlay_edit(mut s, .None)
       .None
     .OverlayUp ->
       overlay_move(mut s, false)
@@ -452,81 +410,57 @@ pub def update(mut s : AppState, action : Action) -> Effect =
     .PrevMatch ->
       jump_match(mut s, false)
       .None
-    .RunCommand { id } -> run_command(mut s, id)
-    .CopyFilePath      -> copy_file_path(mut s)
-    .CopyCurrentHunk   -> copy_current_hunk(mut s)
-    .CopyCurrentLine   -> copy_current_line(mut s)
+    .CopyFilePath    -> copy_file_path(mut s)
+    .CopyCurrentHunk -> copy_current_hunk(mut s)
+    .CopyCurrentLine -> copy_current_line(mut s)
     .ToggleIgnoreWhitespace ->
       if s.is_patch_mode then
         s.status_msg = "Patch input is pre-diffed"
         .None
       else
-        let next_space =
-          case s.diff_opts.space of
-            .Exact     -> SpaceMode.IgnoreAll
-            .IgnoreAll -> SpaceMode.Exact
-        s.diff_opts = DiffOpts { space = next_space, algo = s.diff_opts.algo }
-        let msg =
-          case next_space of
-            .Exact     -> "Whitespace: exact"
-            .IgnoreAll -> "Whitespace: ignore all"
-        apply_diff_opts_change(mut s, msg)
+        let next = if s.diff_opts.space == .Exact then SpaceMode.IgnoreAll else SpaceMode.Exact
+        s.diff_opts = DiffOpts { space = next, algo = s.diff_opts.algo }
+        invalidate_for_opts(mut s, if next == .Exact then "Whitespace: exact" else "Whitespace: ignore all")
     .ToggleDiffAlgorithm ->
       if s.is_patch_mode then
         s.status_msg = "Patch input is pre-diffed"
         .None
       else
-        let next_algo =
-          case s.diff_opts.algo of
-            .Standard -> AlgoMode.Minimal
-            .Minimal  -> AlgoMode.Standard
-        s.diff_opts = DiffOpts { space = s.diff_opts.space, algo = next_algo }
-        let msg =
-          case next_algo of
-            .Standard -> "Diff algorithm: standard"
-            .Minimal  -> "Diff algorithm: minimal"
-        apply_diff_opts_change(mut s, msg)
-    .SetDiffOpts { opts } ->
-      if s.is_patch_mode then
-        s.status_msg = "Patch input is pre-diffed"
-        .None
-      else if s.diff_opts == opts then .None
-      else
-        s.diff_opts = opts
-        apply_diff_opts_change(mut s, "")
+        let next = if s.diff_opts.algo == .Standard then AlgoMode.Minimal else AlgoMode.Standard
+        s.diff_opts = DiffOpts { space = s.diff_opts.space, algo = next }
+        invalidate_for_opts(mut s, if next == .Standard then "Diff algorithm: standard" else "Diff algorithm: minimal")
     .CycleTheme ->
-      let next = next_builtin_theme(s.theme.name)
-      set_theme(mut s, move next)
+      set_theme(mut s, next_builtin_theme(s.theme.name))
       .None
-    .SetThemeByName { idx } ->
-      let chosen =
-        case idx of
-          0 -> Theme.pierre_dark()
-          1 -> Theme.pierre_light()
-          2 -> Theme.github_dark()
-          3 -> Theme.catppuccin_mocha()
-          _ -> Theme.pierre_dark()
-      set_theme(mut s, move chosen)
+    .SetTheme { preset } ->
+      set_theme(mut s, Theme.from_preset(preset))
       .None
     .ToggleViewed ->
-      toggle_viewed(mut s)
+      if s.selected_file < s.session.files.len() then
+        let next = not s.session.files[s.selected_file].viewed
+        s.session.files[s.selected_file].viewed = next
+        s.status_msg = if next then "Marked viewed" else "Marked unviewed"
       .None
     .NextUnviewedFile -> next_unviewed_file(mut s)
     .ClearAllViewed ->
-      clear_all_viewed(mut s)
+      for f in mut s.session.files
+        f.viewed = false
+      s.status_msg = "Cleared all viewed marks"
       .None
     .OpenNoteEditor ->
       open_note_editor(mut s)
       .None
-    .ExportNotesMarkdown -> export_notes_markdown(mut s)
+    .ExportNotesMarkdown ->
+      let md = format_notes_markdown(s.notes, s.session.title)
+      if md.is_empty() then
+        s.status_msg = "No review notes to export"
+        .None
+      else
+        s.status_msg = "Copied ${s.notes.len()} review notes (Markdown)"
+        .CopyText { text = md, label = "review notes (Markdown)" }
     .StageCurrentHunk -> stage_or_unstage_hunk(mut s, false)
     .UnstageCurrentHunk -> stage_or_unstage_hunk(mut s, true)
     .ResolveActiveConflict { choice } -> resolve_active_conflict(mut s, choice)
-    .SetWatching { on } ->
-      s.watching = on
-      .None
-    .WatchReload ->
-      if s.is_patch_mode then .None else .Reload
     .SetViewport { rows, cols } ->
       s.viewport_rows = if rows > 0 then rows else 1
       s.viewport_cols = if cols > 0 then cols else 1
@@ -540,21 +474,20 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       else .Reload
     .Quit -> .Quit
 
---- Total rendered rows in the currently active file diff (`0` if none loaded).
---- Uses `split_rows.len()` in `.Split` mode (when present) and `rows.len()` in `.Unified` mode.
+--- True when `s.diffs[s.selected_file]` holds a loaded diff.
+pub def has_active_diff(s : AppState) -> bool =
+  s.selected_file < s.diffs.len() and (s.diffs[s.selected_file] is .Some(_))
+
+--- Total rendered rows in the active file diff (`split_rows.len()` in `.Split`, else `rows.len()`).
 pub def total_rows(s : AppState) -> u64 =
-  case s.active_diff of
+  if s.selected_file >= s.diffs.len() then return 0
+  case s.diffs[s.selected_file] of
     .None -> 0
     .Some(d) ->
-      case s.view_mode of
-        .Unified -> d.rows.len()
-        .Split ->
-          if not d.split_rows.is_empty() then d.split_rows.len()
-          else d.rows.len()
+      if s.view_mode == .Split and not d.split_rows.is_empty() then d.split_rows.len()
+      else d.rows.len()
 
---- Maximum normal scroll offset.
---- In unwrapped mode, aligns the last row with the bottom of the viewport (`total - viewport_rows`).
---- In soft-wrap mode, logical rows may span multiple visual lines, so allows scrolling down to `total - 1`.
+--- Maximum normal scroll offset (`total - 1` when soft-wrapped; `total - viewport_rows` unwrapped).
 pub def max_scroll(s : AppState) -> u64 =
   let total = total_rows(s)
   if s.wrap_lines then
@@ -562,47 +495,41 @@ pub def max_scroll(s : AppState) -> u64 =
   else if total > s.viewport_rows then total - s.viewport_rows
   else 0
 
---- Number of hunk anchors in the currently active file diff.
+--- Number of hunk anchors in the active file diff.
 pub def hunk_count(s : AppState) -> u64 =
-  case s.active_diff of
+  if s.selected_file >= s.diffs.len() then return 0
+  case s.diffs[s.selected_file] of
     .Some(d) -> d.hunks.len()
     .None    -> 0
 
 --- Zero-based index of the hunk at or immediately preceding `s.scroll_y`, if any hunks exist.
 pub def current_hunk_index(s : AppState) -> Option u64 =
-  case s.active_diff of
+  if s.selected_file >= s.diffs.len() then return .None
+  case s.diffs[s.selected_file] of
     .None -> .None
     .Some(d) ->
-      if d.hunks.is_empty() then .None
-      else
-        let best : u64 = 0
-        let i : u64 = 0
-        while i < d.hunks.len()
-          if hunk_row_idx(d.hunks[i], s.view_mode) <= s.scroll_y then best = i
-          i += 1
-        .Some(best)
+      if d.hunks.is_empty() then return .None
+      let best : u64 = 0
+      for i in 0u64..d.hunks.len()
+        if hunk_row_idx(d.hunks[i], s.view_mode) <= s.scroll_y then best = i
+      .Some(best)
 
 --- Header text (`@@ ... @@`) of the active hunk at `s.scroll_y` for the sticky hunk bar.
 pub def active_hunk_header(s : AppState) -> Option str =
-  case s.active_diff of
+  if s.selected_file >= s.diffs.len() then return .None
+  case s.diffs[s.selected_file] of
     .None -> .None
     .Some(d) ->
       case current_hunk_index(s) of
-        .None -> .None
-        .Some(idx) ->
-          if idx < d.hunks.len() then .Some(d.hunks[idx].header.clone())
-          else .None
+        .Some(idx) -> if idx < d.hunks.len() then .Some(d.hunks[idx].header.clone()) else .None
+        .None      -> .None
 
 --- Returns a copy of the currently selected `FileSummary`, if `session.files` is non-empty.
 pub def selected_summary(s : AppState) -> Option FileSummary =
   if s.selected_file < s.session.files.len() then .Some(s.session.files[s.selected_file].clone())
   else .None
 
---- True when the diff for file index `idx` is already present in the in-memory cache.
-pub def is_file_cached(s : AppState, idx : u64) -> bool =
-  idx < s.cache.len() and (s.cache[idx] is .Some(_))
-
---- Number of files currently marked as viewed in `s.session.files`.
+--- Number of files currently marked as viewed.
 pub def viewed_count(s : AppState) -> u64 =
   let count : u64 = 0
   for f in s.session.files
@@ -624,74 +551,78 @@ pub def note_at_row(s : AppState, path : str, row_idx : u64) -> Option ReviewNot
 
 --- Returns the `block_idx` of the conflict block enclosing or nearest to `s.scroll_y`, if any.
 pub def active_conflict_block(s : AppState) -> Option u64 =
-  case s.active_diff of
+  if s.selected_file >= s.diffs.len() then return .None
+  case s.diffs[s.selected_file] of
     .None -> .None
     .Some(d) ->
       if d.conflicts.is_empty() then return .None
-      let cur_row = current_unified_row(s, d) ?? 0
+      let cur_row = display_row_to_unified(d, s.view_mode, s.scroll_y) ?? 0
       for b in d.conflicts
-        if cur_row >= b.start_row and cur_row <= b.end_row then
-          return .Some(b.block_idx)
+        if cur_row >= b.start_row and cur_row <= b.end_row then return .Some(b.block_idx)
       let best_idx = d.conflicts[0].block_idx
-      let best_dist = abs_diff(d.conflicts[0].start_row, cur_row)
-      let i : u64 = 1
-      while i < d.conflicts.len()
-        let dist = abs_diff(d.conflicts[i].start_row, cur_row)
+      let best_dist = abs_u64(d.conflicts[0].start_row, cur_row)
+      for i in 1u64..d.conflicts.len()
+        let dist = abs_u64(d.conflicts[i].start_row, cur_row)
         if dist < best_dist then
           best_dist = dist
           best_idx = d.conflicts[i].block_idx
-        i += 1
       .Some(best_idx)
-
-def hunk_row_idx(h : HunkAnchor, mode : ViewMode) -> u64 =
-  case mode of
-    .Unified -> h.row_idx
-    .Split   -> h.split_row_idx
-
-def match_display_row(m : SearchMatch, mode : ViewMode) -> u64 =
-  case mode of
-    .Unified -> m.row_idx
-    .Split   -> m.split_row_idx
-
-def empty_cache(n : u64) -> Vec (Option LoadedFileDiff) =
-  let out : Vec (Option LoadedFileDiff) = Vec.with_capacity @(Option LoadedFileDiff)(n)
-  let i : u64 = 0
-  while i < n
-    out.push(.None)
-    i += 1
-  out
-
-def ensure_cache_slot(mut cache : Vec (Option LoadedFileDiff), idx : u64) =
-  if idx >= cache.len() then
-    cache.reserve(idx + 1 - cache.len())
-    while cache.len() <= idx
-      cache.push(.None)
 
 --- Number of file-tree rows visible in the sidebar (reserving 1 row for the sidebar header).
 pub def sidebar_visible_rows(s : AppState) -> u64 =
   if s.viewport_rows > 1 then s.viewport_rows - 1 else 1
 
---- Keeps `s.tree_cursor` visible within `[s.tree_scroll, s.tree_scroll + sidebar_visible_rows(s))`
---- and clamps `s.tree_scroll` whenever the visible tree shrinks.
+--- Keeps `s.tree_cursor` visible within `[s.tree_scroll, s.tree_scroll + sidebar_visible_rows(s))`.
 pub def sync_tree_scroll(mut s : AppState) =
   let total = s.tree.visible_len()
   let rows = sidebar_visible_rows(s)
   if total == 0 then
     s.tree_scroll = 0
     return
-  if s.tree_cursor < s.tree_scroll then
-    s.tree_scroll = s.tree_cursor
-  else if s.tree_cursor >= s.tree_scroll + rows then
-    s.tree_scroll = s.tree_cursor - rows + 1
+  if s.tree_cursor < s.tree_scroll then s.tree_scroll = s.tree_cursor
+  else if s.tree_cursor >= s.tree_scroll + rows then s.tree_scroll = s.tree_cursor - rows + 1
   let max_top = if total > rows then total - rows else 0
-  if s.tree_scroll > max_top then
-    s.tree_scroll = max_top
+  if s.tree_scroll > max_top then s.tree_scroll = max_top
+
+-- ---------------------------------------------------------------------------
+-- Internal helpers
+-- ---------------------------------------------------------------------------
+
+def hunk_row_idx(h : HunkAnchor, mode : ViewMode) -> u64 =
+  if mode == .Split then h.split_row_idx else h.row_idx
+
+def match_display_row(m : SearchMatch, mode : ViewMode) -> u64 =
+  if mode == .Split then m.split_row_idx else m.row_idx
+
+def abs_u64(a, b : u64) -> u64 = if a >= b then a - b else b - a
+
+def empty_diffs(n : u64) -> Vec (Option LoadedFileDiff) =
+  let out : Vec (Option LoadedFileDiff) = Vec.with_capacity @(Option LoadedFileDiff)(n)
+  for _ in 0u64..n
+    out.push(.None)
+  out
+
+def filter_commands(cmds : Vec CommandSpec, query : str) -> Vec FuzzyHit =
+  let n = cmds.len()
+  if query.trim().is_empty() then
+    let out : Vec FuzzyHit = Vec.with_capacity @FuzzyHit(n)
+    for i in 0u64..n
+      out.push(FuzzyHit { idx = i, score = 0 })
+    return out
+  let lines : Vec str = Vec.with_capacity @str(n)
+  for c in cmds
+    lines.push("${c.title} ${c.category} ${c.shortcut}")
+  let m = Matcher.new(CaseMode.Smart)
+  let ranked = m.rank_lines(query, lines.view_of(), 0, QueryMode.Fuzzy)
+  let out : Vec FuzzyHit = Vec.with_capacity @FuzzyHit(ranked.len())
+  for r in ranked
+    out.push(FuzzyHit { idx = r.index, score = r.score })
+  out
 
 def clamp_tree_cursor(mut s : AppState) =
   let n = s.tree.visible_len()
   if n == 0 then s.tree_cursor = 0
   else if s.tree_cursor >= n then s.tree_cursor = n - 1
-  s.sidebar_cursor = s.tree_cursor
   sync_tree_scroll(mut s)
 
 def sidebar_open(mut s : AppState) -> Effect =
@@ -710,35 +641,16 @@ def sidebar_open(mut s : AppState) -> Effect =
             eff
           .None -> .None
 
-def current_path(s : AppState) -> Option str =
-  if s.selected_file < s.session.files.len() then .Some(s.session.files[s.selected_file].path.clone())
-  else .None
-
-def find_path_index(files : Vec FileSummary, target : Option str) -> u64 =
-  case target of
-    .None -> 0
-    .Some(p) ->
-      let i : u64 = 0
-      while i < files.len()
-        if files[i].path == p then return i
-        i += 1
-      0
-
-def page_step(s : AppState) -> u64 =
-  let half = s.viewport_rows / 2
-  if half > 0 then half else 1
-
 def scroll_by(mut s : AppState, delta : i64) =
   if delta > 0 then scroll_down(mut s, delta.to_u64())
   else if delta < 0 then
-    let mag : u64 = if delta < -1_000_000_000 then 1_000_000_000 else (-delta).to_u64()
-    scroll_up(mut s, mag)
+    scroll_up(mut s, if delta < -1_000_000_000 then 1_000_000_000 else (-delta).to_u64())
 
 def scroll_down(mut s : AppState, step : u64) =
   let normal_max = max_scroll(s)
   let limit = if s.scroll_y > normal_max then s.scroll_y else normal_max
-  let remaining = limit - s.scroll_y
-  if step >= remaining then s.scroll_y = limit else s.scroll_y += step
+  let rem = limit - s.scroll_y
+  if step >= rem then s.scroll_y = limit else s.scroll_y += step
 
 def scroll_up(mut s : AppState, step : u64) =
   if step >= s.scroll_y then s.scroll_y = 0 else s.scroll_y -= step
@@ -746,10 +658,9 @@ def scroll_up(mut s : AppState, step : u64) =
 def scroll_x_by(mut s : AppState, delta : i64) =
   if s.wrap_lines then return
   if delta > 0 then
-    let step : u64 = delta.to_u64()
-    let cap : u64 = 1_000_000
-    let remaining = if s.scroll_x < cap then cap - s.scroll_x else 0
-    if step >= remaining then s.scroll_x = cap else s.scroll_x += step
+    let step = delta.to_u64()
+    let rem = if s.scroll_x < 1_000_000 then 1_000_000 - s.scroll_x else 0
+    if step >= rem then s.scroll_x = 1_000_000 else s.scroll_x += step
   else if delta < 0 then
     let mag : u64 = if delta < -1_000_000_000 then 1_000_000_000 else (-delta).to_u64()
     if mag >= s.scroll_x then s.scroll_x = 0 else s.scroll_x -= mag
@@ -759,364 +670,257 @@ def clamp_scroll_in_bounds(mut s : AppState) =
   if total == 0 then s.scroll_y = 0
   else if s.scroll_y >= total then s.scroll_y = total - 1
 
+def display_row_to_unified(d : LoadedFileDiff, mode : ViewMode, disp_row : u64) -> Option u64 =
+  if mode == .Unified or d.split_rows.is_empty() then
+    if disp_row < d.rows.len() then .Some(disp_row) else .None
+  else if disp_row < d.split_rows.len() then
+    case d.split_rows[disp_row] of
+      .Full { row_idx } -> if row_idx < d.rows.len() then .Some(row_idx) else .None
+      .Pair { left, right } ->
+        case right of
+          .Some(ri) -> if ri < d.rows.len() then .Some(ri) else .None
+          .None ->
+            case left of
+              .Some(li) -> if li < d.rows.len() then .Some(li) else .None
+              .None     -> .None
+  else .None
+
 def set_view_mode(mut s : AppState, next : ViewMode) =
   if s.view_mode == next then return
-  let mapped = map_scroll_for_mode(s, next)
+  let mapped : u64 =
+    if s.selected_file >= s.diffs.len() then 0
+    else
+      case s.diffs[s.selected_file] of
+        .None -> 0
+        .Some(d) ->
+          if d.split_rows.is_empty() then s.scroll_y
+          else if next == .Split then
+            let target = s.scroll_y
+            let found = target
+            for i in 0u64..d.split_rows.len()
+              case d.split_rows[i] of
+                .Full { row_idx } ->
+                  if row_idx == target then
+                    found = i
+                    break
+                .Pair { left, right } ->
+                  if left == .Some(target) or right == .Some(target) then
+                    found = i
+                    break
+            found
+          else
+            if s.scroll_y < d.split_rows.len() then
+              case d.split_rows[s.scroll_y] of
+                .Full { row_idx }     -> row_idx
+                .Pair { left, right } -> left ?? (right ?? 0)
+            else s.scroll_y
   s.view_mode = next
   let limit = max_scroll(s)
   s.scroll_y = if mapped > limit then limit else mapped
 
-def map_scroll_for_mode(s : AppState, next : ViewMode) -> u64 =
-  case s.active_diff of
-    .None -> 0
+def jump_hunk(mut s : AppState, forward : bool) =
+  if s.selected_file >= s.diffs.len() then return
+  case s.diffs[s.selected_file] of
+    .None -> ()
     .Some(d) ->
-      if d.split_rows.is_empty() then s.scroll_y
+      if forward then
+        for h in d.hunks
+          let pos = hunk_row_idx(h, s.view_mode)
+          if pos > s.scroll_y then
+            s.scroll_y = pos
+            return
       else
-        case next of
-          .Split ->
-            let target = s.scroll_y
-            let i : u64 = 0
-            while i < d.split_rows.len()
-              case d.split_rows[i] of
-                .Full { row_idx } ->
-                  if row_idx == target then return i
-                .Pair { left, right } ->
-                  if left == .Some(target) or right == .Some(target) then return i
-              i += 1
-            s.scroll_y
-          .Unified ->
-            if s.scroll_y < d.split_rows.len() then
-              case d.split_rows[s.scroll_y] of
-                .Full { row_idx } -> row_idx
-                .Pair { left, right } ->
-                  case left of
-                    .Some(li) -> li
-                    .None ->
-                      case right of
-                        .Some(ri) -> ri
-                        .None     -> 0
-            else s.scroll_y
-
-def jump_next_hunk(mut s : AppState) =
-  case s.active_diff of
-    .None -> ()
-    .Some(d) ->
-      for h in d.hunks
-        let pos = hunk_row_idx(h, s.view_mode)
-        if pos > s.scroll_y then
-          s.scroll_y = pos
-          return
-
-def jump_prev_hunk(mut s : AppState) =
-  case s.active_diff of
-    .None -> ()
-    .Some(d) ->
-      let found = false
-      let target : u64 = 0
-      for h in d.hunks
-        let pos = hunk_row_idx(h, s.view_mode)
-        if pos < s.scroll_y then
-          found = true
-          target = pos
-      if found then s.scroll_y = target
-
-def abs_diff(a, b : u64) -> u64 =
-  if a >= b then a - b else b - a
+        let found = false
+        let target : u64 = 0
+        for h in d.hunks
+          let pos = hunk_row_idx(h, s.view_mode)
+          if pos < s.scroll_y then
+            found = true
+            target = pos
+        if found then s.scroll_y = target
 
 def find_gap_display_row(s : AppState, gap_idx : u64) -> Option u64 =
-  case s.active_diff of
+  if s.selected_file >= s.diffs.len() then return .None
+  case s.diffs[s.selected_file] of
     .None -> .None
     .Some(d) ->
-      case s.view_mode of
-        .Unified ->
-          let i : u64 = 0
-          while i < d.rows.len()
-            if d.rows[i].gap_idx == .Some(gap_idx) then return .Some(i)
-            i += 1
-          .None
-        .Split ->
-          if d.split_rows.is_empty() then
-            let i : u64 = 0
-            while i < d.rows.len()
-              if d.rows[i].gap_idx == .Some(gap_idx) then return .Some(i)
-              i += 1
-            .None
-          else
-            let si : u64 = 0
-            while si < d.split_rows.len()
-              case d.split_rows[si] of
-                .Full { row_idx } ->
-                  if row_idx < d.rows.len() and d.rows[row_idx].gap_idx == .Some(gap_idx) then
-                    return .Some(si)
-                .Pair { .. } -> ()
-              si += 1
-            .None
+      let n = total_rows(s)
+      for disp in 0u64..n
+        if display_row_to_unified(d, s.view_mode, disp) is .Some(r) and d.rows[r].gap_idx == .Some(gap_idx) then
+          return .Some(disp)
+      .None
 
 def find_nearest_gap(s : AppState) -> Option u64 =
-  case s.active_diff of
+  if s.selected_file >= s.diffs.len() then return .None
+  case s.diffs[s.selected_file] of
     .None -> .None
     .Some(d) ->
       let found = false
       let best_gap : u64 = 0
       let best_dist : u64 = 0
-      case s.view_mode of
-        .Unified ->
-          let i : u64 = 0
-          while i < d.rows.len()
-            case d.rows[i].gap_idx of
-              .Some(g) ->
-                if g < d.gaps.len() and d.gaps[g].hidden_lines() > 0 then
-                  let dist = abs_diff(i, s.scroll_y)
-                  if not found or dist < best_dist then
-                    found = true
-                    best_gap = g
-                    best_dist = dist
-              .None -> ()
-            i += 1
-        .Split ->
-          if d.split_rows.is_empty() then
-            let i : u64 = 0
-            while i < d.rows.len()
-              case d.rows[i].gap_idx of
-                .Some(g) ->
-                  if g < d.gaps.len() and d.gaps[g].hidden_lines() > 0 then
-                    let dist = abs_diff(i, s.scroll_y)
-                    if not found or dist < best_dist then
-                      found = true
-                      best_gap = g
-                      best_dist = dist
-                .None -> ()
-              i += 1
-          else
-            let si : u64 = 0
-            while si < d.split_rows.len()
-              case d.split_rows[si] of
-                .Full { row_idx } ->
-                  if row_idx < d.rows.len() then
-                    case d.rows[row_idx].gap_idx of
-                      .Some(g) ->
-                        if g < d.gaps.len() and d.gaps[g].hidden_lines() > 0 then
-                          let dist = abs_diff(si, s.scroll_y)
-                          if not found or dist < best_dist then
-                            found = true
-                            best_gap = g
-                            best_dist = dist
-                      .None -> ()
-                .Pair { .. } -> ()
-              si += 1
+      let n = total_rows(s)
+      for disp in 0u64..n
+        if display_row_to_unified(d, s.view_mode, disp) is .Some(r) then
+          if d.rows[r].gap_idx is .Some(g) and g < d.gaps.len() and d.gaps[g].hidden_lines() > 0 then
+            let dist = abs_u64(disp, s.scroll_y)
+            if not found or dist < best_dist then
+              found = true
+              best_gap = g
+              best_dist = dist
       if found then .Some(best_gap) else .None
 
-def expand_active_gap(mut s : AppState, gap_idx : u64) =
+def expand_active(mut s : AppState, gap_opt : Option u64) =
+  let idx = s.selected_file
+  if idx >= s.diffs.len() then return
   let old_total = total_rows(s)
-  let gap_row = find_gap_display_row(s, gap_idx)
-  let taken = s.active_diff.take()
-  case move taken of
+  let gap_row : Option u64 = case gap_opt of
+    .Some(g) -> find_gap_display_row(s, g)
+    .None    -> .None
+  case move s.diffs[idx].take() of
     .None -> ()
     .Some(loaded) ->
-      let changed = expand_gap(mut loaded, gap_idx, EXPAND_STEP)
+      let changed = case gap_opt of
+        .Some(g) -> expand_gap(mut loaded, g, EXPAND_STEP)
+        .None    -> expand_all_gaps(mut loaded)
+      if changed then highlight_file_diff(mut loaded, s.theme)
+      s.diffs[idx] = .Some(move loaded)
       if changed then
-        highlight_file_diff(mut loaded, s.theme)
-        ensure_cache_slot(mut s.cache, s.selected_file)
-        s.cache[s.selected_file] = .Some(loaded.clone())
-      s.active_diff = .Some(move loaded)
-      if changed then
+        s.diff_rev += 1
         let new_total = total_rows(s)
-        case gap_row of
-          .Some(gr) ->
-            if gr < s.scroll_y and new_total > old_total then
-              s.scroll_y += new_total - old_total
-          .None -> ()
+        if gap_row is .Some(gr) and gr < s.scroll_y and new_total > old_total then
+          s.scroll_y += new_total - old_total
         clamp_scroll_in_bounds(mut s)
-        if not s.search_query.is_empty() then
-          refresh_search(mut s, false)
+        if not s.search_query.is_empty() then refresh_search(mut s, false)
 
-def expand_nearest_gap(mut s : AppState) =
-  case find_nearest_gap(s) of
-    .Some(g) -> expand_active_gap(mut s, g)
-    .None    -> ()
-
-def expand_all_active_gaps(mut s : AppState) =
-  let taken = s.active_diff.take()
-  case move taken of
-    .None -> ()
-    .Some(loaded) ->
-      let changed = expand_all_gaps(mut loaded)
-      if changed then
-        highlight_file_diff(mut loaded, s.theme)
-        ensure_cache_slot(mut s.cache, s.selected_file)
-        s.cache[s.selected_file] = .Some(loaded.clone())
-      s.active_diff = .Some(move loaded)
-      if changed then
-        clamp_scroll_in_bounds(mut s)
-        if not s.search_query.is_empty() then
-          refresh_search(mut s, false)
-
-def apply_diff_opts_change(mut s : AppState, move msg : str) -> Effect =
-  s.cache = empty_cache(s.session.files.len())
-  s.active_diff = .None
+def invalidate_for_opts(mut s : AppState, move msg : str) -> Effect =
+  s.diffs = empty_diffs(s.session.files.len())
+  s.diff_rev += 1
   s.search_matches = []
   s.active_match = .None
-  s.status_msg = msg
-  if s.selected_file < s.session.files.len() then .LoadFile { idx = s.selected_file }
-  else .None
+  s.status_msg = move msg
+  if s.selected_file < s.session.files.len() then .LoadFile { idx = s.selected_file } else .None
 
 def select_file_at(mut s : AppState, idx : u64) -> Effect =
   if idx >= s.session.files.len() then return .None
-  case s.tree.reveal_file(idx) of
-    .Some(row) ->
-      s.tree_cursor = row
-      s.sidebar_cursor = row
-      sync_tree_scroll(mut s)
-    .None -> ()
-  if idx == s.selected_file and (s.active_diff is .Some(_)) then return .None
+  if s.tree.reveal_file(idx) is .Some(row) then
+    s.tree_cursor = row
+    sync_tree_scroll(mut s)
+  if idx == s.selected_file and has_active_diff(s) then return .None
   s.selected_file = idx
+  s.diff_rev += 1
   s.scroll_y = 0
   s.scroll_x = 0
   s.status_msg = ""
-  if idx < s.cache.len() then
-    case s.cache[idx] of
-      .Some(cached) ->
-        s.active_diff = .Some(cached.clone())
-        if not s.search_query.is_empty() then
-          refresh_search(mut s, false)
-        else
-          s.search_matches = []
-          s.active_match = .None
-        .None
-      .None ->
-        s.active_diff = .None
-        s.search_matches = []
-        s.active_match = .None
-        .LoadFile { idx }
+  if idx < s.diffs.len() and (s.diffs[idx] is .Some(_)) then
+    if not s.search_query.is_empty() then refresh_search(mut s, false)
+    else
+      s.search_matches = []
+      s.active_match = .None
+    .None
   else
-    s.active_diff = .None
     s.search_matches = []
     s.active_match = .None
     .LoadFile { idx }
 
-def append_unicode_char(s : str, ch : u32) -> str =
-  if ch < 32u32 or ch == 127u32 or ch > 0x10ffffu32 then return s.clone()
-  if ch >= 0xd800u32 and ch <= 0xdfffu32 then return s.clone()
-  let buf = std.bytes.Bytes.with_capacity(s.len() + 4)
-  buf.push_str(s)
-  if ch < 0x80u32 then
-    buf.push_byte(ch.to_u8())
-  else if ch < 0x800u32 then
-    buf.push_byte((0xc0u32 | (ch >> 6)).to_u8())
-    buf.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
-  else if ch < 0x10000u32 then
-    buf.push_byte((0xe0u32 | (ch >> 12)).to_u8())
-    buf.push_byte((0x80u32 | ((ch >> 6) & 0x3fu32)).to_u8())
-    buf.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
-  else
-    buf.push_byte((0xf0u32 | (ch >> 18)).to_u8())
-    buf.push_byte((0x80u32 | ((ch >> 12) & 0x3fu32)).to_u8())
-    buf.push_byte((0x80u32 | ((ch >> 6) & 0x3fu32)).to_u8())
-    buf.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
-  std.text.from_utf8_lossy(buf.view_of())
+def edit_text(mut s : str, ch_opt : Option u32) -> bool =
+  case ch_opt of
+    .Some(ch) ->
+      if ch >= 32u32 and ch != 127u32 and std.text.Char.check(ch) is .Some(c) then
+        std.text.push_char(mut s, c)
+        true
+      else false
+    .None ->
+      if s.is_empty() then false
+      else
+        let prev = std.text.char_start_before(s, s.len())
+        s = s[0..prev].clone()
+        true
 
-def pop_unicode_char(s : str) -> str =
-  let n = s.len()
-  if n == 0 then return ""
-  let i = n - 1
-  while i > 0 and (s.byte(i) & 0xc0u8) == 0x80u8
-    i -= 1
-  s[0..i].clone()
-
-def refresh_overlay(mut s : AppState) =
-  case s.overlay of
+def overlay_edit(mut s : AppState, ch_opt : Option u32) =
+  let cur = move s.overlay
+  s.overlay = .None
+  case move cur of
     .None -> ()
-    .FilePicker ->
-      s.picker_hits = fuzzy_filter_files(s.session.files, s.overlay_query)
-      s.overlay_cursor = 0
-    .CommandPalette ->
-      s.picker_hits = fuzzy_filter_commands(s.commands, s.overlay_query)
-      s.overlay_cursor = 0
-    .Search ->
-      s.search_query = s.overlay_query.clone()
-      refresh_search(mut s, true)
-    .NoteEditor -> ()
+    .FilePicker { query, cursor, hits } ->
+      if edit_text(mut query, ch_opt) then
+        let next_hits = fuzzy_filter_files(s.session.files, query)
+        s.overlay = .FilePicker { query, cursor = 0, hits = next_hits }
+      else s.overlay = .FilePicker { query, cursor, hits }
+    .CommandPalette { query, cursor, hits } ->
+      if edit_text(mut query, ch_opt) then
+        let next_hits = filter_commands(s.commands, query)
+        s.overlay = .CommandPalette { query, cursor = 0, hits = next_hits }
+      else s.overlay = .CommandPalette { query, cursor, hits }
+    .Search { query } ->
+      let changed = edit_text(mut query, ch_opt)
+      let sq = query.clone()
+      s.overlay = .Search { query }
+      if changed then
+        s.search_query = sq
+        refresh_search(mut s, true)
+    .NoteEditor { row_idx, body } ->
+      let _ = edit_text(mut body, ch_opt)
+      s.overlay = .NoteEditor { row_idx, body }
+
+def overlay_move(mut s : AppState, down : bool) =
+  case s.overlay of
+    .None | .NoteEditor { .. } -> ()
+    .Search { .. } -> jump_match(mut s, down)
+    .FilePicker { .. } | .CommandPalette { .. } ->
+      let cur = move s.overlay
+      s.overlay = .None
+      case move cur of
+        .FilePicker { query, cursor, hits } ->
+          let next_c = step_cursor(cursor, hits.len(), down)
+          s.overlay = .FilePicker { query, cursor = next_c, hits }
+        .CommandPalette { query, cursor, hits } ->
+          let next_c = step_cursor(cursor, hits.len(), down)
+          s.overlay = .CommandPalette { query, cursor = next_c, hits }
+        other -> s.overlay = other
+
+def step_cursor(cursor, n : u64, down : bool) -> u64 =
+  if n == 0 then 0
+  else if down then (if cursor + 1 < n then cursor + 1 else cursor)
+  else if cursor > 0 then cursor - 1
+  else 0
+
+def overlay_confirm(mut s : AppState) -> Effect =
+  let cur = move s.overlay
+  s.overlay = .None
+  case move cur of
+    .None          -> .None
+    .Search { .. } -> .None
+    .NoteEditor { row_idx, body } ->
+      save_note(mut s, row_idx, body)
+      .None
+    .FilePicker { cursor, hits, .. } ->
+      if cursor < hits.len() then
+        s.focus = .Diff
+        select_file_at(mut s, hits[cursor].idx)
+      else .None
+    .CommandPalette { cursor, hits, .. } ->
+      if cursor < hits.len() then
+        let cidx = hits[cursor].idx
+        if cidx < s.commands.len() then update(mut s, s.commands[cidx].action) else .None
+      else .None
 
 def refresh_search(mut s : AppState, jump_to_first : bool) =
-  if s.search_query.is_empty() then
+  if s.search_query.is_empty() or s.selected_file >= s.diffs.len() then
     s.search_matches = []
     s.active_match = .None
     return
-  case s.active_diff of
+  case s.diffs[s.selected_file] of
     .None ->
       s.search_matches = []
       s.active_match = .None
     .Some(d) ->
       s.search_matches = search_diff(d, s.search_query)
-      if s.search_matches.is_empty() then
-        s.active_match = .None
+      if s.search_matches.is_empty() then s.active_match = .None
       else
         s.active_match = .Some(0)
         if jump_to_first then
           s.scroll_y = match_display_row(s.search_matches[0], s.view_mode)
           clamp_scroll_in_bounds(mut s)
-
-def overlay_type_char(mut s : AppState, ch : u32) =
-  if s.overlay == .None then return
-  let next_q = append_unicode_char(s.overlay_query, ch)
-  if next_q != s.overlay_query then
-    s.overlay_query = next_q
-    refresh_overlay(mut s)
-
-def overlay_backspace(mut s : AppState) =
-  if s.overlay == .None or s.overlay_query.is_empty() then return
-  s.overlay_query = pop_unicode_char(s.overlay_query)
-  refresh_overlay(mut s)
-
-def overlay_move(mut s : AppState, down : bool) =
-  case s.overlay of
-    .None | .NoteEditor -> ()
-    .Search -> jump_match(mut s, down)
-    .FilePicker | .CommandPalette ->
-      let n = s.picker_hits.len()
-      if n == 0 then
-        s.overlay_cursor = 0
-      else if down then
-        if s.overlay_cursor + 1 < n then s.overlay_cursor += 1
-      else if s.overlay_cursor > 0 then
-        s.overlay_cursor -= 1
-
-def overlay_confirm(mut s : AppState) -> Effect =
-  case s.overlay of
-    .None -> .None
-    .NoteEditor ->
-      save_note_from_overlay(mut s)
-      .None
-    .Search ->
-      s.overlay = .None
-      s.overlay_query = ""
-      .None
-    .FilePicker ->
-      let picked : Option u64 =
-        if s.overlay_cursor < s.picker_hits.len() then .Some(s.picker_hits[s.overlay_cursor].idx)
-        else .None
-      s.overlay = .None
-      s.overlay_query = ""
-      s.overlay_cursor = 0
-      s.picker_hits = []
-      case picked of
-        .Some(fidx) ->
-          s.focus = .Diff
-          select_file_at(mut s, fidx)
-        .None -> .None
-    .CommandPalette ->
-      let picked : Option CommandId =
-        if s.overlay_cursor < s.picker_hits.len() then
-          let cidx = s.picker_hits[s.overlay_cursor].idx
-          if cidx < s.commands.len() then .Some(s.commands[cidx].id) else .None
-        else .None
-      s.overlay = .None
-      s.overlay_query = ""
-      s.overlay_cursor = 0
-      s.picker_hits = []
-      case picked of
-        .Some(cid) -> run_command(mut s, cid)
-        .None      -> .None
 
 def jump_match(mut s : AppState, forward : bool) =
   let n = s.search_matches.len()
@@ -1127,260 +931,142 @@ def jump_match(mut s : AppState, forward : bool) =
     case s.active_match of
       .None -> if forward then 0 else n - 1
       .Some(cur) ->
-        if forward then
-          if cur + 1 < n then cur + 1 else 0
+        if forward then (if cur + 1 < n then cur + 1 else 0)
         else if cur > 0 then cur - 1
         else n - 1
   s.active_match = .Some(next_idx)
   s.scroll_y = match_display_row(s.search_matches[next_idx], s.view_mode)
   clamp_scroll_in_bounds(mut s)
 
-def run_command(mut s : AppState, id : CommandId) -> Effect =
-  case id of
-    .ToggleSplit -> update(mut s, .ToggleViewMode)
-    .ToggleWrap -> update(mut s, .ToggleWrap)
-    .ToggleSidebar -> update(mut s, .ToggleSidebar)
-    .ToggleIgnoreWhitespace -> update(mut s, .ToggleIgnoreWhitespace)
-    .ToggleDiffAlgorithm -> update(mut s, .ToggleDiffAlgorithm)
-    .CycleTheme -> update(mut s, .CycleTheme)
-    .ThemePierreDark -> update(mut s, .SetThemeByName { idx = 0 })
-    .ThemePierreLight -> update(mut s, .SetThemeByName { idx = 1 })
-    .ThemeGithubDark -> update(mut s, .SetThemeByName { idx = 2 })
-    .ThemeCatppuccinMocha -> update(mut s, .SetThemeByName { idx = 3 })
-    .ToggleViewed -> update(mut s, .ToggleViewed)
-    .NextUnviewedFile -> update(mut s, .NextUnviewedFile)
-    .ClearAllViewed -> update(mut s, .ClearAllViewed)
-    .AddNote -> update(mut s, .OpenNoteEditor)
-    .ExportNotesMarkdown -> update(mut s, .ExportNotesMarkdown)
-    .StageHunk -> update(mut s, .StageCurrentHunk)
-    .UnstageHunk -> update(mut s, .UnstageCurrentHunk)
-    .AcceptOurs -> update(mut s, .ResolveActiveConflict { choice = .Ours })
-    .AcceptTheirs -> update(mut s, .ResolveActiveConflict { choice = .Theirs })
-    .AcceptBoth -> update(mut s, .ResolveActiveConflict { choice = .Both })
-    .ExpandAllContext -> update(mut s, .ExpandAllGaps)
-    .CollapseAllDirs -> update(mut s, .CollapseAllDirs)
-    .ExpandAllDirs -> update(mut s, .ExpandAllDirs)
-    .CopyFilePath -> copy_file_path(mut s)
-    .CopyCurrentHunk -> copy_current_hunk(mut s)
-    .CopyCurrentLine -> copy_current_line(mut s)
-    .ReloadDiff -> .Reload
-    .NextHunk -> update(mut s, .NextHunk)
-    .PrevHunk -> update(mut s, .PrevHunk)
-    .NextFile -> update(mut s, .NextFile)
-    .PrevFile -> update(mut s, .PrevFile)
-    .Quit -> .Quit
-
 def copy_file_path(mut s : AppState) -> Effect =
-  case current_path(s) of
-    .Some(path) ->
-      s.status_msg = "Copied path: ${path}"
-      .CopyText { text = path, label = "path" }
-    .None ->
-      s.status_msg = "No active file"
-      .None
-
-def current_unified_row(s : AppState, d : LoadedFileDiff) -> Option u64 =
-  case s.view_mode of
-    .Unified ->
-      if s.scroll_y < d.rows.len() then .Some(s.scroll_y) else .None
-    .Split ->
-      if d.split_rows.is_empty() then
-        if s.scroll_y < d.rows.len() then .Some(s.scroll_y) else .None
-      else if s.scroll_y < d.split_rows.len() then
-        case d.split_rows[s.scroll_y] of
-          .Full { row_idx } ->
-            if row_idx < d.rows.len() then .Some(row_idx) else .None
-          .Pair { left, right } ->
-            case right of
-              .Some(ri) -> if ri < d.rows.len() then .Some(ri) else .None
-              .None ->
-                case left of
-                  .Some(li) -> if li < d.rows.len() then .Some(li) else .None
-                  .None     -> .None
-      else .None
+  if s.selected_file < s.session.files.len() then
+    let path = s.session.files[s.selected_file].path.clone()
+    s.status_msg = "Copied path: ${path}"
+    .CopyText { text = path, label = "path" }
+  else
+    s.status_msg = "No active file"
+    .None
 
 def copy_current_line(mut s : AppState) -> Effect =
-  let text_opt : Option str =
-    case s.active_diff of
-      .None -> .None
+  if s.selected_file < s.diffs.len() then
+    case s.diffs[s.selected_file] of
       .Some(d) ->
-        case current_unified_row(s, d) of
-          .Some(ridx) -> .Some(d.rows[ridx].text.clone())
-          .None       -> .None
-  case move text_opt of
-    .Some(text) ->
-      s.status_msg = "Copied line"
-      .CopyText { text, label = "line" }
-    .None ->
-      s.status_msg = "No line to copy"
-      .None
+        if display_row_to_unified(d, s.view_mode, s.scroll_y) is .Some(ridx) then
+          s.status_msg = "Copied line"
+          return .CopyText { text = d.rows[ridx].text.clone(), label = "line" }
+      .None -> ()
+  s.status_msg = "No line to copy"
+  .None
 
 def copy_current_hunk(mut s : AppState) -> Effect =
-  let hunk_idx_opt = current_hunk_index(s)
-  let result : Option (str, u64, u64) =
-    case s.active_diff of
-      .None -> .None
-      .Some(d) ->
-        case hunk_idx_opt of
-          .None -> .None
-          .Some(hidx) ->
-            if hidx >= d.hunks.len() then .None
-            else
-              let start_row = d.hunks[hidx].row_idx
-              let end_row = if hidx + 1 < d.hunks.len() then d.hunks[hidx + 1].row_idx else d.rows.len()
-              let buf = std.bytes.Bytes.new()
-              let r = start_row
-              while r < end_row
-                let row = d.rows[r]
-                case row.kind of
-                  .HunkHeader ->
-                    if r == start_row then
-                      buf.push_str(row.text)
-                      buf.push_byte('\n')
-                  .Context ->
-                    buf.push_byte(' ')
-                    buf.push_str(row.text)
-                    buf.push_byte('\n')
-                  .Added ->
-                    buf.push_byte('+')
-                    buf.push_str(row.text)
-                    buf.push_byte('\n')
-                  .Deleted ->
-                    buf.push_byte('-')
-                    buf.push_str(row.text)
-                    buf.push_byte('\n')
-                  .Notice | .ConflictMarker | .ConflictOurs | .ConflictTheirs -> ()
-                r += 1
-              .Some((std.text.from_utf8_lossy(buf.view_of()), hidx + 1, d.hunks.len()))
-  case move result of
-    .Some((text, num, total)) ->
-      s.status_msg = "Copied hunk ${num}/${total}"
-      .CopyText { text, label = "hunk" }
+  let hidx = case current_hunk_index(s) of
+    .Some(i) -> i
     .None ->
       s.status_msg = "No active hunk"
-      .None
-
-def collect_viewed_paths(files : Vec FileSummary) -> Vec str =
-  let out : Vec str = []
-  for f in files
-    if f.viewed then out.push(f.path.clone())
-  out
-
-def restore_viewed_paths(mut files : Vec FileSummary, viewed_paths : Vec str) =
-  if viewed_paths.is_empty() then return
-  for f in mut files
-    for vp in viewed_paths
-      if f.path == vp then
-        f.viewed = true
-        break
-
-def toggle_viewed(mut s : AppState) =
-  if s.selected_file >= s.session.files.len() then return
-  let next = not s.session.files[s.selected_file].viewed
-  s.session.files[s.selected_file].viewed = next
-  s.status_msg = if next then "Marked viewed" else "Marked unviewed"
+      return .None
+  if s.selected_file < s.diffs.len() then
+    case s.diffs[s.selected_file] of
+      .Some(d) ->
+        if hidx < d.hunks.len() then
+          let start_row = d.hunks[hidx].row_idx
+          let end_row = if hidx + 1 < d.hunks.len() then d.hunks[hidx + 1].row_idx else d.rows.len()
+          let buf = std.bytes.Bytes.new()
+          for r in start_row..end_row
+            let row = d.rows[r]
+            case row.kind of
+              .HunkHeader ->
+                if r == start_row then
+                  buf.push_str(row.text)
+                  buf.push_byte('\n')
+              .Context ->
+                buf.push_byte(' ')
+                buf.push_str(row.text)
+                buf.push_byte('\n')
+              .Added ->
+                buf.push_byte('+')
+                buf.push_str(row.text)
+                buf.push_byte('\n')
+              .Deleted ->
+                buf.push_byte('-')
+                buf.push_str(row.text)
+                buf.push_byte('\n')
+              .Notice | .ConflictMarker | .ConflictOurs | .ConflictTheirs -> ()
+          s.status_msg = "Copied hunk ${hidx + 1}/${d.hunks.len()}"
+          return .CopyText { text = std.text.from_utf8_lossy(buf.view_of()), label = "hunk" }
+      .None -> ()
+  s.status_msg = "No active hunk"
+  .None
 
 def next_unviewed_file(mut s : AppState) -> Effect =
   let n = s.session.files.len()
   if n == 0 then return .None
-  let step : u64 = 1
-  while step <= n
+  for step in 1u64..(n + 1)
     let idx = (s.selected_file + step) % n
     if not s.session.files[idx].viewed then
       if idx == s.selected_file then
         s.status_msg = "Only unviewed file"
         return .None
       return select_file_at(mut s, idx)
-    step += 1
   s.status_msg = "All files viewed!"
   .None
 
-def clear_all_viewed(mut s : AppState) =
-  for f in mut s.session.files
-    f.viewed = false
-  s.status_msg = "Cleared all viewed marks"
-
-def find_note_index(notes : Vec ReviewNote, path : str, row_idx : u64) -> Option u64 =
-  let i : u64 = 0
-  while i < notes.len()
+def find_note_idx(notes : Vec ReviewNote, path : str, row_idx : u64) -> Option u64 =
+  for i in 0u64..notes.len()
     if notes[i].file_path == path and notes[i].row_idx == row_idx then return .Some(i)
-    i += 1
   .None
 
 def open_note_editor(mut s : AppState) =
-  let path = case current_path(s) of
-    .Some(p) -> p
-    .None ->
-      s.status_msg = "No active file"
-      return
+  if s.selected_file >= s.session.files.len() then
+    s.status_msg = "No active file"
+    return
   let target_row_opt : Option u64 =
-    case s.active_diff of
-      .None    -> .None
-      .Some(d) -> current_unified_row(s, d)
+    if s.selected_file < s.diffs.len() then
+      case s.diffs[s.selected_file] of
+        .Some(d) -> display_row_to_unified(d, s.view_mode, s.scroll_y)
+        .None    -> .None
+    else .None
   let target_row = case target_row_opt of
     .Some(r) -> r
     .None ->
       s.status_msg = "No line to annotate"
       return
-  s.note_target_row = target_row
-  let prefill = case find_note_index(s.notes, path, target_row) of
-    .Some(idx) -> s.notes[idx].body.clone()
-    .None      -> ""
-  s.overlay = .NoteEditor
-  s.overlay_query = prefill
-  s.overlay_cursor = 0
-  s.picker_hits = []
+  let path = s.session.files[s.selected_file].path
+  let body = case find_note_idx(s.notes, path, target_row) of
+    .Some(i) -> s.notes[i].body.clone()
+    .None    -> ""
+  s.overlay = .NoteEditor { row_idx = target_row, body }
 
-def save_note_from_overlay(mut s : AppState) =
-  let body = s.overlay_query.trim().clone()
-  s.overlay = .None
-  s.overlay_query = ""
-  s.overlay_cursor = 0
-  s.picker_hits = []
-  let path = case current_path(s) of
-    .Some(p) -> p
-    .None    -> return
-  let row_idx = s.note_target_row
-  let existing = find_note_index(s.notes, path, row_idx)
+def save_note(mut s : AppState, row_idx : u64, raw_body : str) =
+  if s.selected_file >= s.session.files.len() then return
+  let path = s.session.files[s.selected_file].path.clone()
+  let body = raw_body.trim().clone()
+  let existing = find_note_idx(s.notes, path, row_idx)
   if body.is_empty() then
-    case existing of
-      .Some(rm_idx) ->
-        let kept : Vec ReviewNote = Vec.with_capacity @ReviewNote(s.notes.len() - 1)
-        let i : u64 = 0
-        while i < s.notes.len()
-          if i != rm_idx then kept.push(s.notes[i].clone())
-          i += 1
-        s.notes = kept
-        s.status_msg = "Removed note"
-      .None -> ()
+    if existing is .Some(rm_idx) then
+      let kept : Vec ReviewNote = Vec.with_capacity @ReviewNote(s.notes.len() - 1)
+      for i in 0u64..s.notes.len()
+        if i != rm_idx then kept.push(s.notes[i].clone())
+      s.notes = kept
+      s.diff_rev += 1
+      s.status_msg = "Removed note"
     return
   case existing of
     .Some(ex_idx) ->
       s.notes[ex_idx].body = body
+      s.diff_rev += 1
       s.status_msg = "Saved note"
     .None ->
       let (old_line, new_line) : (Option u64, Option u64) =
-        case s.active_diff of
-          .Some(d) ->
-            if row_idx < d.rows.len() then (d.rows[row_idx].old_line, d.rows[row_idx].new_line)
-            else (.None, .None)
-          .None -> (.None, .None)
-      s.notes.push(ReviewNote {
-        file_path = path,
-        old_line,
-        new_line,
-        row_idx,
-        body,
-      })
+        if s.selected_file < s.diffs.len() then
+          case s.diffs[s.selected_file] of
+            .Some(d) ->
+              if row_idx < d.rows.len() then (d.rows[row_idx].old_line, d.rows[row_idx].new_line)
+              else (.None, .None)
+            .None -> (.None, .None)
+        else (.None, .None)
+      s.notes.push(ReviewNote { file_path = path, old_line, new_line, row_idx, body })
+      s.diff_rev += 1
       s.status_msg = "Saved note"
-
-def export_notes_markdown(mut s : AppState) -> Effect =
-  let md = format_notes_markdown(s.notes, s.session.title)
-  if md.is_empty() then
-    s.status_msg = "No review notes to export"
-    return .None
-  s.status_msg = "Copied ${s.notes.len()} review notes (Markdown)"
-  .CopyText { text = md, label = "review notes (Markdown)" }
 
 def stage_or_unstage_hunk(mut s : AppState, unstage : bool) -> Effect =
   if s.is_patch_mode then
@@ -1392,7 +1078,7 @@ def stage_or_unstage_hunk(mut s : AppState, unstage : bool) -> Effect =
   if unstage and not (s.session.target is .Staged) then
     s.status_msg = "Hunk unstaging requires --staged view"
     return .None
-  if s.selected_file >= s.session.files.len() then
+  if s.selected_file >= s.session.files.len() or s.selected_file >= s.diffs.len() then
     s.status_msg = "No active file"
     return .None
   let summary = s.session.files[s.selected_file]
@@ -1400,30 +1086,24 @@ def stage_or_unstage_hunk(mut s : AppState, unstage : bool) -> Effect =
     s.status_msg = "Resolve merge conflicts first (1/2/3)"
     return .None
   let hidx = current_hunk_index(s) ?? 0
-  let patch_opt : Option str =
-    case s.active_diff of
-      .None -> .None
-      .Some(d) ->
-        if d.is_binary then
-          s.status_msg = "Cannot stage/unstage binary file"
-          return .None
-        if not d.conflicts.is_empty() then
-          s.status_msg = "Resolve merge conflicts first (1/2/3)"
-          return .None
-        build_hunk_patch(summary, d, hidx, unstage)
-  case move patch_opt of
+  case s.diffs[s.selected_file] of
     .None ->
       s.status_msg = if unstage then "No hunk to unstage" else "No hunk to stage"
       .None
-    .Some(patch) ->
-      let label = if unstage then "Unstaged hunk ${hidx + 1}" else "Staged hunk ${hidx + 1}"
-      .GitApplyPatch {
-        repo_root = s.session.repo_root.clone(),
-        patch,
-        cached = true,
-        reverse = unstage,
-        label,
-      }
+    .Some(d) ->
+      if d.is_binary then
+        s.status_msg = "Cannot stage/unstage binary file"
+        return .None
+      if not d.conflicts.is_empty() then
+        s.status_msg = "Resolve merge conflicts first (1/2/3)"
+        return .None
+      case build_hunk_patch(summary, d, hidx, unstage) of
+        .None ->
+          s.status_msg = if unstage then "No hunk to unstage" else "No hunk to stage"
+          .None
+        .Some(patch) ->
+          let label = if unstage then "Unstaged hunk ${hidx + 1}" else "Staged hunk ${hidx + 1}"
+          .GitApplyPatch { repo_root = s.session.repo_root.clone(), patch, cached = true, reverse = unstage, label }
 
 def resolve_active_conflict(mut s : AppState, choice : ConflictChoice) -> Effect =
   if s.is_patch_mode or not (s.session.target is .WorkingTree) then
@@ -1436,5 +1116,4 @@ def resolve_active_conflict(mut s : AppState, choice : ConflictChoice) -> Effect
     .None ->
       s.status_msg = "No conflict blocks found"
       .None
-    .Some(block_idx) ->
-      .ResolveConflict { file_idx = s.selected_file, block_idx, choice }
+    .Some(block_idx) -> .ResolveConflict { file_idx = s.selected_file, block_idx, choice }

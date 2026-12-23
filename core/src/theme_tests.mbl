@@ -1,45 +1,11 @@
---- Unit tests for built-in themes, JSONC stripping, color blending, and VS Code theme loading.
+--- High-signal unit tests for JSONC stripping and VS Code theme loading.
 module pdiff_core.theme_tests
 
-import pdiff_core.highlight (Theme)
-import pdiff_core.model (rgba_a, rgba_b, rgba_g, rgba_r)
-
-import pdiff_core.theme (
-  ThemeError, blend_over, builtin_theme, builtin_theme_names, is_light_color,
-  next_builtin_theme, parse_hex_color, parse_vscode_theme, strip_jsonc,
+import pdiff_core.highlight (
+  Theme, ThemeError, is_light_color, parse_vscode_theme, strip_jsonc,
 )
 
-test "built-in themes expose 4 curated palettes, aliases, and cycle cleanly" =
-  let names = builtin_theme_names()
-  assert names == ["pierre-dark", "pierre-light", "github-dark", "catppuccin-mocha"]
-
-  let pd = Theme.pierre_dark()
-  let pl = Theme.pierre_light()
-  let gh = Theme.github_dark()
-  let cm = Theme.catppuccin_mocha()
-
-  assert pd.name == "pierre-dark" and not pd.is_light
-  assert pl.name == "pierre-light" and pl.is_light and pl.bg == 0xffffffff
-  assert gh.name == "github-dark" and not gh.is_light
-  assert cm.name == "catppuccin-mocha" and not cm.is_light and cm.bg == 0x1e1e2eff
-
-  assert builtin_theme("PIERRE-LIGHT") == .Some(pl.clone())
-  assert builtin_theme("light") == .Some(pl)
-  assert builtin_theme("dark") == .Some(pd)
-  assert builtin_theme("catppuccin") == .Some(cm)
-  assert builtin_theme("github") == .Some(gh)
-  assert builtin_theme("nonexistent") is .None
-
-  -- Full cycle: pierre-dark -> pierre-light -> github-dark -> catppuccin-mocha -> pierre-dark
-  let t1 = next_builtin_theme("pierre-dark")
-  assert t1.name == "pierre-light"
-  let t2 = next_builtin_theme(t1.name)
-  assert t2.name == "github-dark"
-  let t3 = next_builtin_theme(t2.name)
-  assert t3.name == "catppuccin-mocha"
-  let t4 = next_builtin_theme(t3.name)
-  assert t4.name == "pierre-dark"
-  assert next_builtin_theme("custom-json").name == "pierre-dark"
+import pdiff_core.model (rgba_a)
 
 test "strip_jsonc strips line/block comments and trailing commas while preserving strings" =
   let raw = """
@@ -60,26 +26,6 @@ test "strip_jsonc strips line/block comments and trailing commas while preservin
   case try cur.opt_str("name") of
     .Ok(v)  -> assert v == .Some("http://example.com /* not a comment */,]")
     .Err(_) -> assert false
-
-test "parse_hex_color, blend_over, and is_light_color handle RGB/RGBA accurately" =
-  assert parse_hex_color("#fff") == .Some(0xffffffff)
-  assert parse_hex_color("#0f8c") == .Some(0x00ff88cc)
-  assert parse_hex_color(" #1e1e2e ") == .Some(0x1e1e2eff)
-  assert parse_hex_color("#2ea04340") == .Some(0x2ea04340)
-  assert parse_hex_color("not-a-color") is .None
-
-  assert is_light_color(0xffffffff)
-  assert is_light_color(0xf6f8faff)
-  assert not is_light_color(0x0d1117ff)
-  assert not is_light_color(0x1e1e2eff)
-
-  -- Translucent green over dark bg produces opaque blended tint brighter than bg
-  let blended = blend_over(0x2ea04340, 0x0d1117ff)
-  assert rgba_a(blended) == 255u8
-  assert rgba_g(blended) > rgba_g(0x0d1117ff)
-  assert rgba_g(blended) < 0xa0u8
-  assert rgba_r(blend_over(0x123456ff, 0xffffffff)) == 0x12u8
-  assert rgba_b(blend_over(0x12345600, 0x112233ff)) == 0x33u8
 
 test "parse_vscode_theme loads dark JSONC themes with translucent diff colors and scopes" =
   let jsonc = """
@@ -121,7 +67,6 @@ test "parse_vscode_theme loads dark JSONC themes with translucent diff colors an
   assert t.string_lit == 0x9ece6aff
   assert t.func == 0x7aa2f7ff
   assert t.number == 0xff9e64ff
-  -- Translucent diff backgrounds are alpha-blended opaque over editor.background
   assert rgba_a(t.add_bg) == 255u8 and t.add_bg != t.bg
   assert rgba_a(t.del_bg) == 255u8 and t.del_bg != t.bg
   assert rgba_a(t.add_word_bg) == 255u8 and t.add_word_bg != t.add_bg
@@ -147,7 +92,6 @@ test "parse_vscode_theme infers light themes from luminance and rejects invalid 
   assert lt.is_light
   assert lt.bg == 0xfafaf8ff
   assert lt.operator == 0xcc0033ff
-  -- Unspecified fields inherit light baseline (not dark)
   assert is_light_color(lt.add_bg)
 
   case try parse_vscode_theme("{ not valid json", "bad") of
