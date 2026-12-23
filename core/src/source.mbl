@@ -463,6 +463,9 @@ pub def load_session(cwd : str, target : DiffTarget) -> DiffSession
     .Staged -> load_staged_session(cwd)?
     .Commit { rev } -> load_commit_session(cwd, rev)?
     .Range { from, to } -> load_range_session(cwd, from, to)?
+    .MergeBase { from, to } -> load_range_session(cwd, from, to)?
+    .PatchFile { path } -> fail SourceError.Io { message = "patch file loader not implemented: ${path}" }
+    .PatchStdin -> fail SourceError.Io { message = "stdin patch loader not implemented" }
 
 def read_object_bytes(mut store : gobj.Store, oid_opt : Option grepo.Oid, mode : u32) -> Vec u8
   needs Fs
@@ -566,3 +569,6 @@ pub def load_file_diff(session : DiffSession, file_idx, context : u64) -> Loaded
     .Staged -> load_object_pair_diff(session, summary, context)?
     .Commit { .. } -> load_object_pair_diff(session, summary, context)?
     .Range { .. } -> load_object_pair_diff(session, summary, context)?
+    .MergeBase { .. } -> load_object_pair_diff(session, summary, context)?
+    .PatchFile { .. } -> LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed")
+    .PatchStdin -> LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed")

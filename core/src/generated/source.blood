@@ -439,6 +439,9 @@ pub fn load_session(cwd: str, target: pdiff_core.model.DiffTarget) -> pdiff_core
         .Staged => load_staged_session(cwd)?,
         .Commit { rev } => load_commit_session(cwd, rev)?,
         .Range { from, to } => load_range_session(cwd, from, to)?,
+        .MergeBase { from, to } => load_range_session(cwd, from, to)?,
+        .PatchFile { path } => fail SourceError.Io { message: "patch file loader not implemented: ${path}" },
+        .PatchStdin => fail SourceError.Io { message: "stdin patch loader not implemented" },
     }
 }
 
@@ -556,5 +559,8 @@ pub fn load_file_diff(session: pdiff_core.model.DiffSession, file_idx: u64, cont
         .Staged => load_object_pair_diff(session, summary, context)?,
         .Commit { .. } => load_object_pair_diff(session, summary, context)?,
         .Range { .. } => load_object_pair_diff(session, summary, context)?,
+        .MergeBase { .. } => load_object_pair_diff(session, summary, context)?,
+        .PatchFile { .. } => pdiff_core.model.LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed"),
+        .PatchStdin => pdiff_core.model.LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed"),
     }
 }

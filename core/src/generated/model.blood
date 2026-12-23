@@ -15,7 +15,10 @@ pub enum DiffTarget {
     Staged
     Commit { rev: str }
     Range { from: str, to: str }
+    MergeBase { from: str, to: str }
     FilePair { old_path: str, new_path: str }
+    PatchFile { path: str }
+    PatchStdin
 }
 
 /// Per-file change kind shown in the sidebar and file header.
@@ -25,17 +28,21 @@ pub enum FileStatus {
     Deleted
     Modified
     TypeChanged
+    Renamed
+    Copied
     Untracked
     Conflicted
 }
 
-/// Single-letter status badge (`A`, `D`, `M`, `T`, `?`, `U`).
+/// Single-letter status badge (`A`, `D`, `M`, `T`, `R`, `C`, `?`, `U`).
 pub fn FileStatus.badge(status: FileStatus) -> str {
     match status {
         .Added => "A",
         .Deleted => "D",
         .Modified => "M",
         .TypeChanged => "T",
+        .Renamed => "R",
+        .Copied => "C",
         .Untracked => "?",
         .Conflicted => "U",
     }
@@ -48,6 +55,8 @@ pub fn FileStatus.label(status: FileStatus) -> str {
         .Deleted => "deleted",
         .Modified => "modified",
         .TypeChanged => "typechanged",
+        .Renamed => "renamed",
+        .Copied => "copied",
         .Untracked => "untracked",
         .Conflicted => "conflicted",
     }
@@ -66,6 +75,8 @@ pub struct FileSummary {
     pub new_mode: u32 = 0
     pub old_oid: Option<git.Oid> = .None
     pub new_oid: Option<git.Oid> = .None
+    pub old_path: Option<str> = .None
+    pub similarity: u8 = 0
 }
 
 /// Abbreviated 7-char hex for `old_oid`, if present.
@@ -326,6 +337,8 @@ pub enum CommandId {
     ToggleSplit
     ToggleWrap
     ToggleSidebar
+    ToggleIgnoreWhitespace
+    ToggleDiffAlgorithm
     ExpandAllContext
     CollapseAllDirs
     ExpandAllDirs
@@ -347,6 +360,34 @@ pub struct CommandSpec {
     pub title: str
     pub shortcut: str
     pub category: str
+}
+
+/// Whitespace handling mode for line diffs.
+@derive(Copy, Eq, Show)
+pub enum SpaceMode {
+    Exact
+    IgnoreAll
+}
+
+/// Line diff algorithm selection.
+@derive(Copy, Eq, Show)
+pub enum AlgoMode {
+    Standard
+    Minimal
+}
+
+/// Configurable diff algorithm and whitespace options.
+@derive(Copy, Eq, Show)
+pub struct DiffOpts {
+    pub space: SpaceMode = .Exact
+    pub algo: AlgoMode = .Standard
+}
+
+/// Result of parsing a multi-file patch stream (pre-materialized diffs alongside session metadata).
+@derive(Eq, Show)
+pub struct ParsedPatch {
+    pub session: DiffSession
+    pub diffs: Vec<LoadedFileDiff> = []
 }
 
 test "rgba round-trips channels" {
@@ -398,4 +439,21 @@ test "v0.03 overlay, search, and command model types" {
     assert OverlayMode.CommandPalette != OverlayMode.Search
     let cmd = CommandSpec { id: .ToggleSplit, title: "Toggle split view", shortcut: "s", category: "View" }
     assert cmd.id == .ToggleSplit && cmd.shortcut == "s"
+}
+
+test "v0.04 patch, rename, merge-base, and diff option model types" {
+    assert FileStatus.Renamed.badge() == "R"
+    assert FileStatus.Renamed.label() == "renamed"
+    assert FileStatus.Copied.badge() == "C"
+    assert FileStatus.Copied.label() == "copied"
+    let f = FileSummary { path: "src/new.mbl", status: .Renamed, old_path: .Some("src/old.mbl"), similarity: 94 }
+    assert f.old_path == .Some("src/old.mbl") && f.similarity == 94
+    let opts = DiffOpts {}
+    assert opts.space == .Exact && opts.algo == .Standard
+    let alt = DiffOpts { space: .IgnoreAll, algo: .Minimal }
+    assert alt != opts
+    let p = ParsedPatch { session: DiffSession { title: "stdin", repo_root: "", target: .PatchStdin, files: [f] }, diffs: [] }
+    assert p.session.target == .PatchStdin && p.session.file_count() == 1
+    assert (DiffTarget.MergeBase { from: "main", to: "HEAD" } != DiffTarget.PatchFile { path: "a.patch" })
+    assert CommandId.ToggleIgnoreWhitespace != CommandId.ToggleDiffAlgorithm
 }

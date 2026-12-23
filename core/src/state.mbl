@@ -895,6 +895,8 @@ def run_command(mut s : AppState, id : CommandId) -> Effect =
     .ToggleSplit -> update(mut s, .ToggleViewMode)
     .ToggleWrap -> update(mut s, .ToggleWrap)
     .ToggleSidebar -> update(mut s, .ToggleSidebar)
+    .ToggleIgnoreWhitespace -> .None
+    .ToggleDiffAlgorithm -> .None
     .ExpandAllContext -> update(mut s, .ExpandAllGaps)
     .CollapseAllDirs -> update(mut s, .CollapseAllDirs)
     .ExpandAllDirs -> update(mut s, .ExpandAllDirs)

@@ -12,7 +12,10 @@ pub data DiffTarget
   | Staged
   | Commit { rev : str }
   | Range { from : str, to : str }
+  | MergeBase { from : str, to : str }
   | FilePair { old_path : str, new_path : str }
+  | PatchFile { path : str }
+  | PatchStdin
   deriving Eq, Show
 
 --- Per-file change kind shown in the sidebar and file header.
@@ -21,17 +24,21 @@ pub data FileStatus
   | Deleted
   | Modified
   | TypeChanged
+  | Renamed
+  | Copied
   | Untracked
   | Conflicted
   deriving Copy, Eq, Show
 
---- Single-letter status badge (`A`, `D`, `M`, `T`, `?`, `U`).
+--- Single-letter status badge (`A`, `D`, `M`, `T`, `R`, `C`, `?`, `U`).
 pub def FileStatus.badge(status : FileStatus) -> str =
   case status of
     .Added       -> "A"
     .Deleted     -> "D"
     .Modified    -> "M"
     .TypeChanged -> "T"
+    .Renamed     -> "R"
+    .Copied      -> "C"
     .Untracked   -> "?"
     .Conflicted  -> "U"
 
@@ -42,21 +49,25 @@ pub def FileStatus.label(status : FileStatus) -> str =
     .Deleted     -> "deleted"
     .Modified    -> "modified"
     .TypeChanged -> "typechanged"
+    .Renamed     -> "renamed"
+    .Copied      -> "copied"
     .Untracked   -> "untracked"
     .Conflicted  -> "conflicted"
 
 --- Metadata for one changed file in a session. Heavy blob diffing happens lazily per file.
 pub record FileSummary
-  pub path      : str
-  pub status    : FileStatus
-  pub staged    : bool = false
-  pub added     : u64 = 0
-  pub deleted   : u64 = 0
-  pub is_binary : bool = false
-  pub old_mode  : u32 = 0
-  pub new_mode  : u32 = 0
-  pub old_oid   : Option Oid = .None
-  pub new_oid   : Option Oid = .None
+  pub path       : str
+  pub status     : FileStatus
+  pub staged     : bool = false
+  pub added      : u64 = 0
+  pub deleted    : u64 = 0
+  pub is_binary  : bool = false
+  pub old_mode   : u32 = 0
+  pub new_mode   : u32 = 0
+  pub old_oid    : Option Oid = .None
+  pub new_oid    : Option Oid = .None
+  pub old_path   : Option str = .None
+  pub similarity : u8 = 0
   deriving Eq, Show
 
 --- Abbreviated 7-char hex for `old_oid`, if present.
@@ -260,6 +271,8 @@ pub data CommandId
   = ToggleSplit
   | ToggleWrap
   | ToggleSidebar
+  | ToggleIgnoreWhitespace
+  | ToggleDiffAlgorithm
   | ExpandAllContext
   | CollapseAllDirs
   | ExpandAllDirs
@@ -280,6 +293,24 @@ pub record CommandSpec
   pub title    : str
   pub shortcut : str
   pub category : str
+  deriving Eq, Show
+
+--- Whitespace handling mode for line diffs.
+pub data SpaceMode = Exact | IgnoreAll deriving Copy, Eq, Show
+
+--- Line diff algorithm selection.
+pub data AlgoMode = Standard | Minimal deriving Copy, Eq, Show
+
+--- Configurable diff algorithm and whitespace options.
+pub record DiffOpts
+  pub space : SpaceMode = .Exact
+  pub algo  : AlgoMode = .Standard
+  deriving Copy, Eq, Show
+
+--- Result of parsing a multi-file patch stream (pre-materialized diffs alongside session metadata).
+pub record ParsedPatch
+  pub session : DiffSession
+  pub diffs   : Vec LoadedFileDiff = []
   deriving Eq, Show
 
 test "rgba round-trips channels" =
@@ -336,3 +367,27 @@ test "v0.03 overlay, search, and command model types" =
   assert OverlayMode.CommandPalette != OverlayMode.Search
   let cmd = CommandSpec { id = .ToggleSplit, title = "Toggle split view", shortcut = "s", category = "View" }
   assert cmd.id == .ToggleSplit and cmd.shortcut == "s"
+
+test "v0.04 patch, rename, merge-base, and diff option model types" =
+  assert FileStatus.Renamed.badge() == "R"
+  assert FileStatus.Renamed.label() == "renamed"
+  assert FileStatus.Copied.badge() == "C"
+  assert FileStatus.Copied.label() == "copied"
+  let f = FileSummary {
+    path = "src/new.mbl",
+    status = .Renamed,
+    old_path = .Some("src/old.mbl"),
+    similarity = 94,
+  }
+  assert f.old_path == .Some("src/old.mbl") and f.similarity == 94
+  let opts = DiffOpts {}
+  assert opts.space == .Exact and opts.algo == .Standard
+  let alt = DiffOpts { space = .IgnoreAll, algo = .Minimal }
+  assert alt != opts
+  let p = ParsedPatch {
+    session = DiffSession { title = "stdin", repo_root = "", target = .PatchStdin, files = [f] },
+    diffs = [],
+  }
+  assert p.session.target == .PatchStdin and p.session.file_count() == 1
+  assert DiffTarget.MergeBase { from = "main", to = "HEAD" } != DiffTarget.PatchFile { path = "a.patch" }
+  assert CommandId.ToggleIgnoreWhitespace != CommandId.ToggleDiffAlgorithm

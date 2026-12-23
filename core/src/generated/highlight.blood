@@ -66,6 +66,8 @@ pub fn status_color(status: pdiff_core.model.FileStatus, theme: Theme) -> u32 {
         .Deleted => theme.status_deleted,
         .Modified => theme.status_modified,
         .TypeChanged => theme.status_modified,
+        .Renamed => theme.status_modified,
+        .Copied => theme.status_added,
         .Untracked => theme.status_untracked,
         .Conflicted => theme.status_conflict,
     }
