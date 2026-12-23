@@ -151,6 +151,12 @@ test "highlight_file_diff merges intraline word_bg while preserving syntax fg" =
   assert span_fg_for(loaded.rows[1], "42") == .Some(theme.number)
   assert span_bg_for(loaded.rows[1], "42") == .Some(theme.add_word_bg)
   assert span_bg_for(loaded.rows[1], ";") == .Some(0)
+  let space_bg_inside : u64 = 0
+  for sp in loaded.rows[1].spans
+    if sp.start == 13 and sp.end == 14 and sp.style.bg == theme.add_word_bg then space_bg_inside += 1
+    if sp.start == 15 and sp.end == 16 and sp.style.bg == theme.add_word_bg then space_bg_inside += 1
+    if sp.start == 3 and sp.end == 4 then assert sp.style.bg == 0
+  assert space_bg_inside == 2
   let plain_merged = merge_intraline_spans([], [IntralineSpan { start = 2, end = 5 }], 8, theme.add_word_bg, theme.plain)
   assert plain_merged.len() == 3
   assert plain_merged[1].start == 2 and plain_merged[1].end == 5 and plain_merged[1].style.bg == theme.add_word_bg and plain_merged[1].style.fg == theme.plain

@@ -413,47 +413,62 @@ priv fn tone_style(tone: syntax.Tone, theme: Theme) -> pdiff_core.model.SpanStyl
 }
 
 /// Splits and merges `spans` with sorted `intraline` byte ranges, applying `word_bg` while
-/// preserving each token's syntax foreground and font attributes.
+/// preserving each token's syntax foreground and covering unspanned whitespace gaps.
 pub fn merge_intraline_spans(spans: Vec<pdiff_core.model.StyledSpan>, intraline: Vec<pdiff_core.model.IntralineSpan>, text_len: u64, word_bg: u32, plain_fg: u32) -> Vec<pdiff_core.model.StyledSpan> {
     if text_len == 0 || word_bg == 0 || intraline.is_empty() { return spans.clone() }
-    let base: Vec<pdiff_core.model.StyledSpan> = {
-        if spans.is_empty() { [pdiff_core.model.StyledSpan { start: 0, end: text_len, style: pdiff_core.model.SpanStyle.with_fg(plain_fg) }] } else { spans.clone() }
-    }
-    let out: Vec<pdiff_core.model.StyledSpan> = Vec.with_capacity<pdiff_core.model.StyledSpan>(base.len() + intraline.len() * 2)
+    let out: Vec<pdiff_core.model.StyledSpan> = Vec.with_capacity<pdiff_core.model.StyledSpan>(spans.len() + intraline.len() * 2 + 2)
+    let plain_style = pdiff_core.model.SpanStyle.with_fg(plain_fg)
     let j: u64 = 0
-    let n_intra = intraline.len()
-    for sp in base {
-        let cur = sp.start
+    let prev_end: u64 = 0
+    for sp in spans {
         let end = if sp.end < text_len { sp.end } else { text_len }
-        if cur >= end { continue }
-        while j < n_intra && intraline[j].end <= cur {
-            j += 1
+        let start = if sp.start < end { sp.start } else { end }
+        if start > prev_end {
+            merge_range(prev_end, start, plain_style, intraline, mut j, text_len, word_bg, mut out)
         }
-        while cur < end {
-            if j >= n_intra {
-                out.push(pdiff_core.model.StyledSpan { start: cur, end, style: sp.style })
+        if start < end {
+            let lo = if start > prev_end { start } else { prev_end }
+            if lo < end {
+                merge_range(lo, end, sp.style, intraline, mut j, text_len, word_bg, mut out)
+            }
+            if end > prev_end { prev_end = end }
+        }
+    }
+    if prev_end < text_len {
+        merge_range(prev_end, text_len, plain_style, intraline, mut j, text_len, word_bg, mut out)
+    }
+    out
+}
+
+priv fn merge_range(start: u64, end: u64, style: pdiff_core.model.SpanStyle, intraline: Vec<pdiff_core.model.IntralineSpan>, mut j: u64, text_len: u64, word_bg: u32, mut out: Vec<pdiff_core.model.StyledSpan>) {
+    let cur = start
+    let n_intra = intraline.len()
+    while j < n_intra && intraline[j].end <= cur {
+        j += 1
+    }
+    while cur < end {
+        if j >= n_intra {
+            out.push(pdiff_core.model.StyledSpan { start: cur, end, style })
+            cur = end
+        } else {
+            let is_lo = if intraline[j].start < text_len { intraline[j].start } else { text_len }
+            let is_hi = if intraline[j].end < text_len { intraline[j].end } else { text_len }
+            if is_hi <= is_lo || is_hi <= cur { j += 1 } else if is_lo >= end {
+                out.push(pdiff_core.model.StyledSpan { start: cur, end, style })
                 cur = end
+            } else if cur < is_lo {
+                let seg_end = if is_lo < end { is_lo } else { end }
+                out.push(pdiff_core.model.StyledSpan { start: cur, end: seg_end, style })
+                cur = seg_end
             } else {
-                let is_lo = if intraline[j].start < text_len { intraline[j].start } else { text_len }
-                let is_hi = if intraline[j].end < text_len { intraline[j].end } else { text_len }
-                if is_hi <= is_lo || is_hi <= cur { j += 1 } else if is_lo >= end {
-                    out.push(pdiff_core.model.StyledSpan { start: cur, end, style: sp.style })
-                    cur = end
-                } else if cur < is_lo {
-                    let seg_end = if is_lo < end { is_lo } else { end }
-                    out.push(pdiff_core.model.StyledSpan { start: cur, end: seg_end, style: sp.style })
-                    cur = seg_end
-                } else {
-                    let seg_end = if is_hi < end { is_hi } else { end }
-                    let hi_style = pdiff_core.model.SpanStyle { fg: sp.style.fg, bg: word_bg, bold: sp.style.bold, dim: sp.style.dim, italic: sp.style.italic }
-                    out.push(pdiff_core.model.StyledSpan { start: cur, end: seg_end, style: hi_style })
-                    cur = seg_end
-                    if seg_end >= is_hi { j += 1 }
-                }
+                let seg_end = if is_hi < end { is_hi } else { end }
+                let hi_style = pdiff_core.model.SpanStyle { fg: style.fg, bg: word_bg, bold: style.bold, dim: style.dim, italic: style.italic }
+                out.push(pdiff_core.model.StyledSpan { start: cur, end: seg_end, style: hi_style })
+                cur = seg_end
+                if seg_end >= is_hi { j += 1 }
             }
         }
     }
-    out
 }
 
 /// Highlights every row in `loaded` in place using the 30-language stateful `pdiff_core.lex`
