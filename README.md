@@ -112,6 +112,43 @@ mkdir -p ~/.config/fish/completions && pdiff --completions fish > ~/.config/fish
 
 By default, `pdiff` reads local Git repositories directly in pure Blood via `pkg/git` with zero subprocess overhead. When a repository uses extensions not yet supported by `pkg/git` (such as `reftable` refs, `multi-pack-index`, split-index, or sparse-checkout), `pdiff` automatically falls back to invoking `git diff` and opens the parsed patch seamlessly. You can also opt in explicitly with `pdiff --git-cli`.
 
+## Performance & Benchmarks (Apple M4 Pro)
+
+Measured on an Apple M4 Pro using the `--release` native ARM64 binary (`2.8 MB`):
+
+### End-to-End CLI & TUI Latency
+
+| Workload (`./pdiff` `--release`) | Measured |
+|---|---:|
+| `./pdiff --version` cold/warm startup (10 runs) | **3.68 ms** avg (2.80 ms min) |
+| First-frame PTY render — `mlblood` (`HEAD~1..HEAD`) | **4.8 ms** |
+| First-frame PTY render — `blood` monorepo (`HEAD~1..HEAD`) | **9.3 ms** |
+| 1,000-file sidebar scroll (`j`/`k`, `< 250` layout nodes) | **0.10 ms** p50 |
+| 10,000-line split + soft-wrapped diff scroll | **0.15 ms** p50 |
+
+### `pdiff_core` Lexing Throughput vs. Pierre `Highlights`
+
+Median of 15 warm iterations reusing `out : Vec syntax.Span` across synthetic repeated code fixtures matching Pierre's published Apple M4 Pro KiB sizes:
+
+| Language | Fixture Size | Median | `pdiff_core` Throughput | Pierre `Highlights` (M4 Pro) |
+|---|---:|---:|---:|---:|
+| **CSS** | 379 KiB | 0.82 ms | **450.5 MiB/s** | ~297 MiB/s |
+| **HTML** | 474 KiB | 0.80 ms | **576.5 MiB/s** | ~615 MiB/s |
+| **JSON** | 292 KiB | 1.19 ms | **240.4 MiB/s** | ~928 MiB/s |
+| **Rust** | 300 KiB | 2.22 ms | **131.7 MiB/s** | — |
+| **TypeScript** | 517 KiB | 6.10 ms | **82.8 MiB/s** | ~320 MiB/s |
+| **Blood-ML** | 300 KiB | 3.69 ms | **79.4 MiB/s** | — |
+
+*Methodology note: fixtures are repeated synthetic code snippets sized to match Pierre's published benchmarks. `pdiff_core` runs natively on ARM64 and emits compact `Vec syntax.Span` byte ranges directly for terminal/GPU rendering, whereas Pierre's `Highlights` runs in Bun/WASM and emits HTML strings.*
+
+### Diff Pipeline & SoA File Tree
+
+- **Full diff pipeline** (`build_file_diff_with`: Myers/Histogram + intraline word-diff + split rows) on 500 KiB TypeScript (6,017 lines, 5% changed): **1.53 ms** (**319.2 MiB/s**)
+- **SoA `FileTree.build`** (path split + dir-first sort + stat rollup + folder compaction + flat `visible`):
+  - **1,000 files:** **0.178 ms** (6.30M nodes/sec)
+  - **10,000 files:** **1.94 ms** (5.80M nodes/sec)
+  - **100,000 files:** **31.73 ms** (3.54M nodes/sec)
+
 ## Keybindings
 
 | Key | Action |
@@ -154,15 +191,12 @@ pdiff/
 │   └── src/
 │       ├── model.mbl      # Shared domain types (DiffTarget, ReviewNote, ConflictBlock, ...)
 │       ├── lex.mbl        # 30-language stateful pure-Blood syntax lexers & shebang detection
-│       ├── theme.mbl      # 4 curated themes & VS Code / TextMate JSONC theme loader
-│       ├── review.mbl     # Single-hunk patch builder, Markdown note export & 3-way conflict parser/resolver
+│       ├── highlight.mbl  # 4 curated themes, VS Code JSONC loader & 30-language highlighting
+│       ├── diff_view.mbl  # Unified/split diff builder, intraline word-diff, search & gap expansion
 │       ├── patch.mbl      # Multi-file Git & unified patch parser
-│       ├── tree.mbl       # Compacted SoA file tree with directory stats & collapse state
-│       ├── search.mbl     # Fuzzy file/command ranking & case-insensitive in-diff search
-│       ├── intraline.mbl  # Word-level intraline diff & split-view row pairing
-│       ├── diff_view.mbl  # Unified/split diff builder, diff options & context gap expansion
+│       ├── review.mbl     # Single-hunk patch builder, Markdown note export & 3-way conflict engine
 │       ├── source.mbl     # Git (incl. A...B merge-base, rename detection & /dev/null FilePair) loaders
-│       ├── highlight.mbl  # Syntax + intraline span styling over 30 languages
+│       ├── tree.mbl       # Compacted SoA file tree with directory stats & fuzzy file filtering
 │       ├── state.mbl      # Pure interactive UI state machine, review workflow, overlays & themes
 │       └── generated/     # Generated `.blood` output (committed so plain `blood` builds)
 └── tui/                   # `pdiff_tui` — terminal frontend over `pkg/tui`, `pkg/terminal` & `pkg/watch`
@@ -176,3 +210,7 @@ pdiff/
         ├── main.mbl       # CLI arg parsing, theme loading, patch/pipe mode, OSC 52 & TUI startup
         └── tui_tests.mbl  # Headless TUI, scale & CLI test suite
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
