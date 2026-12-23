@@ -17,10 +17,12 @@ import pdiff_core.model (
 )
 
 import pdiff_core.patch (parse_patch)
+import pdiff_core.review (has_conflict_markers, parse_conflict_file, synthesize_conflict_text)
 import std.bytes (Bytes, find_byte)
 import std.hash (FNV_BASIS, FNV_PRIME)
 import std.path (host_flavor, is_abs_in, join_in)
 import std.sys (FileKind, Fs, IoError, IoKind, Stat)
+import std.text (from_utf8_lossy)
 
 --- Default unified diff context lines.
 pub const DEFAULT_CONTEXT : u64 = 3
@@ -864,6 +866,36 @@ def load_file_pair_diff(
     .Content { bytes }  -> bytes
   build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
 
+def try_synthesize_index_conflict(repo : grepo.Repo, mut store : gobj.Store, path : str) -> Option LoadedFileDiff
+  needs Fs
+  fails SourceError =
+  let ix = try
+    gindex.read_with(repo.git_dir, gindex.Options.all_with_oids())?
+  catch
+    IoError { kind, path = p } -> fail io_err(IoError { kind, path = p })
+    gindex.Error.NotARepo -> return .None
+    e -> fail index_err(e)
+  let base_oid : Option grepo.Oid = .None
+  let ours_oid : Option grepo.Oid = .None
+  let theirs_oid : Option grepo.Oid = .None
+  for i in 0u64..ix.len()
+    if ix.entry(i) is .Some(e) then
+      if e.stage != 0u8 and from_utf8_lossy(e.path(ix)) == path then
+        if e.stage == 1u8 then base_oid = ix.entry_oid(i)
+        else if e.stage == 2u8 then ours_oid = ix.entry_oid(i)
+        else if e.stage == 3u8 then theirs_oid = ix.entry_oid(i)
+  if ours_oid is .None and theirs_oid is .None then return .None
+  let base_bytes = read_object_bytes(mut store, base_oid, 0u32)?
+  let ours_bytes = read_object_bytes(mut store, ours_oid, 0u32)?
+  let theirs_bytes = read_object_bytes(mut store, theirs_oid, 0u32)?
+  if is_binary(base_bytes.view_of()) or is_binary(ours_bytes.view_of()) or is_binary(theirs_bytes.view_of()) then
+    return .Some(LoadedFileDiff.binary(path))
+  let merged = synthesize_conflict_text(base_bytes.view_of(), ours_bytes.view_of(), theirs_bytes.view_of(), path)
+  if has_conflict_markers(merged) then
+    .Some(parse_conflict_file(path, merged))
+  else
+    .None
+
 def load_working_tree_file_diff(session : DiffSession, summary : FileSummary, context : u64, opts : DiffOpts) -> LoadedFileDiff
   needs Fs
   fails SourceError =
@@ -871,6 +903,15 @@ def load_working_tree_file_diff(session : DiffSession, summary : FileSummary, co
     return LoadedFileDiff.notice(summary.path, "Nested repository or directory: ${summary.path}")
   let repo = open_repo(session.repo_root)?
   let store = open_store(repo)?
+  if summary.status == FileStatus.Conflicted and not repo.bare then
+    let abs = join_in(host_flavor(), repo.root, summary.path)
+    case read_disk_file(abs)? of
+      .Notice { message } -> return LoadedFileDiff.notice(summary.path, message)
+      .Content { bytes } ->
+        if has_conflict_markers(bytes.view_of()) then
+          return parse_conflict_file(summary.path, bytes.view_of())
+        if try_synthesize_index_conflict(repo, mut store, summary.path)? is .Some(synth) then
+          return synth
   let old_bytes = read_object_bytes(mut store, summary.old_oid, summary.old_mode)?
   let new_bytes : Vec u8 =
     if summary.status is .Deleted then
@@ -916,3 +957,25 @@ pub def load_file_diff(session : DiffSession, file_idx, context : u64) -> Loaded
   needs Fs
   fails SourceError =
   load_file_diff_with(session, file_idx, context, DiffOpts {})?
+
+--- Resolves the absolute on-disk path of `session.files[file_idx]` for writable working-tree targets.
+--- Returns `.None` for read-only object/patch targets or out-of-range indices.
+pub def worktree_file_path(session : DiffSession, file_idx : u64) -> Option str =
+  if file_idx >= session.files.len() or session.repo_root.is_empty() then return .None
+  case session.target of
+    .WorkingTree ->
+      .Some(join_in(host_flavor(), session.repo_root, session.files[file_idx].path))
+    _ -> .None
+
+--- Reads the current on-disk text of `session.files[file_idx]` for a working-tree session.
+pub def read_worktree_text(session : DiffSession, file_idx : u64) -> str
+  needs Fs
+  fails SourceError =
+  let abs = case worktree_file_path(session, file_idx) of
+    .Some(p) -> p
+    .None    -> fail SourceError.Io { message = "file index ${file_idx} is not a writable working-tree path" }
+  let raw = try
+    Fs.read_regular_bounded(abs, MAX_FILE_BYTES)?
+  catch
+    IoError { kind, path = p } -> fail io_err(IoError { kind, path = p })
+  from_utf8_lossy(raw.view_of())

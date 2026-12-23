@@ -866,12 +866,59 @@ priv fn load_file_pair_diff(session: pdiff_core.model.DiffSession, summary: pdif
     pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
 }
 
+priv fn try_synthesize_index_conflict(repo: git.Repo, mut store: git.object.Store, path: str) -> Option<pdiff_core.model.LoadedFileDiff> needs { std.sys.Fs } fails { SourceError } {
+    let ix = try {
+        git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
+        git.index.Error.NotARepo => return .None,
+        e => fail index_err(e),
+    }
+    let base_oid: Option<git.Oid> = .None
+    let ours_oid: Option<git.Oid> = .None
+    let theirs_oid: Option<git.Oid> = .None
+    for i in 0u64..ix.len() {
+        if ix.entry(i) is .Some(e) {
+            if e.stage != 0u8 && std.text.from_utf8_lossy(e.path(ix)) == path {
+                if e.stage == 1u8 { base_oid = ix.entry_oid(i) } else if e.stage == 2u8 { ours_oid = ix.entry_oid(i) } else if e.stage == 3u8 { theirs_oid = ix.entry_oid(i) }
+            }
+        }
+    }
+    if (ours_oid is .None) && (theirs_oid is .None) { return .None }
+    let base_bytes = read_object_bytes(mut store, base_oid, 0u32)?
+    let ours_bytes = read_object_bytes(mut store, ours_oid, 0u32)?
+    let theirs_bytes = read_object_bytes(mut store, theirs_oid, 0u32)?
+    if diff.is_binary(base_bytes.view_of()) || diff.is_binary(ours_bytes.view_of()) || diff.is_binary(theirs_bytes.view_of()) {
+        return .Some(pdiff_core.model.LoadedFileDiff.binary(path))
+    }
+    let merged = pdiff_core.review.synthesize_conflict_text(base_bytes.view_of(), ours_bytes.view_of(), theirs_bytes.view_of(), path)
+    if pdiff_core.review.has_conflict_markers(merged) {
+        .Some(pdiff_core.review.parse_conflict_file(path, merged))
+    } else {
+        .None
+    }
+}
+
 priv fn load_working_tree_file_diff(session: pdiff_core.model.DiffSession, summary: pdiff_core.model.FileSummary, context: u64, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
     if summary.path.len() > 0 && summary.path.byte(summary.path.len() - 1) == '/' {
         return pdiff_core.model.LoadedFileDiff.notice(summary.path, "Nested repository or directory: ${summary.path}")
     }
     let repo = open_repo(session.repo_root)?
     let store = open_store(repo)?
+    if summary.status == pdiff_core.model.FileStatus.Conflicted && !repo.bare {
+        let abs = std.path.join_in(std.path.host_flavor(), repo.root, summary.path)
+        match read_disk_file(abs)? {
+            .Notice { message } => return pdiff_core.model.LoadedFileDiff.notice(summary.path, message),
+            .Content { bytes } => {
+                if pdiff_core.review.has_conflict_markers(bytes.view_of()) {
+                    return pdiff_core.review.parse_conflict_file(summary.path, bytes.view_of())
+                }
+                if try_synthesize_index_conflict(repo, mut store, summary.path)? is .Some(synth) {
+                    return synth
+                }
+            }
+        }
+    }
     let old_bytes = read_object_bytes(mut store, summary.old_oid, summary.old_mode)?
     let new_bytes: Vec<u8> = {
         if summary.status is .Deleted {
@@ -919,4 +966,30 @@ pub fn load_file_diff_with(session: pdiff_core.model.DiffSession, file_idx: u64,
 /// Lazily fetches old/new bytes for `session.files[file_idx]` using default `DiffOpts`.
 pub fn load_file_diff(session: pdiff_core.model.DiffSession, file_idx: u64, context: u64) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
     load_file_diff_with(session, file_idx, context, pdiff_core.model.DiffOpts {})?
+}
+
+/// Resolves the absolute on-disk path of `session.files[file_idx]` for writable working-tree targets.
+/// Returns `.None` for read-only object/patch targets or out-of-range indices.
+pub fn worktree_file_path(session: pdiff_core.model.DiffSession, file_idx: u64) -> Option<str> {
+    if file_idx >= session.files.len() || session.repo_root.is_empty() { return .None }
+    match session.target {
+        .WorkingTree => {
+            .Some(std.path.join_in(std.path.host_flavor(), session.repo_root, session.files[file_idx].path))
+        }
+        _ => .None,
+    }
+}
+
+/// Reads the current on-disk text of `session.files[file_idx]` for a working-tree session.
+pub fn read_worktree_text(session: pdiff_core.model.DiffSession, file_idx: u64) -> str needs { std.sys.Fs } fails { SourceError } {
+    let abs = match worktree_file_path(session, file_idx) {
+        .Some(p) => p,
+        .None => fail SourceError.Io { message: "file index ${file_idx} is not a writable working-tree path" },
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded(abs, MAX_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
+    }
+    std.text.from_utf8_lossy(raw.view_of())
 }

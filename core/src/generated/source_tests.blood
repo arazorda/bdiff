@@ -427,3 +427,19 @@ test "load_session MergeBase and load_file_diff_with work on real mlblood repo" 
         }
     }
 }
+
+test "worktree_file_path and read_worktree_text handle WorkingTree and reject read-only targets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git/objects")?
+        std.sys.Fs.make_dir_all("/repo/.git/refs/heads")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/conflict.txt", "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> feat\n")?
+        let wt = pdiff_core.source.load_session("/repo", .WorkingTree)?
+        assert pdiff_core.source.worktree_file_path(wt, 0) == .Some("/repo/conflict.txt")
+        assert pdiff_core.source.worktree_file_path(wt, 9) == .None
+        let txt = pdiff_core.source.read_worktree_text(wt, 0)?
+        assert txt.contains("<<<<<<< HEAD")
+        let ro = pdiff_core.model.DiffSession { title: "HEAD", repo_root: "/repo", target: .Commit { rev: "HEAD" }, files: [pdiff_core.model.FileSummary { path: "conflict.txt", status: .Modified }] }
+        assert pdiff_core.source.worktree_file_path(ro, 0) == .None
+    }
+}
