@@ -583,11 +583,22 @@ pub fn load_patch_file(path: str) -> pdiff_core.model.ParsedPatch needs { std.sy
     pdiff_core.patch.parse_patch(path, raw.view_of())
 }
 
+priv fn is_null_device(path: str) -> bool {
+    path == "/dev/null" || path == "NUL"
+}
+
 priv fn load_file_pair_session(cwd: str, old_path: str, new_path: str) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError } {
-    let old_abs = resolve_local_path(cwd, old_path)
-    let new_abs = resolve_local_path(cwd, new_path)
-    let old_st = stat_optional(old_abs)?
-    let new_st = stat_optional(new_abs)?
+    let old_null = is_null_device(old_path)
+    let new_null = is_null_device(new_path)
+    if old_null && new_null {
+        fail SourceError.Io { message: "neither file exists: ${old_path}, ${new_path}" }
+    }
+    let old_st: Option<std.sys.Stat> = {
+        if old_null { .None } else { stat_optional(resolve_local_path(cwd, old_path))? }
+    }
+    let new_st: Option<std.sys.Stat> = {
+        if new_null { .None } else { stat_optional(resolve_local_path(cwd, new_path))? }
+    }
     let status: pdiff_core.model.FileStatus = {
         match (old_st, new_st) {
             (.None, .None) => {
@@ -616,7 +627,17 @@ priv fn load_file_pair_session(cwd: str, old_path: str, new_path: str) -> pdiff_
             }
         }
     }
-    let display_path = if new_path.len() > 0 { new_path.clone() } else { old_path.clone() }
+    let display_path = {
+        if new_null {
+            old_path.clone()
+        } else if old_null {
+            new_path.clone()
+        } else if new_path.len() > 0 {
+            new_path.clone()
+        } else {
+            old_path.clone()
+        }
+    }
     let summary = pdiff_core.model.FileSummary { path: display_path, status }
     pdiff_core.model.DiffSession { title: "${old_path} .. ${new_path}", repo_root: cwd.clone(), target: .FilePair { old_path: old_path.clone(), new_path: new_path.clone() }, files: [summary] }
 }
@@ -853,15 +874,27 @@ priv fn read_disk_file(path: str) -> DiskRead needs { std.sys.Fs } fails { Sourc
 }
 
 priv fn load_file_pair_diff(session: pdiff_core.model.DiffSession, summary: pdiff_core.model.FileSummary, old_path: str, new_path: str, context: u64, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
-    let old_abs = resolve_local_path(session.repo_root, old_path)
-    let new_abs = resolve_local_path(session.repo_root, new_path)
-    let old_bytes = match read_disk_file(old_abs)? {
-        .Notice { message } => return pdiff_core.model.LoadedFileDiff.notice(summary.path, message),
-        .Content { bytes } => bytes,
+    let old_bytes: Vec<u8> = {
+        if is_null_device(old_path) {
+            []
+        } else {
+            let old_abs = resolve_local_path(session.repo_root, old_path)
+            match read_disk_file(old_abs)? {
+                .Notice { message } => return pdiff_core.model.LoadedFileDiff.notice(summary.path, message),
+                .Content { bytes } => bytes,
+            }
+        }
     }
-    let new_bytes = match read_disk_file(new_abs)? {
-        .Notice { message } => return pdiff_core.model.LoadedFileDiff.notice(summary.path, message),
-        .Content { bytes } => bytes,
+    let new_bytes: Vec<u8> = {
+        if is_null_device(new_path) {
+            []
+        } else {
+            let new_abs = resolve_local_path(session.repo_root, new_path)
+            match read_disk_file(new_abs)? {
+                .Notice { message } => return pdiff_core.model.LoadedFileDiff.notice(summary.path, message),
+                .Content { bytes } => bytes,
+            }
+        }
     }
     pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
 }

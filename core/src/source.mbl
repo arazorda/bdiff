@@ -555,13 +555,20 @@ pub def load_patch_file(path : str) -> ParsedPatch
     IoError { kind, path = p } -> fail io_err(IoError { kind, path = p })
   parse_patch(path, raw.view_of())
 
+def is_null_device(path : str) -> bool =
+  path == "/dev/null" or path == "NUL"
+
 def load_file_pair_session(cwd, old_path, new_path : str) -> DiffSession
   needs Fs
   fails SourceError =
-  let old_abs = resolve_local_path(cwd, old_path)
-  let new_abs = resolve_local_path(cwd, new_path)
-  let old_st = stat_optional(old_abs)?
-  let new_st = stat_optional(new_abs)?
+  let old_null = is_null_device(old_path)
+  let new_null = is_null_device(new_path)
+  if old_null and new_null then
+    fail SourceError.Io { message = "neither file exists: ${old_path}, ${new_path}" }
+  let old_st : Option Stat =
+    if old_null then .None else stat_optional(resolve_local_path(cwd, old_path))?
+  let new_st : Option Stat =
+    if new_null then .None else stat_optional(resolve_local_path(cwd, new_path))?
   let status : FileStatus =
     case (old_st, new_st) of
       (.None, .None) ->
@@ -580,7 +587,15 @@ def load_file_pair_session(cwd, old_path, new_path : str) -> DiffSession
         if nst.kind is FileKind.Dir then
           fail SourceError.Io { message = "${new_path}: is a directory" }
         .Modified
-  let display_path = if new_path.len() > 0 then new_path.clone() else old_path.clone()
+  let display_path =
+    if new_null then
+      old_path.clone()
+    else if old_null then
+      new_path.clone()
+    else if new_path.len() > 0 then
+      new_path.clone()
+    else
+      old_path.clone()
   let summary = FileSummary { path = display_path, status }
   DiffSession {
     title = "${old_path} .. ${new_path}",
@@ -856,14 +871,22 @@ def load_file_pair_diff(
 ) -> LoadedFileDiff
   needs Fs
   fails SourceError =
-  let old_abs = resolve_local_path(session.repo_root, old_path)
-  let new_abs = resolve_local_path(session.repo_root, new_path)
-  let old_bytes = case read_disk_file(old_abs)? of
-    .Notice { message } -> return LoadedFileDiff.notice(summary.path, message)
-    .Content { bytes }  -> bytes
-  let new_bytes = case read_disk_file(new_abs)? of
-    .Notice { message } -> return LoadedFileDiff.notice(summary.path, message)
-    .Content { bytes }  -> bytes
+  let old_bytes : Vec u8 =
+    if is_null_device(old_path) then
+      []
+    else
+      let old_abs = resolve_local_path(session.repo_root, old_path)
+      case read_disk_file(old_abs)? of
+        .Notice { message } -> return LoadedFileDiff.notice(summary.path, message)
+        .Content { bytes }  -> bytes
+  let new_bytes : Vec u8 =
+    if is_null_device(new_path) then
+      []
+    else
+      let new_abs = resolve_local_path(session.repo_root, new_path)
+      case read_disk_file(new_abs)? of
+        .Notice { message } -> return LoadedFileDiff.notice(summary.path, message)
+        .Content { bytes }  -> bytes
   build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
 
 def try_synthesize_index_conflict(repo : grepo.Repo, mut store : gobj.Store, path : str) -> Option LoadedFileDiff

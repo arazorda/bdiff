@@ -443,3 +443,29 @@ test "worktree_file_path and read_worktree_text handle WorkingTree and reject re
         assert pdiff_core.source.worktree_file_path(ro, 0) == .None
     }
 }
+
+test "load_session and load_file_diff support /dev/null FilePair for git difftool" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/added.mbl", "def a() = 1\ndef b() = 2\n")?
+        std.sys.write_text("/work/deleted.mbl", "def old() = 9\n")?
+        let add_sess = pdiff_core.source.load_session("/work", .FilePair { old_path: "/dev/null", new_path: "added.mbl" })?
+        assert add_sess.files.len() == 1
+        assert add_sess.files[0].status == pdiff_core.model.FileStatus.Added
+        assert add_sess.files[0].path == "added.mbl"
+        let add_diff = pdiff_core.source.load_file_diff(add_sess, 0, pdiff_core.source.DEFAULT_CONTEXT)?
+        assert add_diff.added == 2 && add_diff.deleted == 0
+        let del_sess = pdiff_core.source.load_session("/work", .FilePair { old_path: "deleted.mbl", new_path: "/dev/null" })?
+        assert del_sess.files.len() == 1
+        assert del_sess.files[0].status == pdiff_core.model.FileStatus.Deleted
+        assert del_sess.files[0].path == "deleted.mbl"
+        let del_diff = pdiff_core.source.load_file_diff(del_sess, 0, pdiff_core.source.DEFAULT_CONTEXT)?
+        assert del_diff.added == 0 && del_diff.deleted == 1
+        let both_null = match (try pdiff_core.source.load_session("/work", .FilePair { old_path: "/dev/null", new_path: "/dev/null" })) {
+            .Ok(_) => false,
+            .Err(pdiff_core.source.SourceError.Io { .. }) => true,
+            .Err(_) => false,
+        }
+        assert both_null
+    }
+}

@@ -1,0 +1,95 @@
+--- Scale and stress tests for `pdiff_core` (1,000-file trees, 10,000-line diffs, minified lines).
+module pdiff_core.perf_tests
+
+import pdiff_core.diff_view (EXPAND_STEP, build_file_diff, expand_gap)
+import pdiff_core.highlight (Theme, highlight_file_diff)
+import pdiff_core.intraline (compute_intraline)
+import pdiff_core.model (FileStatus, FileSummary, SplitRow)
+import pdiff_core.search (search_diff)
+import pdiff_core.tree (FileTree, fuzzy_filter_files)
+import std.bytes (Bytes)
+
+test "scale: 1,000-file deeply nested FileTree builds, compacts, toggles, reveals, and filters cleanly" =
+  let files : Vec FileSummary = Vec.with_capacity @FileSummary(1000)
+  for i in 0u64..1000u64
+    let grp = i / 50
+    let sub = (i / 10) % 5
+    let path =
+      if i == 999 then
+        "deep/chain/only/single/path/final_file_999.mbl"
+      else
+        "pkg_${grp}/sub_${sub}/file_${i}.mbl"
+    files.push(FileSummary {
+      path,
+      status = if i % 3 == 0 then FileStatus.Added else FileStatus.Modified,
+      added = (i % 17) + 1,
+      deleted = i % 7,
+    })
+  let tree = FileTree.build(files)
+  assert tree.visible_len() > 1000
+  -- Verify single-child compaction chain on file 999
+  let rev_row = tree.reveal_file(999) ?? 0
+  let node_999 = tree.visible_node(rev_row) ?? 0
+  assert tree.label[node_999] == "final_file_999.mbl"
+  let parent_999 = tree.parent[node_999] ?? 0
+  assert tree.label[parent_999] == "deep/chain/only/single/path"
+  assert tree.is_dir[parent_999]
+  -- Collapsing all dirs leaves only top-level roots, then reveal_file(999) re-expands its chain
+  let full_len = tree.visible_len()
+  tree.set_all_collapsed(true)
+  assert tree.visible_len() < full_len
+  let revealed = tree.reveal_file(999)
+  assert revealed is .Some(_)
+  assert tree.toggle_dir(parent_999)
+  assert tree.toggle_dir(parent_999)
+  -- Fuzzy filter over 1,000 paths locates target file at rank 0
+  let hits = fuzzy_filter_files(files, "final_file_999")
+  assert not hits.is_empty()
+  assert hits[0].idx == 999
+
+test "scale: 10,000-line multi-hunk diff pipeline (diff, highlight, search, expand)" =
+  let old_buf = Bytes.with_capacity(280_000)
+  let new_buf = Bytes.with_capacity(280_000)
+  for i in 1u64..10_001u64
+    if i == 1000 or i == 3000 or i == 5000 or i == 7000 or i == 9000 then
+      old_buf.push_str("let marker_${i} : u64 = ${i} -- old needle\n")
+      new_buf.push_str("let marker_${i} : u64 = ${i + 1} -- new needle\n")
+    else
+      let line = "def helper_${i}(x : u64) -> u64 = x + ${i}\n"
+      old_buf.push_str(line)
+      new_buf.push_str(line)
+  let loaded = build_file_diff("src/big.mbl", old_buf.view_of(), new_buf.view_of(), 3)
+  assert loaded.added == 5
+  assert loaded.deleted == 5
+  assert loaded.hunks.len() == 5
+  assert loaded.gaps.len() == 6
+  -- Verify every HunkAnchor split_row_idx points to its corresponding Full split row
+  for h in loaded.hunks
+    assert loaded.split_rows[h.split_row_idx] == SplitRow.Full { row_idx = h.row_idx }
+  highlight_file_diff(mut loaded, Theme.pierre_dark())
+  assert loaded.lang_name == "blood-ml"
+  let matches = search_diff(loaded, "needle")
+  assert matches.len() == 10
+  let before_rows = loaded.rows.len()
+  assert expand_gap(mut loaded, 1, EXPAND_STEP)
+  assert loaded.rows.len() == before_rows + EXPAND_STEP
+
+test "scale: 10,000-byte minified line hits intraline guard instantaneously" =
+  let a = Bytes.with_capacity(10_004)
+  let b = Bytes.with_capacity(10_004)
+  for _ in 0u64..5000u64
+    a.push_byte('a')
+    b.push_byte('a')
+  a.push_str("OLD")
+  b.push_str("NEW")
+  for _ in 0u64..5000u64
+    a.push_byte('z')
+    b.push_byte('z')
+  let sa = a.into_str_lossy()
+  let sb = b.into_str_lossy()
+  let (osp, nsp) = compute_intraline(sa, sb)
+  assert osp.is_empty()
+  assert nsp.is_empty()
+  let d = build_file_diff("bundle.min.js", sa, sb, 3)
+  assert d.added == 1 and d.deleted == 1
+  assert d.rows.len() == 3

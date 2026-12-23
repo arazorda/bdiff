@@ -461,3 +461,29 @@ test "worktree_file_path and read_worktree_text handle WorkingTree and reject re
       files = [FileSummary { path = "conflict.txt", status = .Modified }],
     }
     assert worktree_file_path(ro, 0) == .None
+
+test "load_session and load_file_diff support /dev/null FilePair for git difftool" =
+  provide MemFs
+    Fs.make_dir_all("/work")?
+    write_text("/work/added.mbl", "def a() = 1\ndef b() = 2\n")?
+    write_text("/work/deleted.mbl", "def old() = 9\n")?
+    -- /dev/null -> new file (Added)
+    let add_sess = load_session("/work", .FilePair { old_path = "/dev/null", new_path = "added.mbl" })?
+    assert add_sess.files.len() == 1
+    assert add_sess.files[0].status == FileStatus.Added
+    assert add_sess.files[0].path == "added.mbl"
+    let add_diff = load_file_diff(add_sess, 0, DEFAULT_CONTEXT)?
+    assert add_diff.added == 2 and add_diff.deleted == 0
+    -- old file -> /dev/null (Deleted)
+    let del_sess = load_session("/work", .FilePair { old_path = "deleted.mbl", new_path = "/dev/null" })?
+    assert del_sess.files.len() == 1
+    assert del_sess.files[0].status == FileStatus.Deleted
+    assert del_sess.files[0].path == "deleted.mbl"
+    let del_diff = load_file_diff(del_sess, 0, DEFAULT_CONTEXT)?
+    assert del_diff.added == 0 and del_diff.deleted == 1
+    -- Both /dev/null fails cleanly
+    let both_null = case try load_session("/work", .FilePair { old_path = "/dev/null", new_path = "/dev/null" }) of
+      .Ok(_) -> false
+      .Err(SourceError.Io { .. }) -> true
+      .Err(_) -> false
+    assert both_null
