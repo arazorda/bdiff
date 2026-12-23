@@ -9,14 +9,14 @@ import pdiff_tui.keys (KeyBuffer, map_event)
 import std.os (ExitCleanup, Libc)
 import std.sync (Channel)
 import std.sys (Env, Fs, IoError, Process, Stdio)
-import terminal (HostSys, TermWakeCtlSys, TermWakeSys, WakeChannel, caps_from_env)
+import terminal (HostSys, Mux, TermWakeCtlSys, TermWakeSys, WakeChannel, caps_from_env, clip_seq_for)
 import tui (Action as TuiAction, RunConfig, Runtime, VList, run as tui_run)
 import ui.tokens (Theme as TokenTheme)
 
-pub const VERSION : str = "0.0.2"
+pub const VERSION : str = "0.0.3"
 
 const USAGE : str = """
-  pdiff — terminal diff viewer (v0.02)
+  pdiff — terminal diff viewer (v0.03)
 
   usage:
     pdiff [OPTIONS]                   diff working tree against HEAD/index
@@ -33,18 +33,22 @@ const USAGE : str = """
     -w, --wrap              enable soft line wrapping
 
   keys:
-    j / k, Down / Up        scroll diff (or move cursor in file sidebar)
+    Ctrl-p / f              fuzzy file picker
+    Space / :               command palette
+    /                       search inside active diff (n / N jump, Esc clears)
+    y / Y                   copy active file path / current hunk (OSC 52)
+    j / k, Down / Up        scroll diff (or move cursor in file tree)
     h / l, Left / Right     horizontal scroll (when wrap is off); 0 resets
     d / u, Ctrl-d / Ctrl-u  half-page down / up (also PageDown / PageUp)
     gg / G, Home / End      jump to top / bottom
-    ]c / [c, n / N          next / previous hunk
+    ]c / [c                 next / previous hunk (n / N when not searching)
     ]f / [f, } / {          next / previous file
     s                       toggle unified / side-by-side split view
     w                       toggle soft line wrapping
     e / E                   expand nearest hidden context gap / expand all
-    Tab                     toggle focus between sidebar and diff pane
-    Enter                   open highlighted file from sidebar
-    b                       toggle file sidebar
+    Tab                     toggle focus between file tree and diff pane
+    Enter                   open file or toggle folder in tree
+    b                       toggle file tree sidebar
     r                       reload diff
     q / Ctrl-c              quit
 
@@ -68,6 +72,7 @@ pub data CliCmd
 pub record ShellState
   pub cwd   : str
   pub app   : AppState
+  pub mux   : Mux = Mux.None
   pub keys  : KeyBuffer = KeyBuffer {}
   pub vlist : VList = VList.new(64)
 
@@ -145,6 +150,17 @@ def write_stdout(text : str) -> u8
       Stdio.eprintln("pdiff: ${path}: ${kind.message()}")
       1
 
+--- Emits an OSC 52 clipboard sequence (with tmux/screen passthrough when applicable).
+pub def emit_osc52(text : str, mux : Mux) -> bool
+  needs Stdio =
+  let seq = clip_seq_for(text, mux)
+  if seq.is_empty() then return false
+  try
+    Stdio.write_out(seq)?
+    true
+  catch
+    IoError { .. } -> false
+
 def load_file_into_state(mut sh : ShellState, idx : u64)
   needs Fs =
   case try load_file_diff(sh.app.session, idx, DEFAULT_CONTEXT) of
@@ -156,19 +172,23 @@ def load_file_into_state(mut sh : ShellState, idx : u64)
       apply_loaded_diff(mut sh.app, idx, LoadedFileDiff.notice(path, msg))
       sh.app.status_msg = msg
 
-def run_effect(mut sh : ShellState, eff : Effect) -> TuiAction
-  needs Fs =
-  case eff of
+def run_effect(mut sh : ShellState, move eff : Effect) -> TuiAction
+  needs Fs, Stdio =
+  case move eff of
     .None -> TuiAction.Redraw
     .Quit -> TuiAction.Quit
     .LoadFile { idx } ->
       load_file_into_state(mut sh, idx)
       TuiAction.Redraw
+    .CopyText { text, label = _ } ->
+      if not emit_osc52(text, sh.mux) then
+        sh.app.status_msg = "Copy failed (payload too large or write error)"
+      TuiAction.Redraw
     .Reload ->
       case try load_session(sh.cwd, sh.app.session.target) of
         .Ok(new_session) ->
           let next_eff = apply_session(mut sh.app, move new_session)
-          case next_eff of
+          case move next_eff of
             .LoadFile { idx } -> load_file_into_state(mut sh, idx)
             _ -> ()
           sh.app.status_msg = "Reloaded"
@@ -206,12 +226,12 @@ def run_cli(args : Vec str) -> u8
             return 1
       let title = "pdiff — ${sanitize_single_line(session.title)}"
       let has_files = not session.files.is_empty()
-      let sh = ShellState { cwd, app = AppState.new(move session) }
+      let caps = caps_from_env()
+      let sh = ShellState { cwd, app = AppState.new(move session), mux = caps.mux }
       let _ = update(mut sh.app, .SetViewMode { mode = options.view_mode })
       let _ = update(mut sh.app, .SetWrap { wrap = options.wrap_lines })
       if has_files then
         load_file_into_state(mut sh, 0)
-      let caps = caps_from_env()
       let cfg = RunConfig { title, alt_screen = true, mouse = true }
       let rt = Runtime.new @UiMsg(80u16, 24u16, TokenTheme.Dark, caps, cfg)
       let wch = WakeChannel.open()
@@ -229,13 +249,18 @@ def run_cli(args : Vec str) -> u8
           case msg of
             .Act { action } ->
               let eff = update(mut st.app, action)
-              run_effect(mut st, eff),
+              run_effect(mut st, move eff)
+            .PickOverlay { action } ->
+              let _ = update(mut st.app, .CloseOverlay)
+              let eff = update(mut st.app, action)
+              run_effect(mut st, move eff),
         \(mut st, ev, _rx) ->
           let had_pending = st.keys.pending != 0
-          case map_event(mut st.keys, ev, st.app.focus) of
+          let has_search = not st.app.search_query.is_empty()
+          case map_event(mut st.keys, ev, st.app.focus, st.app.overlay, has_search) of
             .Some(action) ->
               let eff = update(mut st.app, action)
-              run_effect(mut st, eff)
+              run_effect(mut st, move eff)
             .None ->
               if had_pending or st.keys.pending != 0 then TuiAction.Redraw
               else TuiAction.None,

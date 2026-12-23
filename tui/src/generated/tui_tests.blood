@@ -5,6 +5,14 @@ priv fn key_ev(code: u32, mods: u8) -> terminal.Event {
     terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
 }
 
+priv fn send_key(mut s: pdiff_core.state.AppState, mut kb: pdiff_tui.keys.KeyBuffer, code: u32, mods: u8) -> pdiff_core.state.Effect {
+    let has_search = !s.search_query.is_empty()
+    match pdiff_tui.keys.map_event(mut kb, key_ev(code, mods), s.focus, s.overlay, has_search) {
+        .Some(act) => pdiff_core.state.update(mut s, act),
+        .None => .None,
+    }
+}
+
 priv fn sample_diff(path: str) -> pdiff_core.model.LoadedFileDiff {
     pdiff_core.model.LoadedFileDiff { path: path.clone(), added: 3, deleted: 1, rows: [pdiff_core.model.DiffRow.hunk_header("@@ -1,4 +1,6 @@ def greet"), pdiff_core.model.DiffRow.context(1, 1, "def greet(name : str) -> str ="), pdiff_core.model.DiffRow.deleted(2, "  \"hi\""), pdiff_core.model.DiffRow.added(2, "  let greeting = \"hello\""), pdiff_core.model.DiffRow.added(3, "\t\"hello, world!\""), pdiff_core.model.DiffRow.context(3, 4, ""), pdiff_core.model.DiffRow.hunk_header("@@ -20,3 +22,4 @@ def main"), pdiff_core.model.DiffRow.context(20, 22, "def main() ="), pdiff_core.model.DiffRow.added(23, "  let out = greet(\"pdiff\")"), pdiff_core.model.DiffRow.context(21, 24, "  ()")], hunks: [pdiff_core.model.HunkAnchor { row_idx: 0, header: "@@ -1,4 +1,6 @@ def greet", old_start: 1, new_start: 1 }, pdiff_core.model.HunkAnchor { row_idx: 6, header: "@@ -20,3 +22,4 @@ def main", old_start: 20, new_start: 22 }] }
 }
@@ -13,6 +21,13 @@ priv fn sample_state() -> pdiff_core.state.AppState {
     let session = pdiff_core.model.DiffSession { title: "Working tree", repo_root: "/repo", target: .WorkingTree, files: [pdiff_core.model.FileSummary { path: "src/greet.mbl", status: .Modified, added: 3, deleted: 1 }, pdiff_core.model.FileSummary { path: "src/new_mod.mbl", status: .Added, added: 12, deleted: 0 }, pdiff_core.model.FileSummary { path: "src/old.mbl", status: .Deleted, added: 0, deleted: 8 }] }
     let s = pdiff_core.state.AppState.new(move session)
     pdiff_core.state.apply_loaded_diff(mut s, 0, sample_diff("src/greet.mbl"))
+    s
+}
+
+priv fn nested_tree_state() -> pdiff_core.state.AppState {
+    let session = pdiff_core.model.DiffSession { title: "Nested repo", repo_root: "/repo", target: .WorkingTree, files: [pdiff_core.model.FileSummary { path: "src/components/ui/button.mbl", status: .Modified, added: 4, deleted: 1 }, pdiff_core.model.FileSummary { path: "src/components/ui/modal.mbl", status: .Added, added: 10, deleted: 0 }, pdiff_core.model.FileSummary { path: "README.md", status: .Modified, added: 2, deleted: 1 }] }
+    let s = pdiff_core.state.AppState.new(move session)
+    pdiff_core.state.apply_loaded_diff(mut s, 0, sample_diff("src/components/ui/button.mbl"))
     s
 }
 
@@ -64,7 +79,7 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" {
     let focus_issues = tui.audit_focus(app.rt)
     assert focus_issues.is_empty()
     let screen = app.text()
-    assert screen.contains("pdiff v0.02")
+    assert screen.contains("pdiff v0.03")
     assert screen.contains("src/greet.mbl")
     assert screen.contains("+3")
     assert screen.contains("-1")
@@ -75,87 +90,226 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" {
     assert screen.contains("    \"hello, world!\"")
 }
 
-test "key navigation covers scrolling, chords, v0.02 controls, sidebar toggle, and focus switch" {
+test "compacted SoA file tree renders folders and collapses on click" {
+    let s = nested_tree_state()
+    let vl = tui.VList.new(64)
+    let kb = pdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(110u16, 20u16)
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("src/components/ui")
+    assert app.contains("button.mbl")
+    assert app.contains("modal.mbl")
+    assert app.contains("README.md")
+    match app.click(5u16, 2u16) {
+        .Some(ix) => {
+            match app.rt.msg_at(ix) {
+                .Some(.Act { action }) => {
+                    assert action is .ToggleTreeNode
+                    let _ = pdiff_core.state.update(mut s, action)
+                }
+                _ => { assert false }
+            }
+        }
+        .None => { assert false }
+    }
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert !app.contains("modal.mbl")
+    assert app.contains("README.md")
+}
+
+test "fuzzy file picker modal opens with Ctrl+P, filters live, and jumps on Enter" {
+    let s = nested_tree_state()
+    let vl = tui.VList.new(64)
+    let kb = pdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(110u16, 22u16)
+    let _ = send_key(mut s, mut kb, 112, terminal.MOD_CTRL)
+    assert s.overlay == pdiff_core.model.OverlayMode.FilePicker
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert tui.audit_focus(app.rt).is_empty()
+    assert app.contains("Go to File")
+    let _ = send_key(mut s, mut kb, 109, 0)
+    let _ = send_key(mut s, mut kb, 111, 0)
+    let _ = send_key(mut s, mut kb, 100, 0)
+    assert s.overlay_query == "mod"
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("> mod")
+    assert app.contains("modal.mbl")
+    let eff = send_key(mut s, mut kb, terminal.KEY_ENTER, 0)
+    assert s.overlay == pdiff_core.model.OverlayMode.None
+    assert s.selected_file == 1
+    assert (eff == pdiff_core.state.Effect.LoadFile { idx: 1 })
+}
+
+test "command palette modal opens with Space, filters, and executes ToggleSplit" {
+    let s = sample_state()
+    let vl = tui.VList.new(64)
+    let kb = pdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(110u16, 22u16)
+    assert s.view_mode == pdiff_core.model.ViewMode.Unified
+    let _ = send_key(mut s, mut kb, 32, 0)
+    assert s.overlay == pdiff_core.model.OverlayMode.CommandPalette
+    for ch in [115u32, 112u32, 108u32, 105u32, 116u32] {
+        let _ = send_key(mut s, mut kb, ch, 0)
+    }
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert tui.audit_focus(app.rt).is_empty()
+    assert app.contains("Command Palette")
+    assert app.contains(": split")
+    let _ = send_key(mut s, mut kb, terminal.KEY_ENTER, 0)
+    assert s.overlay == pdiff_core.model.OverlayMode.None
+    assert s.view_mode == pdiff_core.model.ViewMode.Split
+}
+
+test "in-diff search highlights matches, jumps with n/N, and clears on Esc" {
+    let s = sample_state()
+    let vl = tui.VList.new(64)
+    let kb = pdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(110u16, 18u16)
+    let _ = send_key(mut s, mut kb, 47, 0)
+    assert s.overlay == pdiff_core.model.OverlayMode.Search
+    for ch in [103u32, 114u32, 101u32, 101u32, 116u32] {
+        let _ = send_key(mut s, mut kb, ch, 0)
+    }
+    assert s.search_matches.len() >= 3
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("/ greet")
+    assert app.contains("[match 1/")
+    let ansi = app.ansi_str()
+    assert ansi.contains("48;2;227;179;65")
+    assert ansi.contains("48;2;61;48;20")
+    let _ = send_key(mut s, mut kb, terminal.KEY_ENTER, 0)
+    assert s.overlay == pdiff_core.model.OverlayMode.None
+    assert s.search_query == "greet"
+    let _ = send_key(mut s, mut kb, 110, 0)
+    assert s.active_match == .Some(1)
+    let _ = send_key(mut s, mut kb, 78, 0)
+    assert s.active_match == .Some(0)
+    let _ = send_key(mut s, mut kb, terminal.KEY_ESCAPE, 0)
+    assert s.search_query.is_empty()
+    assert s.search_matches.is_empty()
+    let _ = send_key(mut s, mut kb, 47, 0)
+    let _ = send_key(mut s, mut kb, 97, 0)
+    let _ = send_key(mut s, mut kb, 98, 0)
+    let _ = send_key(mut s, mut kb, terminal.KEY_BACKSPACE, 0)
+    assert s.overlay_query == "a"
+    let _ = send_key(mut s, mut kb, terminal.KEY_ESCAPE, 0)
+    assert s.overlay == pdiff_core.model.OverlayMode.None
+}
+
+test "copy shortcuts y and Y produce CopyText effects and valid OSC 52 sequences" {
+    let s = sample_state()
+    let kb = pdiff_tui.keys.KeyBuffer {}
+    let eff_path = send_key(mut s, mut kb, 121, 0)
+    assert (eff_path == pdiff_core.state.Effect.CopyText { text: "src/greet.mbl", label: "path" })
+    let seq = terminal.clip_seq("src/greet.mbl")
+    assert (seq.starts_with("\u{1b}]52;c;"))
+    assert (seq.ends_with("\u{07}"))
+    let eff_hunk = send_key(mut s, mut kb, 89, 0)
+    match eff_hunk {
+        .CopyText { text, label } => {
+            assert label == "hunk"
+            assert text.contains("@@ -1,4 +1,6 @@")
+            assert text.contains("+  let greeting")
+        }
+        _ => { assert false }
+    }
+}
+
+test "key navigation covers scrolling, chords, v0.02/v0.03 controls, sidebar toggle, and focus switch" {
     let s = sample_state()
     let vl = tui.VList.new(64)
     let kb = pdiff_tui.keys.KeyBuffer {}
     let app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(90u16, 9u16)
     let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
-    let a1 = pdiff_tui.keys.map_event(mut kb, key_ev(106, 0), s.focus)
+    let a1 = pdiff_tui.keys.map_event(mut kb, key_ev(106, 0), s.focus, .None, false)
     assert (a1 == .Some(.ScrollBy { delta: 1 }))
-    assert (pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_DOWN, 0), s.focus) == .Some(.ScrollBy { delta: 1 }))
+    assert (pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_DOWN, 0), s.focus, .None, false) == .Some(.ScrollBy { delta: 1 }))
     let _ = pdiff_core.state.update(mut s, .ScrollBy { delta: 1 })
     assert s.scroll_y == 1
-    let a2 = pdiff_tui.keys.map_event(mut kb, key_ev(107, 0), s.focus)
+    let a2 = pdiff_tui.keys.map_event(mut kb, key_ev(107, 0), s.focus, .None, false)
     assert (a2 == .Some(.ScrollBy { delta: -1 }))
-    assert (pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_UP, 0), s.focus) == .Some(.ScrollBy { delta: -1 }))
+    assert (pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_UP, 0), s.focus, .None, false) == .Some(.ScrollBy { delta: -1 }))
     let _ = pdiff_core.state.update(mut s, .ScrollBy { delta: -1 })
     assert s.scroll_y == 0
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(115, 0), s.focus) == .Some(.ToggleViewMode)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(119, 0), s.focus) == .Some(.ToggleWrap)
-    assert (pdiff_tui.keys.map_event(mut kb, key_ev(104, 0), s.focus) == .Some(.ScrollX { delta: -4 }))
-    assert (pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_LEFT, 0), s.focus) == .Some(.ScrollX { delta: -4 }))
-    assert (pdiff_tui.keys.map_event(mut kb, key_ev(108, 0), s.focus) == .Some(.ScrollX { delta: 4 }))
-    assert (pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_RIGHT, 0), s.focus) == .Some(.ScrollX { delta: 4 }))
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(48, 0), s.focus) == .Some(.ScrollXReset)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(101, 0), s.focus) == .Some(.ExpandNearestGap)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(69, 0), s.focus) == .Some(.ExpandAllGaps)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(93, 0), s.focus) is .None
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(115, 0), s.focus, .None, false) == .Some(.ToggleViewMode)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(119, 0), s.focus, .None, false) == .Some(.ToggleWrap)
+    assert (pdiff_tui.keys.map_event(mut kb, key_ev(104, 0), s.focus, .None, false) == .Some(.ScrollX { delta: -4 }))
+    assert (pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_LEFT, 0), s.focus, .None, false) == .Some(.ScrollX { delta: -4 }))
+    assert (pdiff_tui.keys.map_event(mut kb, key_ev(108, 0), s.focus, .None, false) == .Some(.ScrollX { delta: 4 }))
+    assert (pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_RIGHT, 0), s.focus, .None, false) == .Some(.ScrollX { delta: 4 }))
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(48, 0), s.focus, .None, false) == .Some(.ScrollXReset)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(101, 0), s.focus, .None, false) == .Some(.ExpandNearestGap)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(69, 0), s.focus, .None, false) == .Some(.ExpandAllGaps)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(102, 0), s.focus, .None, false) == .Some(.OpenFilePicker)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(58, 0), s.focus, .None, false) == .Some(.OpenCommandPalette)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(47, 0), s.focus, .None, false) == .Some(.OpenSearch)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(93, 0), s.focus, .None, false) is .None
     assert kb.pending == 93
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(99, 0), s.focus) == .Some(.NextHunk)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(99, 0), s.focus, .None, false) == .Some(.NextHunk)
     assert kb.pending == 0
     let _ = pdiff_core.state.update(mut s, .NextHunk)
     assert s.scroll_y == 6
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(91, 0), s.focus) is .None
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(99, 0), s.focus) == .Some(.PrevHunk)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(91, 0), s.focus, .None, false) is .None
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(99, 0), s.focus, .None, false) == .Some(.PrevHunk)
     let _ = pdiff_core.state.update(mut s, .PrevHunk)
     assert s.scroll_y == 0
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(71, 0), s.focus) == .Some(.JumpBottom)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(103, 0), s.focus) is .None
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(103, 0), s.focus) == .Some(.JumpTop)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(93, 0), s.focus) is .None
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(102, 0), s.focus) == .Some(.NextFile)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(91, 0), s.focus) is .None
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(102, 0), s.focus) == .Some(.PrevFile)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(125, 0), s.focus) == .Some(.NextFile)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(123, 0), s.focus) == .Some(.PrevFile)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(71, 0), s.focus, .None, false) == .Some(.JumpBottom)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(103, 0), s.focus, .None, false) is .None
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(103, 0), s.focus, .None, false) == .Some(.JumpTop)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(93, 0), s.focus, .None, false) is .None
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(102, 0), s.focus, .None, false) == .Some(.NextFile)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(91, 0), s.focus, .None, false) is .None
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(102, 0), s.focus, .None, false) == .Some(.PrevFile)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(125, 0), s.focus, .None, false) == .Some(.NextFile)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(123, 0), s.focus, .None, false) == .Some(.PrevFile)
     let eff_next = pdiff_core.state.update(mut s, .NextFile)
     assert (eff_next == .LoadFile { idx: 1 })
     assert s.selected_file == 1
     let _ = pdiff_core.state.update(mut s, .PrevFile)
     assert s.selected_file == 0
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_TAB, 0), s.focus) == .Some(.ToggleFocus)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_TAB, 0), s.focus, .None, false) == .Some(.ToggleFocus)
     let _ = pdiff_core.state.update(mut s, .ToggleFocus)
     assert s.focus == .Sidebar
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(106, 0), s.focus) == .Some(.SidebarDown)
+    assert s.tree_cursor == 1
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(106, 0), s.focus, .None, false) == .Some(.SidebarDown)
     let _ = pdiff_core.state.update(mut s, .SidebarDown)
-    assert s.sidebar_cursor == 1
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(107, 0), s.focus) == .Some(.SidebarUp)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_ENTER, 0), s.focus) == .Some(.SidebarOpen)
+    assert s.tree_cursor == 2
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(107, 0), s.focus, .None, false) == .Some(.SidebarUp)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_ENTER, 0), s.focus, .None, false) == .Some(.SidebarOpen)
     let eff_open = pdiff_core.state.update(mut s, .SidebarOpen)
     assert (eff_open == .LoadFile { idx: 1 })
     assert s.focus == .Diff
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(98, 0), s.focus) == .Some(.ToggleSidebar)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(98, 0), s.focus, .None, false) == .Some(.ToggleSidebar)
     let _ = pdiff_core.state.update(mut s, .ToggleSidebar)
     assert !s.sidebar_open
     let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
     assert !app.contains("FILES (3)")
     assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(100, 0), .Diff) == .Some(.PageDown)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(100, terminal.MOD_CTRL), .Diff) == .Some(.PageDown)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_PAGE_DOWN, 0), .Diff) == .Some(.PageDown)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(117, 0), .Diff) == .Some(.PageUp)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(117, terminal.MOD_CTRL), .Diff) == .Some(.PageUp)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_PAGE_UP, 0), .Diff) == .Some(.PageUp)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_HOME, 0), .Diff) == .Some(.JumpTop)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_END, 0), .Diff) == .Some(.JumpBottom)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(114, 0), .Diff) == .Some(.Reload)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(113, 0), .Diff) == .Some(.Quit)
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(99, terminal.MOD_CTRL), .Diff) == .Some(.Quit)
-    assert (pdiff_tui.keys.map_event(mut kb, terminal.Event.Key { code: 113, mods: 0, kind: terminal.KEY_RELEASE }, .Diff) is .None)
-    assert (pdiff_tui.keys.map_event(mut kb, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 5, row: 5, mods: 0 }, .Diff) == .Some(.ScrollBy { delta: 3 }))
-    assert (pdiff_tui.keys.map_event(mut kb, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 5, row: 5, mods: 0 }, .Diff) == .Some(.ScrollBy { delta: -3 }))
-    assert (pdiff_tui.keys.map_event(mut kb, terminal.Event.Resize { cols: 120, rows: 40, width: 0, height: 0, inband: false }, .Diff) == .Some(.SetViewport { rows: 37, cols: 120 }))
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(100, 0), .Diff, .None, false) == .Some(.PageDown)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(100, terminal.MOD_CTRL), .Diff, .None, false) == .Some(.PageDown)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_PAGE_DOWN, 0), .Diff, .None, false) == .Some(.PageDown)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(117, 0), .Diff, .None, false) == .Some(.PageUp)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(117, terminal.MOD_CTRL), .Diff, .None, false) == .Some(.PageUp)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_PAGE_UP, 0), .Diff, .None, false) == .Some(.PageUp)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_HOME, 0), .Diff, .None, false) == .Some(.JumpTop)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_END, 0), .Diff, .None, false) == .Some(.JumpBottom)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(114, 0), .Diff, .None, false) == .Some(.Reload)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(113, 0), .Diff, .None, false) == .Some(.Quit)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(99, terminal.MOD_CTRL), .Diff, .None, false) == .Some(.Quit)
+    assert (pdiff_tui.keys.map_event(mut kb, terminal.Event.Key { code: 113, mods: 0, kind: terminal.KEY_RELEASE }, .Diff, .None, false) is .None)
+    assert (pdiff_tui.keys.map_event(mut kb, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 5, row: 5, mods: 0 }, .Diff, .None, false) == .Some(.ScrollBy { delta: 3 }))
+    assert (pdiff_tui.keys.map_event(mut kb, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 5, row: 5, mods: 0 }, .Diff, .None, false) == .Some(.ScrollBy { delta: -3 }))
+    assert (pdiff_tui.keys.map_event(mut kb, terminal.Event.Resize { cols: 120, rows: 40, width: 0, height: 0, inband: false }, .Diff, .None, false) == .Some(.SetViewport { rows: 37, cols: 120 }))
 }
 
 test "split view renders side-by-side with intraline highlights and falls back on narrow terminals" {
@@ -199,7 +353,7 @@ test "interactive context gap expansion works via click and keyboard" {
                     assert (action == .ExpandGap { gap_idx: 0 })
                     let _ = pdiff_core.state.update(mut s, action)
                 }
-                .None => { assert false }
+                _ => { assert false }
             }
         }
         .None => { assert false }
@@ -259,7 +413,7 @@ test "clicking a sidebar file row dispatches SelectFile" {
     let kb = pdiff_tui.keys.KeyBuffer {}
     let app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(100u16, 20u16)
     let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
-    match app.click(4u16, 3u16) {
+    match app.click(4u16, 4u16) {
         .Some(ix) => {
             assert (app.rt.msg_at(ix) == .Some(.Act { action: .SelectFile { idx: 1 } }))
         }
@@ -267,7 +421,7 @@ test "clicking a sidebar file row dispatches SelectFile" {
     }
 }
 
-test "terminal hazard escapes are sanitized across unified, split, scrolled, and wrapped paths" {
+test "terminal hazard escapes are sanitized across unified, split, scrolled, wrapped, and modal paths" {
     let hazard_path = "evil\u{1b}]2;TITLE\u{07}.rs"
     let hazard_line = "let x = \"\u{1b}[31mINJECT\u{1b}[0m\u{1b}]2;PWNED\u{07}\u{202e}safe_tail_text_here\";"
     let session = pdiff_core.model.DiffSession { title: "Hazard\u{1b}[2J test", repo_root: "/repo", target: .WorkingTree, files: [pdiff_core.model.FileSummary { path: hazard_path.clone(), status: .Modified, added: 1, deleted: 0 }] }
@@ -289,6 +443,7 @@ test "terminal hazard escapes are sanitized across unified, split, scrolled, and
     assert rendered.contains("safe_tail")
     let _ = pdiff_core.state.update(mut s, .ToggleViewMode)
     let _ = pdiff_core.state.update(mut s, .ToggleWrap)
+    let _ = pdiff_core.state.update(mut s, .OpenFilePicker)
     let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
     assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
     let rendered2 = app.text()
@@ -321,8 +476,8 @@ test "large 10000-row diff renders only visible window via VList" {
     assert !app.contains("line_0 = value")
 }
 
-test "cli argument parser handles v0.02 flags and all target forms" {
-    assert pdiff_tui.VERSION == "0.0.2"
+test "cli argument parser handles v0.03 flags and all target forms" {
+    assert pdiff_tui.VERSION == "0.0.3"
     let def_opts = pdiff_tui.CliOptions {}
     let split_wrap = pdiff_tui.CliOptions { view_mode: .Split, wrap_lines: true }
     assert (pdiff_tui.parse_args([]) == .Run { target: .WorkingTree, options: def_opts })
@@ -345,10 +500,10 @@ test "cli argument parser handles v0.02 flags and all target forms" {
 
 test "chord cancel clears pending buffer and asymmetric gutter aligns wide line numbers" {
     let kb = pdiff_tui.keys.KeyBuffer {}
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(93, 0), .Diff) is .None
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(93, 0), .Diff, .None, false) is .None
     assert kb.pending == 93
     assert kb.hint() == "]…"
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_ESCAPE, 0), .Diff) is .None
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_ESCAPE, 0), .Diff, .None, false) is .None
     assert kb.pending == 0
     assert kb.hint() == ""
     let session = pdiff_core.model.DiffSession { title: "Wide lines", repo_root: "/repo", target: .WorkingTree, files: [pdiff_core.model.FileSummary { path: "wide.mbl", status: .Modified, added: 1, deleted: 1 }] }

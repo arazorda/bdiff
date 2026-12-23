@@ -1,4 +1,4 @@
---- Pierre-inspired dark TUI layout and virtualized unified/split diff renderer for `pdiff_tui`.
+--- Pierre-inspired dark TUI layout, compacted SoA file tree, overlays, search highlights, and virtualized unified/split diff renderer for `pdiff_tui`.
 module pdiff_tui.draw
 
 import pdiff_core.diff_view (EXPAND_STEP)
@@ -7,12 +7,15 @@ import pdiff_core.highlight (Theme, status_color)
 import pdiff_core.model (
   DiffRow,
   LoadedFileDiff,
+  SearchMatch,
   SpanStyle,
   StyledSpan,
   rgba_b,
   rgba_g,
   rgba_r,
 )
+
+import pdiff_core.search (row_matches)
 
 import pdiff_core.state (
   Action,
@@ -27,15 +30,16 @@ import pdiff_core.state (
 
 import pdiff_tui.keys (KeyBuffer, diff_viewport_rows)
 import terminal (has_term_hazard, is_term_hazard, push_sanitized)
-import tui (Color, Insets, Style, TextOptions, VList, View)
+import tui (Anchor, Border, Color, Insets, Overlay, Style, TextOptions, VList, View)
 import ui.tokens (WidthMethod, cluster_width_with, fit, wrap_break_with)
 
 --- Minimum diff pane width (in cells) required to render side-by-side split view.
 pub const SPLIT_MIN_COLS : u64 = 80
 
---- Message emitted by interactive TUI widgets (sidebar clicks, context gap expanders).
+--- Message emitted by interactive TUI widgets (sidebar tree, gap expanders, modal pickers).
 pub data UiMsg
   = Act { action : Action }
+  | PickOverlay { action : Action }
   deriving Copy, Eq, Show
 
 --- Converts packed `0xRRGGBBAA` (`0` = inherit/unset) to `tui.Color`.
@@ -53,7 +57,7 @@ pub def sync_vlist(mut vl : VList, row_count : u64) =
     let _ = vl.push(1i64)
     i += 1
 
---- Renders the full `pdiff` v0.02 interface using a retained `tui.VList` for virtualized scrolling.
+--- Renders the full `pdiff` v0.03 interface using a retained `tui.VList` for virtualized scrolling.
 pub def draw_with_vlist(mut s : AppState, mut vl : VList, chord : KeyBuffer, mut v : View UiMsg) =
   let term_cols = v.width().to_u64()
   let term_rows = v.height().to_u64()
@@ -77,6 +81,7 @@ pub def draw_with_vlist(mut s : AppState, mut vl : VList, chord : KeyBuffer, mut
         v.divider(axis = .Vertical, foreground = div_col, border = .Single)
       draw_diff_pane(s, th, mut vl, diff_pane_w, vp_rows, mut v)
     draw_footer(s, th, chord, mut v)
+    draw_overlay(s, th, term_cols, term_rows, mut v)
 
 def draw_header(s : AppState, th : Theme, term_cols : u64, mut v : View UiMsg) =
   let header_bg = rgba_to_tui(th.header_bg)
@@ -96,7 +101,7 @@ def draw_header(s : AppState, th : Theme, term_cols : u64, mut v : View UiMsg) =
   ) \(mut v) ->
     v.rich(TextOptions { foreground = fg, background = header_bg }) \(mut v) ->
       v.span("pdiff", Style { foreground = accent, bold = true })
-      v.span(" v0.02", Style { foreground = muted })
+      v.span(" v0.03", Style { foreground = muted })
     if term_cols >= 60 and s.session.title.len() > 0 then
       let safe_title = sanitize_single_line(s.session.title)
       let shown_title = fit(safe_title, 24, .Right)
@@ -128,13 +133,15 @@ def draw_sidebar(s : AppState, th : Theme, width : u16, vp_rows : u64, mut v : V
   let fg = rgba_to_tui(th.fg)
   let muted = rgba_to_tui(th.fg_muted)
   let accent = rgba_to_tui(th.accent)
-  let n = s.session.files.len()
+  let dir_fg = rgba_to_tui(th.tree_dir_fg)
+  let add_fg = rgba_to_tui(th.status_added)
+  let del_fg = rgba_to_tui(th.status_deleted)
+  let file_n = s.session.files.len()
+  let vis_n = s.tree.visible_len()
   -- Sidebar occupies `body` (`vp_rows + 1` total rows): 1 header row + `vp_rows` list rows.
   let list_rows : u64 = if vp_rows > 0 then vp_rows else 1
-  let (win_start, win_end) = sidebar_window(n, s.sidebar_cursor, list_rows)
+  let (win_start, win_end) = sidebar_window(vis_n, s.tree_cursor, list_rows)
   let w_u64 = width.to_u64()
-  -- Reserve 2 padding + 2 marker/space + 2 badge/space = 6 cols for chrome.
-  let name_cols : u64 = if w_u64 > 7 then w_u64 - 6 else 4
   v.col_keyed(
     "sidebar",
     width = .fixed(width),
@@ -150,44 +157,75 @@ def draw_sidebar(s : AppState, th : Theme, width : u16, vp_rows : u64, mut v : V
       background = surface_alt,
       padding = Insets.x(1),
     ) \(mut v) ->
-      v.text("FILES (${n})", foreground = title_fg, bold = true)
+      v.text("FILES (${file_n})", foreground = title_fg, bold = true)
       v.spacer(.Fill, .fixed(1))
-      if w_u64 >= 26 and n > 0 then
+      if w_u64 >= 26 and file_n > 0 then
         v.rich(TextOptions { foreground = muted, background = surface_alt }) \(mut v) ->
-          v.span("+${s.session.total_added()}", Style { foreground = rgba_to_tui(th.status_added) })
+          v.span("+${s.session.total_added()}", Style { foreground = add_fg })
           v.span(" ", Style { foreground = muted })
-          v.span("-${s.session.total_deleted()}", Style { foreground = rgba_to_tui(th.status_deleted) })
-    if n == 0 then
+          v.span("-${s.session.total_deleted()}", Style { foreground = del_fg })
+    if vis_n == 0 then
       v.row_keyed("sidebar_empty", width = .Fill, height = .fixed(1), padding = Insets.x(1)) \(mut v) ->
         v.text("No changed files", foreground = muted, italic = true)
     else
-      let idx = win_start
-      while idx < win_end
-        let f = s.session.files[idx].clone()
-        let is_cursor = idx == s.sidebar_cursor and s.focus == .Sidebar
-        let is_selected = idx == s.selected_file
+      let vrow = win_start
+      while vrow < win_end
+        let node_idx = s.tree.visible[vrow]
+        let is_dir = s.tree.is_dir[node_idx]
+        let depth = s.tree.depth[node_idx].to_u64()
+        let raw_indent = depth * 2
+        let max_indent : u64 = if w_u64 > 14 then w_u64 - 14 else 0
+        let indent_n = if raw_indent > max_indent then max_indent else raw_indent
+        let indent = repeat_spaces(indent_n)
+        let is_cursor = vrow == s.tree_cursor and s.focus == .Sidebar
+        let is_selected = not is_dir and (s.tree.file_idx[node_idx] == .Some(s.selected_file))
         let row_bg = if is_cursor then sel_bg else if is_selected then surface_alt else surface
-        let row_fg = if is_cursor or is_selected then fg else muted
-        let badge_fg = rgba_to_tui(status_color(f.status, th))
+        let row_fg = if is_dir then dir_fg else if is_cursor or is_selected then fg else muted
         let marker = if is_cursor then "▸" else if is_selected then "│" else " "
         let marker_fg = if is_cursor or is_selected then accent else muted
-        let safe_path = sanitize_single_line(f.path)
-        let label = fit(safe_path, name_cols, .Left)
-        v.indexed(idx) \(mut v) ->
+        let safe_label = sanitize_single_line(s.tree.label[node_idx])
+        let n_add = s.tree.added[node_idx]
+        let n_del = s.tree.deleted[node_idx]
+        let show_stats = w_u64 >= 26 and (n_add > 0 or n_del > 0)
+        -- Reserve padding (2) + marker/sp (2) + indent + badge/chevron (2) + stats.
+        let fixed_chrome = 6 + indent_n
+        let label_cols : u64 = if w_u64 > fixed_chrome + 4 then w_u64 - fixed_chrome else 4
+        v.indexed(vrow) \(mut v) ->
           v.row_keyed(
-            "file",
+            "tree_row",
             width = .Fill,
             height = .fixed(1),
             background = row_bg,
             hover_background = sel_bg,
             padding = Insets.x(1),
+            gap = 1,
           ) \(mut v) ->
             v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = row_fg, background = row_bg }) \(mut v) ->
-              v.span("${marker} ", Style { foreground = marker_fg, bold = is_cursor })
-              v.span("${f.status.badge()} ", Style { foreground = badge_fg, bold = true })
-              v.span(label, Style { foreground = row_fg, bold = is_cursor or is_selected })
-          v.on_click(.Act { action = .SelectFile { idx } })
-        idx += 1
+              v.span("${marker} ${indent}", Style { foreground = marker_fg, bold = is_cursor })
+              if is_dir then
+                let chev = if s.tree.collapsed[node_idx] then "▸ " else "▾ "
+                v.span(chev, Style { foreground = dir_fg, bold = true })
+                v.span(fit(safe_label, label_cols, .Right), Style { foreground = dir_fg, bold = is_cursor })
+              else
+                let st = s.tree.status[node_idx]
+                let badge_fg = rgba_to_tui(status_color(st, th))
+                v.span("${st.badge()} ", Style { foreground = badge_fg, bold = true })
+                v.span(fit(safe_label, label_cols, .Left), Style { foreground = row_fg, bold = is_cursor or is_selected })
+            if show_stats then
+              v.rich(TextOptions { foreground = muted, background = row_bg }) \(mut v) ->
+                if n_add > 0 then
+                  v.span("+${n_add}", Style { foreground = add_fg })
+                if n_add > 0 and n_del > 0 then
+                  v.span(" ", Style { foreground = muted })
+                if n_del > 0 then
+                  v.span("-${n_del}", Style { foreground = del_fg })
+          if is_dir then
+            v.on_click(.Act { action = .ToggleTreeNode { node_idx } })
+          else
+            case s.tree.file_idx[node_idx] of
+              .Some(fidx) -> v.on_click(.Act { action = .SelectFile { idx = fidx } })
+              .None       -> ()
+        vrow += 1
 
 def draw_sticky_bar(s : AppState, th : Theme, narrow_fallback : bool, mut v : View UiMsg) =
   let sticky_bg = rgba_to_tui(th.sticky_bg)
@@ -196,6 +234,7 @@ def draw_sticky_bar(s : AppState, th : Theme, narrow_fallback : bool, mut v : Vi
   let accent = rgba_to_tui(th.accent)
   let hunk_fg = rgba_to_tui(th.hunk_fg)
   let warn = rgba_to_tui(th.status_modified)
+  let match_fg = rgba_to_tui(th.search_active_bg)
   v.row_keyed(
     "sticky_hunk",
     width = .Fill,
@@ -218,6 +257,15 @@ def draw_sticky_bar(s : AppState, th : Theme, narrow_fallback : bool, mut v : Vi
           v.span(safe_hdr, Style { foreground = hunk_fg })
         .None -> ()
     v.rich(TextOptions { foreground = muted, background = sticky_bg }) \(mut v) ->
+      if not s.search_query.is_empty() then
+        let total_m = s.search_matches.len()
+        if total_m == 0 then
+          v.span("[0 matches] ", Style { foreground = warn, bold = true })
+        else
+          let cur_m = case s.active_match of
+            .Some(mi) -> mi + 1
+            .None     -> 1
+          v.span("[match ${cur_m}/${total_m}] ", Style { foreground = match_fg, bold = true })
       if narrow_fallback then
         v.span("[narrow→unified]", Style { foreground = warn })
       else
@@ -265,6 +313,207 @@ def draw_diff_pane(s : AppState, th : Theme, mut vl : VList, diff_pane_w : u64, 
             else
               s.scroll_y
             draw_unified_diff(s, diff, th, mut vl, diff_pane_w, vp_rows, num_w, start_row, mut v)
+
+def draw_overlay(s : AppState, th : Theme, term_cols, term_rows : u64, mut v : View UiMsg) =
+  case s.overlay of
+    .None           -> ()
+    .FilePicker     -> draw_file_picker(s, th, term_cols, term_rows, mut v)
+    .CommandPalette -> draw_command_palette(s, th, term_cols, term_rows, mut v)
+    .Search         -> draw_search_bar(s, th, term_cols, term_rows, mut v)
+
+def min_u64(a, b : u64) -> u64 =
+  if a < b then a else b
+
+def draw_file_picker(s : AppState, th : Theme, term_cols, term_rows : u64, mut v : View UiMsg) =
+  if term_cols < 12 or term_rows < 7 then return
+  let ov_bg = rgba_to_tui(th.overlay_bg)
+  let ov_border = rgba_to_tui(th.overlay_border)
+  let sel_bg = rgba_to_tui(th.selection_bg)
+  let fg = rgba_to_tui(th.fg)
+  let muted = rgba_to_tui(th.fg_muted)
+  let accent = rgba_to_tui(th.accent)
+  let add_fg = rgba_to_tui(th.status_added)
+  let del_fg = rgba_to_tui(th.status_deleted)
+  let modal_w = min_u64(74, if term_cols > 4 then term_cols - 4 else term_cols)
+  let max_list = if term_rows > 8 then min_u64(12, term_rows - 7) else 1
+  let hit_n = s.picker_hits.len()
+  let list_rows = if hit_n == 0 then 1 else min_u64(hit_n, max_list)
+  let modal_h = min_u64(list_rows + 5, if term_rows > 2 then term_rows - 2 else term_rows)
+  let safe_q = sanitize_single_line(s.overlay_query)
+  let path_cols : u64 = if modal_w > 18 then modal_w - 16 else 8
+  v.overlay(
+    "file_picker",
+    Overlay {
+      width = .fixed(modal_w.to_u16()),
+      height = .fixed(modal_h.to_u16()),
+      background = ov_bg,
+      border = Border.Rounded,
+      border_color = ov_border,
+      padding = Insets.x(1),
+      anchor = Anchor.Center,
+      backdrop = true,
+      trap_focus = false,
+    },
+  ) \(mut v) ->
+    v.row(width = .Fill, height = .fixed(1)) \(mut v) ->
+      v.text("Go to File", foreground = accent, bold = true)
+      v.spacer(.Fill, .fixed(1))
+      v.text("${hit_n}/${s.session.files.len()}", foreground = muted)
+    v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = fg, background = ov_bg }) \(mut v) ->
+      v.span("> ", Style { foreground = accent, bold = true })
+      v.span(safe_q, Style { foreground = fg })
+      v.span("▏", Style { foreground = accent, bold = true })
+    v.divider(foreground = ov_border, border = .Single)
+    if hit_n == 0 then
+      v.text("No matching files", width = .Fill, height = .fixed(1), foreground = muted, italic = true)
+    else
+      let (win_start, win_end) = sidebar_window(hit_n, s.overlay_cursor, list_rows)
+      let i = win_start
+      while i < win_end
+        let fidx = s.picker_hits[i].idx
+        if fidx < s.session.files.len() then
+          let f = s.session.files[fidx].clone()
+          let is_cur = i == s.overlay_cursor
+          let rbg = if is_cur then sel_bg else ov_bg
+          let rfg = if is_cur then fg else muted
+          let badge_fg = rgba_to_tui(status_color(f.status, th))
+          let safe_path = sanitize_single_line(f.path)
+          v.indexed(i) \(mut v) ->
+            v.row_keyed(
+              "pick_file",
+              width = .Fill,
+              height = .fixed(1),
+              background = rbg,
+              hover_background = sel_bg,
+              gap = 1,
+            ) \(mut v) ->
+              v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = rfg, background = rbg }) \(mut v) ->
+                let mark = if is_cur then "▸ " else "  "
+                v.span(mark, Style { foreground = accent, bold = is_cur })
+                v.span("${f.status.badge()} ", Style { foreground = badge_fg, bold = true })
+                v.span(fit(safe_path, path_cols, .Left), Style { foreground = rfg, bold = is_cur })
+              if f.added > 0 or f.deleted > 0 then
+                v.rich(TextOptions { foreground = muted, background = rbg }) \(mut v) ->
+                  if f.added > 0 then v.span("+${f.added}", Style { foreground = add_fg })
+                  if f.added > 0 and f.deleted > 0 then v.span(" ", Style { foreground = muted })
+                  if f.deleted > 0 then v.span("-${f.deleted}", Style { foreground = del_fg })
+            v.on_click(.PickOverlay { action = .SelectFile { idx = fidx } })
+        i += 1
+  v.on_backdrop_click(.Act { action = .CloseOverlay })
+
+def draw_command_palette(s : AppState, th : Theme, term_cols, term_rows : u64, mut v : View UiMsg) =
+  if term_cols < 12 or term_rows < 7 then return
+  let ov_bg = rgba_to_tui(th.overlay_bg)
+  let ov_border = rgba_to_tui(th.overlay_border)
+  let sel_bg = rgba_to_tui(th.selection_bg)
+  let fg = rgba_to_tui(th.fg)
+  let muted = rgba_to_tui(th.fg_muted)
+  let accent = rgba_to_tui(th.accent)
+  let modal_w = min_u64(72, if term_cols > 4 then term_cols - 4 else term_cols)
+  let max_list = if term_rows > 8 then min_u64(12, term_rows - 7) else 1
+  let hit_n = s.picker_hits.len()
+  let list_rows = if hit_n == 0 then 1 else min_u64(hit_n, max_list)
+  let modal_h = min_u64(list_rows + 5, if term_rows > 2 then term_rows - 2 else term_rows)
+  let safe_q = sanitize_single_line(s.overlay_query)
+  v.overlay(
+    "command_palette",
+    Overlay {
+      width = .fixed(modal_w.to_u16()),
+      height = .fixed(modal_h.to_u16()),
+      background = ov_bg,
+      border = Border.Rounded,
+      border_color = ov_border,
+      padding = Insets.x(1),
+      anchor = Anchor.Center,
+      backdrop = true,
+      trap_focus = false,
+    },
+  ) \(mut v) ->
+    v.row(width = .Fill, height = .fixed(1)) \(mut v) ->
+      v.text("Command Palette", foreground = accent, bold = true)
+      v.spacer(.Fill, .fixed(1))
+      v.text("${hit_n} commands", foreground = muted)
+    v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = fg, background = ov_bg }) \(mut v) ->
+      v.span(": ", Style { foreground = accent, bold = true })
+      v.span(safe_q, Style { foreground = fg })
+      v.span("▏", Style { foreground = accent, bold = true })
+    v.divider(foreground = ov_border, border = .Single)
+    if hit_n == 0 then
+      v.text("No matching commands", width = .Fill, height = .fixed(1), foreground = muted, italic = true)
+    else
+      let (win_start, win_end) = sidebar_window(hit_n, s.overlay_cursor, list_rows)
+      let i = win_start
+      while i < win_end
+        let cidx = s.picker_hits[i].idx
+        if cidx < s.commands.len() then
+          let cmd = s.commands[cidx].clone()
+          let is_cur = i == s.overlay_cursor
+          let rbg = if is_cur then sel_bg else ov_bg
+          let rfg = if is_cur then fg else muted
+          v.indexed(i) \(mut v) ->
+            v.row_keyed(
+              "pick_cmd",
+              width = .Fill,
+              height = .fixed(1),
+              background = rbg,
+              hover_background = sel_bg,
+              gap = 1,
+            ) \(mut v) ->
+              v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = rfg, background = rbg }) \(mut v) ->
+                let mark = if is_cur then "▸ " else "  "
+                v.span(mark, Style { foreground = accent, bold = is_cur })
+                v.span(cmd.title, Style { foreground = rfg, bold = is_cur })
+                v.span("  ${cmd.category}", Style { foreground = muted, dim = true })
+              if cmd.shortcut.len() > 0 then
+                v.text(cmd.shortcut, foreground = accent, bold = is_cur)
+            v.on_click(.PickOverlay { action = .RunCommand { id = cmd.id } })
+        i += 1
+  v.on_backdrop_click(.Act { action = .CloseOverlay })
+
+def draw_search_bar(s : AppState, th : Theme, term_cols, term_rows : u64, mut v : View UiMsg) =
+  if term_cols < 12 or term_rows < 5 then return
+  let ov_bg = rgba_to_tui(th.overlay_bg)
+  let ov_border = rgba_to_tui(th.overlay_border)
+  let fg = rgba_to_tui(th.fg)
+  let muted = rgba_to_tui(th.fg_muted)
+  let accent = rgba_to_tui(th.accent)
+  let warn = rgba_to_tui(th.status_modified)
+  let match_fg = rgba_to_tui(th.search_active_bg)
+  let bar_w = min_u64(68, if term_cols > 2 then term_cols - 2 else term_cols)
+  let off_y = (term_rows - 4).to_i16()
+  let safe_q = sanitize_single_line(s.overlay_query)
+  v.overlay(
+    "search_bar",
+    Overlay {
+      width = .fixed(bar_w.to_u16()),
+      height = .fixed(3u16),
+      offset_x = 1i16,
+      offset_y = off_y,
+      background = ov_bg,
+      border = Border.Rounded,
+      border_color = ov_border,
+      padding = Insets.x(1),
+      anchor = Anchor.Absolute,
+      backdrop = false,
+      trap_focus = false,
+    },
+  ) \(mut v) ->
+    v.row(width = .Fill, height = .fixed(1), gap = 1) \(mut v) ->
+      v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = fg, background = ov_bg }) \(mut v) ->
+        v.span("/ ", Style { foreground = accent, bold = true })
+        v.span(safe_q, Style { foreground = fg })
+        v.span("▏", Style { foreground = accent, bold = true })
+      if not s.overlay_query.is_empty() then
+        let total_m = s.search_matches.len()
+        if total_m == 0 then
+          v.text("[no matches]", foreground = warn, bold = true)
+        else
+          let cur_m = case s.active_match of
+            .Some(mi) -> mi + 1
+            .None     -> 1
+          v.text("[${cur_m}/${total_m} matches]", foreground = match_fg, bold = true)
+      else
+        v.text("Enter keep · Esc cancel", foreground = muted)
 
 def split_scroll_to_unified(d : LoadedFileDiff, split_y : u64) -> u64 =
   if split_y >= d.split_rows.len() then
@@ -361,9 +610,20 @@ def draw_unified_diff(
         (vr.offset_y - vr.first_y).to_u64()
       else
         0
-      emitted += draw_unified_wrapped_row(row, th, num_w, code_cols, skip_sub, vp_rows - emitted, mut v)
+      emitted += draw_unified_wrapped_row(
+        row,
+        idx,
+        s.search_matches,
+        s.active_match,
+        th,
+        num_w,
+        code_cols,
+        skip_sub,
+        vp_rows - emitted,
+        mut v,
+      )
     else
-      draw_unified_row(row, diff, th, num_w, s.scroll_x, mut v)
+      draw_unified_row(row, idx, diff, s.search_matches, s.active_match, th, num_w, s.scroll_x, mut v)
       emitted += 1
     idx += 1
 
@@ -391,7 +651,17 @@ def draw_split_diff(
     case diff.split_rows[si] of
       .Full { row_idx } ->
         if row_idx < diff.rows.len() then
-          draw_unified_row(diff.rows[row_idx], diff, th, num_w, 0, mut v)
+          draw_unified_row(
+            diff.rows[row_idx],
+            row_idx,
+            diff,
+            s.search_matches,
+            s.active_match,
+            th,
+            num_w,
+            0,
+            mut v,
+          )
           emitted += 1
       .Pair { left, right } ->
         if s.wrap_lines then
@@ -403,6 +673,8 @@ def draw_split_diff(
             diff,
             left,
             right,
+            s.search_matches,
+            s.active_match,
             th,
             left_w,
             right_w,
@@ -414,7 +686,19 @@ def draw_split_diff(
             mut v,
           )
         else
-          draw_split_pair(diff, left, right, th, left_w, right_w, num_w, s.scroll_x, mut v)
+          draw_split_pair(
+            diff,
+            left,
+            right,
+            s.search_matches,
+            s.active_match,
+            th,
+            left_w,
+            right_w,
+            num_w,
+            s.scroll_x,
+            mut v,
+          )
           emitted += 1
     si += 1
 
@@ -453,7 +737,17 @@ def gap_expand_prompt(diff : LoadedFileDiff, gap_idx : Option u64) -> Option (u6
       else
         .None
 
-def draw_unified_row(row : DiffRow, diff : LoadedFileDiff, th : Theme, num_w, scroll_x : u64, mut v : View UiMsg) =
+def draw_unified_row(
+  row : DiffRow,
+  row_idx : u64,
+  diff : LoadedFileDiff,
+  matches : Vec SearchMatch,
+  active_match : Option u64,
+  th : Theme,
+  num_w,
+  scroll_x : u64,
+  mut v : View UiMsg,
+) =
   let (row_bg, default_fg, gutter_fg) = row_colors(row, th)
   let old_col = fmt_line_num(row.old_line, num_w)
   let new_col = fmt_line_num(row.new_line, num_w)
@@ -464,7 +758,7 @@ def draw_unified_row(row : DiffRow, diff : LoadedFileDiff, th : Theme, num_w, sc
       .HunkHeader ->
         let pad = repeat_spaces(num_w * 2 + 1)
         v.span(" ${pad} ⋮ ", Style { foreground = gutter_fg, dim = true })
-        emit_code_line_scrolled(row, default_fg, 0, mut v)
+        emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, 0, mut v)
         case expand_info of
           .Some((_, prompt)) ->
             v.span("  ", Style { foreground = gutter_fg })
@@ -473,25 +767,28 @@ def draw_unified_row(row : DiffRow, diff : LoadedFileDiff, th : Theme, num_w, sc
       .Notice ->
         let pad = repeat_spaces(num_w * 2 + 1)
         v.span(" ${pad}   ", Style { foreground = gutter_fg, dim = true })
-        emit_code_line_scrolled(row, default_fg, 0, mut v)
+        emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, 0, mut v)
       .Added ->
         v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
         v.span("+ ", Style { foreground = gutter_fg, bold = true })
-        emit_code_line_scrolled(row, default_fg, scroll_x, mut v)
+        emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
       .Deleted ->
         v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
         v.span("- ", Style { foreground = gutter_fg, bold = true })
-        emit_code_line_scrolled(row, default_fg, scroll_x, mut v)
+        emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
       .Context ->
         v.span(" ${old_col} ${new_col} ", Style { foreground = gutter_fg, dim = true })
         v.span("  ", Style { foreground = gutter_fg })
-        emit_code_line_scrolled(row, default_fg, scroll_x, mut v)
+        emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
   case expand_info of
     .Some((g, _)) -> v.on_click(.Act { action = .ExpandGap { gap_idx = g } })
     .None         -> ()
 
 def draw_unified_wrapped_row(
   row : DiffRow,
+  row_idx : u64,
+  matches : Vec SearchMatch,
+  active_match : Option u64,
   th : Theme,
   num_w,
   code_cols,
@@ -500,7 +797,7 @@ def draw_unified_wrapped_row(
   mut v : View UiMsg,
 ) -> u64 =
   let (row_bg, default_fg, gutter_fg) = row_colors(row, th)
-  let (disp_text, disp_spans) = prepare_display_line(row)
+  let (disp_text, disp_spans) = prepare_display_line(row, row_idx, matches, active_match, th)
   let segs = compute_wrap_segments(disp_text, code_cols)
   let old_col = fmt_line_num(row.old_line, num_w)
   let new_col = fmt_line_num(row.new_line, num_w)
@@ -528,6 +825,8 @@ def draw_split_pair(
   diff : LoadedFileDiff,
   left : Option u64,
   right : Option u64,
+  matches : Vec SearchMatch,
+  active_match : Option u64,
   th : Theme,
   left_w,
   right_w : u16,
@@ -538,9 +837,9 @@ def draw_split_pair(
   let div_fg = rgba_to_tui(th.border)
   let bg = rgba_to_tui(th.bg)
   v.row(width = .Fill, height = .fixed(1)) \(mut v) ->
-    draw_split_side(diff, left, true, left_w, num_w, scroll_x, th, mut v)
+    draw_split_side(diff, left, true, left_w, num_w, scroll_x, matches, active_match, th, mut v)
     v.text("│", width = .fixed(1), height = .fixed(1), foreground = div_fg, background = bg)
-    draw_split_side(diff, right, false, right_w, num_w, scroll_x, th, mut v)
+    draw_split_side(diff, right, false, right_w, num_w, scroll_x, matches, active_match, th, mut v)
 
 def draw_split_side(
   diff : LoadedFileDiff,
@@ -549,6 +848,8 @@ def draw_split_side(
   col_w : u16,
   num_w,
   scroll_x : u64,
+  matches : Vec SearchMatch,
+  active_match : Option u64,
   th : Theme,
   mut v : View UiMsg,
 ) =
@@ -574,12 +875,14 @@ def draw_split_side(
         v.rich(TextOptions { width = .fixed(col_w), height = .fixed(1), foreground = default_fg, background = row_bg }) \(mut v) ->
           v.span(" ${num_str} ", Style { foreground = gutter_fg, dim = true })
           v.span(sign, Style { foreground = gutter_fg, bold = (row.kind is .Added) or (row.kind is .Deleted) })
-          emit_code_line_scrolled(row, default_fg, scroll_x, mut v)
+          emit_code_line_scrolled(row, ri, matches, active_match, th, default_fg, scroll_x, mut v)
 
 def draw_split_wrapped_pair(
   diff : LoadedFileDiff,
   left : Option u64,
   right : Option u64,
+  matches : Vec SearchMatch,
+  active_match : Option u64,
   th : Theme,
   left_w,
   right_w : u16,
@@ -592,8 +895,8 @@ def draw_split_wrapped_pair(
 ) -> u64 =
   let div_fg = rgba_to_tui(th.border)
   let bg = rgba_to_tui(th.bg)
-  let (l_text, l_spans, l_segs) = prepare_side_wrapped(diff, left, left_code_cols)
-  let (r_text, r_spans, r_segs) = prepare_side_wrapped(diff, right, right_code_cols)
+  let (l_text, l_spans, l_segs) = prepare_side_wrapped(diff, left, left_code_cols, matches, active_match, th)
+  let (r_text, r_spans, r_segs) = prepare_side_wrapped(diff, right, right_code_cols, matches, active_match, th)
   let total_sub = if l_segs.len() >= r_segs.len() then l_segs.len() else r_segs.len()
   let total_clamped : u64 = if total_sub > 0 then total_sub else 1
   let emitted : u64 = 0
@@ -611,13 +914,16 @@ def prepare_side_wrapped(
   diff : LoadedFileDiff,
   row_opt : Option u64,
   code_cols : u64,
+  matches : Vec SearchMatch,
+  active_match : Option u64,
+  th : Theme,
 ) -> (str, Vec StyledSpan, Vec (u64, u64)) =
   case row_opt of
     .None -> ("", [], [])
     .Some(ri) ->
       if ri >= diff.rows.len() then ("", [], [])
       else
-        let (t, sp) = prepare_display_line(diff.rows[ri])
+        let (t, sp) = prepare_display_line(diff.rows[ri], ri, matches, active_match, th)
         let segs = compute_wrap_segments(t, code_cols)
         (move t, move sp, move segs)
 
@@ -665,15 +971,94 @@ def draw_split_wrapped_cell(
           else
             v.span(" ${cont_pad}   ", Style { foreground = gutter_fg, dim = true })
 
---- Emits code spans for a row with optional horizontal column scroll (`scroll_x`),
---- keeping zero-alloc fast path on clean unwrapped/unscrolled lines.
-def emit_code_line_scrolled(row : DiffRow, default_fg : Color, scroll_x : u64, mut v : View UiMsg) =
+--- Overlays search match backgrounds onto `base_spans` for `row_idx`.
+def overlay_search_spans(
+  base_spans : Vec StyledSpan,
+  text_len : u64,
+  matches : Vec SearchMatch,
+  m_idxs : Vec u64,
+  active_match : Option u64,
+  th : Theme,
+) -> Vec StyledSpan =
+  -- Build a complete sorted cover of `[0, text_len)` from `base_spans` first.
+  let cover : Vec StyledSpan = Vec.with_capacity @StyledSpan(base_spans.len() + m_idxs.len() * 2 + 2)
+  let plain_st = SpanStyle { fg = th.plain }
+  let cur : u64 = 0
+  for sp in base_spans
+    if sp.end <= sp.start or sp.start >= text_len then continue
+    let s0 = if sp.start > cur then sp.start else cur
+    let e0 = if sp.end <= text_len then sp.end else text_len
+    if s0 > cur then
+      cover.push(StyledSpan { start = cur, end = s0, style = plain_st })
+    if e0 > s0 then
+      cover.push(StyledSpan { start = s0, end = e0, style = sp.style })
+      cur = e0
+  if cur < text_len then
+    cover.push(StyledSpan { start = cur, end = text_len, style = plain_st })
+  -- Split `cover` against each sorted search match interval on this row.
+  let out : Vec StyledSpan = Vec.with_capacity @StyledSpan(cover.len() + m_idxs.len() * 2)
+  let mi : u64 = 0
+  for sp in cover
+    let pos = sp.start
+    while mi < m_idxs.len() and matches[m_idxs[mi]].end <= pos
+      mi += 1
+    let k = mi
+    while k < m_idxs.len() and pos < sp.end
+      let midx = m_idxs[k]
+      let m = matches[midx]
+      if m.start >= sp.end then break
+      let ms = if m.start > pos then m.start else pos
+      let me = if m.end < sp.end then m.end else sp.end
+      if ms > pos then
+        out.push(StyledSpan { start = pos, end = ms, style = sp.style })
+      if me > ms then
+        let is_active = active_match == .Some(midx)
+        let mst = if is_active then
+          SpanStyle {
+            fg = th.search_active_fg,
+            bg = th.search_active_bg,
+            bold = true,
+            dim = false,
+            italic = sp.style.italic,
+          }
+        else
+          SpanStyle {
+            fg = sp.style.fg,
+            bg = th.search_match_bg,
+            bold = sp.style.bold,
+            dim = sp.style.dim,
+            italic = sp.style.italic,
+          }
+        out.push(StyledSpan { start = ms, end = me, style = mst })
+        pos = me
+      if m.end <= sp.end then k += 1 else break
+    if pos < sp.end then
+      out.push(StyledSpan { start = pos, end = sp.end, style = sp.style })
+  out
+
+--- Emits code spans for a row with optional search highlights and horizontal column scroll (`scroll_x`),
+--- keeping zero-alloc fast path on clean, non-matching lines.
+def emit_code_line_scrolled(
+  row : DiffRow,
+  row_idx : u64,
+  matches : Vec SearchMatch,
+  active_match : Option u64,
+  th : Theme,
+  default_fg : Color,
+  scroll_x : u64,
+  mut v : View UiMsg,
+) =
   let text = row.text
   if text.is_empty() then return
-  -- Zero-alloc fast path when clean (no tabs or hazards) and unscrolled.
+  let m_idxs = if matches.is_empty() then [] else row_matches(matches, row_idx)
+  -- Zero-alloc fast path when clean (no tabs or hazards) and no search matches on this row.
   if not has_term_hazard(text) then
     let (vis_start, lead_pad) = col_skip_byte(text, scroll_x)
-    emit_spans_range(text, row.spans, vis_start, text.len(), lead_pad, default_fg, mut v)
+    if m_idxs.is_empty() then
+      emit_spans_range(text, row.spans, vis_start, text.len(), lead_pad, default_fg, mut v)
+    else
+      let overlaid = overlay_search_spans(row.spans, text.len(), matches, m_idxs, active_match, th)
+      emit_spans_range(text, overlaid, vis_start, text.len(), lead_pad, default_fg, mut v)
     return
   -- Whole-line sanitization for untrusted terminal hazards (CSI/OSC/BiDi/C0/C1/invalid UTF-8).
   if has_non_tab_hazard(text) then
@@ -688,20 +1073,35 @@ def emit_code_line_scrolled(row : DiffRow, default_fg : Color, scroll_x : u64, m
       let tail = safe[vis_start..safe.len()]
       v.span(tail, fallback_style)
     return
-  -- Clean text with tabs only: expand tabs to 4 spaces while preserving syntax + intraline spans.
-  let (expanded, mapped_spans) = expand_tabs_with_spans(text, row.spans)
+  -- Clean text with tabs only: overlay search matches first, then remap spans across tab expansion.
+  let eff_spans = if m_idxs.is_empty() then
+    row.spans.clone()
+  else
+    overlay_search_spans(row.spans, text.len(), matches, m_idxs, active_match, th)
+  let (expanded, mapped_spans) = expand_tabs_with_spans(text, eff_spans)
   let (vis_start, lead_pad) = col_skip_byte(expanded, scroll_x)
   emit_spans_range(expanded, mapped_spans, vis_start, expanded.len(), lead_pad, default_fg, mut v)
 
---- Prepares a hazard-free, tab-expanded `(text, spans)` pair for wrapped rendering.
-def prepare_display_line(row : DiffRow) -> (str, Vec StyledSpan) =
+--- Prepares a hazard-free, tab-expanded `(text, spans)` pair (with search overlays) for wrapped rendering.
+def prepare_display_line(
+  row : DiffRow,
+  row_idx : u64,
+  matches : Vec SearchMatch,
+  active_match : Option u64,
+  th : Theme,
+) -> (str, Vec StyledSpan) =
   let text = row.text
   if text.is_empty() then return ("", [])
-  if not has_term_hazard(text) then
-    return (text.clone(), row.spans.clone())
   if has_non_tab_hazard(text) then
     return (sanitize_code_line(text), [])
-  expand_tabs_with_spans(text, row.spans)
+  let m_idxs = if matches.is_empty() then [] else row_matches(matches, row_idx)
+  let eff_spans = if m_idxs.is_empty() then
+    row.spans.clone()
+  else
+    overlay_search_spans(row.spans, text.len(), matches, m_idxs, active_match, th)
+  if not has_term_hazard(text) then
+    return (text.clone(), move eff_spans)
+  expand_tabs_with_spans(text, eff_spans)
 
 --- Expands ASCII tabs to 4 spaces and remaps `StyledSpan` byte offsets cleanly.
 def expand_tabs_with_spans(text : str, spans : Vec StyledSpan) -> (str, Vec StyledSpan) =
@@ -789,7 +1189,7 @@ pub def wrapped_line_count(raw_text : str, max_cols : u64) -> u64 =
     pos = br.next
   if count > 0 then count else 1
 
---- Emits syntax + intraline styled spans clipped to byte range `[range_start, range_end)`.
+--- Emits syntax + intraline + search styled spans clipped to byte range `[range_start, range_end)`.
 def emit_spans_range(
   text : str,
   spans : Vec StyledSpan,
@@ -854,10 +1254,14 @@ def draw_footer(s : AppState, th : Theme, chord : KeyBuffer, mut v : View UiMsg)
     gap = 1,
   ) \(mut v) ->
     v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = muted, background = footer_bg }) \(mut v) ->
-      v.span("j/k", key_st)
-      v.span(" scroll  ", lbl_st)
-      v.span("h/l", key_st)
-      v.span(" pan  ", lbl_st)
+      v.span("Ctrl+P", key_st)
+      v.span(" files  ", lbl_st)
+      v.span("Space", key_st)
+      v.span(" cmds  ", lbl_st)
+      v.span("/", key_st)
+      v.span(" search  ", lbl_st)
+      v.span("y", key_st)
+      v.span(" copy  ", lbl_st)
       v.span("s", key_st)
       v.span(" split  ", lbl_st)
       v.span("w", key_st)
@@ -866,14 +1270,6 @@ def draw_footer(s : AppState, th : Theme, chord : KeyBuffer, mut v : View UiMsg)
       v.span(" expand  ", lbl_st)
       v.span("]c/[c", key_st)
       v.span(" hunk  ", lbl_st)
-      v.span("]f/[f", key_st)
-      v.span(" file  ", lbl_st)
-      v.span("Tab", key_st)
-      v.span(" pane  ", lbl_st)
-      v.span("b", key_st)
-      v.span(" files  ", lbl_st)
-      v.span("r", key_st)
-      v.span(" reload  ", lbl_st)
       v.span("q", key_st)
       v.span(" quit", lbl_st)
     if s.status_msg.len() > 0 then

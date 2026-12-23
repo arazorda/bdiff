@@ -4,10 +4,11 @@ namespace pdiff_tui.draw
 /// Minimum diff pane width (in cells) required to render side-by-side split view.
 pub const SPLIT_MIN_COLS: u64 = 80
 
-/// Message emitted by interactive TUI widgets (sidebar clicks, context gap expanders).
+/// Message emitted by interactive TUI widgets (sidebar tree, gap expanders, modal pickers).
 @derive(Copy, Eq, Show)
 pub enum UiMsg {
     Act { action: pdiff_core.state.Action }
+    PickOverlay { action: pdiff_core.state.Action }
 }
 
 /// Converts packed `0xRRGGBBAA` (`0` = inherit/unset) to `tui.Color`.
@@ -27,7 +28,7 @@ pub fn sync_vlist(mut vl: tui.VList, row_count: u64) {
     }
 }
 
-/// Renders the full `pdiff` v0.02 interface using a retained `tui.VList` for virtualized scrolling.
+/// Renders the full `pdiff` v0.03 interface using a retained `tui.VList` for virtualized scrolling.
 pub fn draw_with_vlist(mut s: pdiff_core.state.AppState, mut vl: tui.VList, chord: pdiff_tui.keys.KeyBuffer, mut v: tui.View<UiMsg>) {
     let term_cols = v.width().to_u64()
     let term_rows = v.height().to_u64()
@@ -55,6 +56,7 @@ pub fn draw_with_vlist(mut s: pdiff_core.state.AppState, mut vl: tui.VList, chor
             draw_diff_pane(s, th, mut vl, diff_pane_w, vp_rows, mut v)
         }
         draw_footer(s, th, chord, mut v)
+        draw_overlay(s, th, term_cols, term_rows, mut v)
     }
 }
 
@@ -69,7 +71,7 @@ priv fn draw_header(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme
     v.row_keyed("header", width: .Fill, height: .fixed(1), background: header_bg, padding: tui.Insets.x(1), gap: 1) { mut v =>
         v.rich(tui.TextOptions { foreground: fg, background: header_bg }, { mut v =>
             v.span("pdiff", tui.Style { foreground: accent, bold: true })
-            v.span(" v0.02", tui.Style { foreground: muted })
+            v.span(" v0.03", tui.Style { foreground: muted })
         })
         if term_cols >= 60 && s.session.title.len() > 0 {
             let safe_title = sanitize_single_line(s.session.title)
@@ -111,52 +113,92 @@ priv fn draw_sidebar(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Them
     let fg = rgba_to_tui(th.fg)
     let muted = rgba_to_tui(th.fg_muted)
     let accent = rgba_to_tui(th.accent)
-    let n = s.session.files.len()
+    let dir_fg = rgba_to_tui(th.tree_dir_fg)
+    let add_fg = rgba_to_tui(th.status_added)
+    let del_fg = rgba_to_tui(th.status_deleted)
+    let file_n = s.session.files.len()
+    let vis_n = s.tree.visible_len()
     let list_rows: u64 = if vp_rows > 0 { vp_rows } else { 1 }
-    let (win_start, win_end) = sidebar_window(n, s.sidebar_cursor, list_rows)
+    let (win_start, win_end) = sidebar_window(vis_n, s.tree_cursor, list_rows)
     let w_u64 = width.to_u64()
-    let name_cols: u64 = if w_u64 > 7 { w_u64 - 6 } else { 4 }
     v.col_keyed("sidebar", width: .fixed(width), height: .Fill, background: surface, clip: true) { mut v =>
         let title_fg = if s.focus == .Sidebar { accent } else { muted }
         v.row_keyed("sidebar_hdr", width: .Fill, height: .fixed(1), background: surface_alt, padding: tui.Insets.x(1)) { mut v =>
-            v.text("FILES (${n})", foreground: title_fg, bold: true)
+            v.text("FILES (${file_n})", foreground: title_fg, bold: true)
             v.spacer(.Fill, .fixed(1))
-            if w_u64 >= 26 && n > 0 {
+            if w_u64 >= 26 && file_n > 0 {
                 v.rich(tui.TextOptions { foreground: muted, background: surface_alt }, { mut v =>
-                    v.span("+${s.session.total_added()}", tui.Style { foreground: rgba_to_tui(th.status_added) })
+                    v.span("+${s.session.total_added()}", tui.Style { foreground: add_fg })
                     v.span(" ", tui.Style { foreground: muted })
-                    v.span("-${s.session.total_deleted()}", tui.Style { foreground: rgba_to_tui(th.status_deleted) })
+                    v.span("-${s.session.total_deleted()}", tui.Style { foreground: del_fg })
                 })
             }
         }
-        if n == 0 {
+        if vis_n == 0 {
             v.row_keyed("sidebar_empty", width: .Fill, height: .fixed(1), padding: tui.Insets.x(1)) { mut v =>
                 v.text("No changed files", foreground: muted, italic: true)
             }
         } else {
-            let idx = win_start
-            while idx < win_end {
-                let f = s.session.files[idx].clone()
-                let is_cursor = idx == s.sidebar_cursor && s.focus == .Sidebar
-                let is_selected = idx == s.selected_file
+            let vrow = win_start
+            while vrow < win_end {
+                let node_idx = s.tree.visible[vrow]
+                let is_dir = s.tree.is_dir[node_idx]
+                let depth = s.tree.depth[node_idx].to_u64()
+                let raw_indent = depth * 2
+                let max_indent: u64 = if w_u64 > 14 { w_u64 - 14 } else { 0 }
+                let indent_n = if raw_indent > max_indent { max_indent } else { raw_indent }
+                let indent = repeat_spaces(indent_n)
+                let is_cursor = vrow == s.tree_cursor && s.focus == .Sidebar
+                let is_selected = !is_dir && s.tree.file_idx[node_idx] == .Some(s.selected_file)
                 let row_bg = if is_cursor { sel_bg } else if is_selected { surface_alt } else { surface }
-                let row_fg = if is_cursor || is_selected { fg } else { muted }
-                let badge_fg = rgba_to_tui(pdiff_core.highlight.status_color(f.status, th))
+                let row_fg = if is_dir { dir_fg } else if is_cursor || is_selected { fg } else { muted }
                 let marker = if is_cursor { "▸" } else if is_selected { "│" } else { " " }
                 let marker_fg = if is_cursor || is_selected { accent } else { muted }
-                let safe_path = sanitize_single_line(f.path)
-                let label = ui.tokens.fit(safe_path, name_cols, .Left)
-                v.indexed(idx, { mut v =>
-                    v.row_keyed("file", width: .Fill, height: .fixed(1), background: row_bg, hover_background: sel_bg, padding: tui.Insets.x(1)) { mut v =>
+                let safe_label = sanitize_single_line(s.tree.label[node_idx])
+                let n_add = s.tree.added[node_idx]
+                let n_del = s.tree.deleted[node_idx]
+                let show_stats = w_u64 >= 26 && (n_add > 0 || n_del > 0)
+                let fixed_chrome = 6 + indent_n
+                let label_cols: u64 = if w_u64 > fixed_chrome + 4 { w_u64 - fixed_chrome } else { 4 }
+                v.indexed(vrow, { mut v =>
+                    v.row_keyed("tree_row", width: .Fill, height: .fixed(1), background: row_bg, hover_background: sel_bg, padding: tui.Insets.x(1), gap: 1) { mut v =>
                         v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: row_fg, background: row_bg }, { mut v =>
-                            v.span("${marker} ", tui.Style { foreground: marker_fg, bold: is_cursor })
-                            v.span("${f.status.badge()} ", tui.Style { foreground: badge_fg, bold: true })
-                            v.span(label, tui.Style { foreground: row_fg, bold: is_cursor || is_selected })
+                            v.span("${marker} ${indent}", tui.Style { foreground: marker_fg, bold: is_cursor })
+                            if is_dir {
+                                let chev = if s.tree.collapsed[node_idx] { "▸ " } else { "▾ " }
+                                v.span(chev, tui.Style { foreground: dir_fg, bold: true })
+                                v.span(ui.tokens.fit(safe_label, label_cols, .Right), tui.Style { foreground: dir_fg, bold: is_cursor })
+                            } else {
+                                let st = s.tree.status[node_idx]
+                                let badge_fg = rgba_to_tui(pdiff_core.highlight.status_color(st, th))
+                                v.span("${st.badge()} ", tui.Style { foreground: badge_fg, bold: true })
+                                v.span(ui.tokens.fit(safe_label, label_cols, .Left), tui.Style { foreground: row_fg, bold: is_cursor || is_selected })
+                            }
                         })
+                        if show_stats {
+                            v.rich(tui.TextOptions { foreground: muted, background: row_bg }, { mut v =>
+                                if n_add > 0 {
+                                    v.span("+${n_add}", tui.Style { foreground: add_fg })
+                                }
+                                if n_add > 0 && n_del > 0 {
+                                    v.span(" ", tui.Style { foreground: muted })
+                                }
+                                if n_del > 0 {
+                                    v.span("-${n_del}", tui.Style { foreground: del_fg })
+                                }
+                            })
+                        }
                     }
-                    v.on_click(.Act { action: .SelectFile { idx } })
+                    if is_dir {
+                        v.on_click(.Act { action: .ToggleTreeNode { node_idx } })
+                    } else {
+                        match s.tree.file_idx[node_idx] {
+                            .Some(fidx) => v.on_click(.Act { action: .SelectFile { idx: fidx } }),
+                            .None => (),
+                        }
+                    }
                 })
-                idx += 1
+                vrow += 1
             }
         }
     }
@@ -169,6 +211,7 @@ priv fn draw_sticky_bar(s: pdiff_core.state.AppState, th: pdiff_core.highlight.T
     let accent = rgba_to_tui(th.accent)
     let hunk_fg = rgba_to_tui(th.hunk_fg)
     let warn = rgba_to_tui(th.status_modified)
+    let match_fg = rgba_to_tui(th.search_active_bg)
     v.row_keyed("sticky_hunk", width: .Fill, height: .fixed(1), background: sticky_bg, padding: tui.Insets.x(1), gap: 1) { mut v =>
         v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: muted, background: sticky_bg }, { mut v =>
             match pdiff_core.state.selected_summary(s) {
@@ -190,6 +233,18 @@ priv fn draw_sticky_bar(s: pdiff_core.state.AppState, th: pdiff_core.highlight.T
             }
         })
         v.rich(tui.TextOptions { foreground: muted, background: sticky_bg }, { mut v =>
+            if !s.search_query.is_empty() {
+                let total_m = s.search_matches.len()
+                if total_m == 0 {
+                    v.span("[0 matches] ", tui.Style { foreground: warn, bold: true })
+                } else {
+                    let cur_m = match s.active_match {
+                        .Some(mi) => mi + 1,
+                        .None => 1,
+                    }
+                    v.span("[match ${cur_m}/${total_m}] ", tui.Style { foreground: match_fg, bold: true })
+                }
+            }
             if narrow_fallback {
                 v.span("[narrow→unified]", tui.Style { foreground: warn })
             } else {
@@ -247,6 +302,185 @@ priv fn draw_diff_pane(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Th
             }
         }
     }
+}
+
+priv fn draw_overlay(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme, term_cols: u64, term_rows: u64, mut v: tui.View<UiMsg>) {
+    match s.overlay {
+        .None => (),
+        .FilePicker => draw_file_picker(s, th, term_cols, term_rows, mut v),
+        .CommandPalette => draw_command_palette(s, th, term_cols, term_rows, mut v),
+        .Search => draw_search_bar(s, th, term_cols, term_rows, mut v),
+    }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn draw_file_picker(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme, term_cols: u64, term_rows: u64, mut v: tui.View<UiMsg>) {
+    if term_cols < 12 || term_rows < 7 { return }
+    let ov_bg = rgba_to_tui(th.overlay_bg)
+    let ov_border = rgba_to_tui(th.overlay_border)
+    let sel_bg = rgba_to_tui(th.selection_bg)
+    let fg = rgba_to_tui(th.fg)
+    let muted = rgba_to_tui(th.fg_muted)
+    let accent = rgba_to_tui(th.accent)
+    let add_fg = rgba_to_tui(th.status_added)
+    let del_fg = rgba_to_tui(th.status_deleted)
+    let modal_w = min_u64(74, if term_cols > 4 { term_cols - 4 } else { term_cols })
+    let max_list = if term_rows > 8 { min_u64(12, term_rows - 7) } else { 1 }
+    let hit_n = s.picker_hits.len()
+    let list_rows = if hit_n == 0 { 1 } else { min_u64(hit_n, max_list) }
+    let modal_h = min_u64(list_rows + 5, if term_rows > 2 { term_rows - 2 } else { term_rows })
+    let safe_q = sanitize_single_line(s.overlay_query)
+    let path_cols: u64 = if modal_w > 18 { modal_w - 16 } else { 8 }
+    v.overlay("file_picker", tui.Overlay { width: .fixed(modal_w.to_u16()), height: .fixed(modal_h.to_u16()), background: ov_bg, border: tui.Border.Rounded, border_color: ov_border, padding: tui.Insets.x(1), anchor: tui.Anchor.Center, backdrop: true, trap_focus: false }, { mut v =>
+        v.row(width: .Fill, height: .fixed(1)) { mut v =>
+            v.text("Go to File", foreground: accent, bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.text("${hit_n}/${s.session.files.len()}", foreground: muted)
+        }
+        v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: fg, background: ov_bg }, { mut v =>
+            v.span("> ", tui.Style { foreground: accent, bold: true })
+            v.span(safe_q, tui.Style { foreground: fg })
+            v.span("▏", tui.Style { foreground: accent, bold: true })
+        })
+        v.divider(foreground: ov_border, border: .Single)
+        if hit_n == 0 {
+            v.text("No matching files", width: .Fill, height: .fixed(1), foreground: muted, italic: true)
+        } else {
+            let (win_start, win_end) = sidebar_window(hit_n, s.overlay_cursor, list_rows)
+            let i = win_start
+            while i < win_end {
+                let fidx = s.picker_hits[i].idx
+                if fidx < s.session.files.len() {
+                    let f = s.session.files[fidx].clone()
+                    let is_cur = i == s.overlay_cursor
+                    let rbg = if is_cur { sel_bg } else { ov_bg }
+                    let rfg = if is_cur { fg } else { muted }
+                    let badge_fg = rgba_to_tui(pdiff_core.highlight.status_color(f.status, th))
+                    let safe_path = sanitize_single_line(f.path)
+                    v.indexed(i, { mut v =>
+                        v.row_keyed("pick_file", width: .Fill, height: .fixed(1), background: rbg, hover_background: sel_bg, gap: 1) { mut v =>
+                            v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: rfg, background: rbg }, { mut v =>
+                                let mark = if is_cur { "▸ " } else { "  " }
+                                v.span(mark, tui.Style { foreground: accent, bold: is_cur })
+                                v.span("${f.status.badge()} ", tui.Style { foreground: badge_fg, bold: true })
+                                v.span(ui.tokens.fit(safe_path, path_cols, .Left), tui.Style { foreground: rfg, bold: is_cur })
+                            })
+                            if f.added > 0 || f.deleted > 0 {
+                                v.rich(tui.TextOptions { foreground: muted, background: rbg }, { mut v =>
+                                    if f.added > 0 { v.span("+${f.added}", tui.Style { foreground: add_fg }) }
+                                    if f.added > 0 && f.deleted > 0 { v.span(" ", tui.Style { foreground: muted }) }
+                                    if f.deleted > 0 { v.span("-${f.deleted}", tui.Style { foreground: del_fg }) }
+                                })
+                            }
+                        }
+                        v.on_click(.PickOverlay { action: .SelectFile { idx: fidx } })
+                    })
+                }
+                i += 1
+            }
+        }
+    })
+    v.on_backdrop_click(.Act { action: .CloseOverlay })
+}
+
+priv fn draw_command_palette(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme, term_cols: u64, term_rows: u64, mut v: tui.View<UiMsg>) {
+    if term_cols < 12 || term_rows < 7 { return }
+    let ov_bg = rgba_to_tui(th.overlay_bg)
+    let ov_border = rgba_to_tui(th.overlay_border)
+    let sel_bg = rgba_to_tui(th.selection_bg)
+    let fg = rgba_to_tui(th.fg)
+    let muted = rgba_to_tui(th.fg_muted)
+    let accent = rgba_to_tui(th.accent)
+    let modal_w = min_u64(72, if term_cols > 4 { term_cols - 4 } else { term_cols })
+    let max_list = if term_rows > 8 { min_u64(12, term_rows - 7) } else { 1 }
+    let hit_n = s.picker_hits.len()
+    let list_rows = if hit_n == 0 { 1 } else { min_u64(hit_n, max_list) }
+    let modal_h = min_u64(list_rows + 5, if term_rows > 2 { term_rows - 2 } else { term_rows })
+    let safe_q = sanitize_single_line(s.overlay_query)
+    v.overlay("command_palette", tui.Overlay { width: .fixed(modal_w.to_u16()), height: .fixed(modal_h.to_u16()), background: ov_bg, border: tui.Border.Rounded, border_color: ov_border, padding: tui.Insets.x(1), anchor: tui.Anchor.Center, backdrop: true, trap_focus: false }, { mut v =>
+        v.row(width: .Fill, height: .fixed(1)) { mut v =>
+            v.text("Command Palette", foreground: accent, bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.text("${hit_n} commands", foreground: muted)
+        }
+        v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: fg, background: ov_bg }, { mut v =>
+            v.span(": ", tui.Style { foreground: accent, bold: true })
+            v.span(safe_q, tui.Style { foreground: fg })
+            v.span("▏", tui.Style { foreground: accent, bold: true })
+        })
+        v.divider(foreground: ov_border, border: .Single)
+        if hit_n == 0 {
+            v.text("No matching commands", width: .Fill, height: .fixed(1), foreground: muted, italic: true)
+        } else {
+            let (win_start, win_end) = sidebar_window(hit_n, s.overlay_cursor, list_rows)
+            let i = win_start
+            while i < win_end {
+                let cidx = s.picker_hits[i].idx
+                if cidx < s.commands.len() {
+                    let cmd = s.commands[cidx].clone()
+                    let is_cur = i == s.overlay_cursor
+                    let rbg = if is_cur { sel_bg } else { ov_bg }
+                    let rfg = if is_cur { fg } else { muted }
+                    v.indexed(i, { mut v =>
+                        v.row_keyed("pick_cmd", width: .Fill, height: .fixed(1), background: rbg, hover_background: sel_bg, gap: 1) { mut v =>
+                            v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: rfg, background: rbg }, { mut v =>
+                                let mark = if is_cur { "▸ " } else { "  " }
+                                v.span(mark, tui.Style { foreground: accent, bold: is_cur })
+                                v.span(cmd.title, tui.Style { foreground: rfg, bold: is_cur })
+                                v.span("  ${cmd.category}", tui.Style { foreground: muted, dim: true })
+                            })
+                            if cmd.shortcut.len() > 0 {
+                                v.text(cmd.shortcut, foreground: accent, bold: is_cur)
+                            }
+                        }
+                        v.on_click(.PickOverlay { action: .RunCommand { id: cmd.id } })
+                    })
+                }
+                i += 1
+            }
+        }
+    })
+    v.on_backdrop_click(.Act { action: .CloseOverlay })
+}
+
+priv fn draw_search_bar(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme, term_cols: u64, term_rows: u64, mut v: tui.View<UiMsg>) {
+    if term_cols < 12 || term_rows < 5 { return }
+    let ov_bg = rgba_to_tui(th.overlay_bg)
+    let ov_border = rgba_to_tui(th.overlay_border)
+    let fg = rgba_to_tui(th.fg)
+    let muted = rgba_to_tui(th.fg_muted)
+    let accent = rgba_to_tui(th.accent)
+    let warn = rgba_to_tui(th.status_modified)
+    let match_fg = rgba_to_tui(th.search_active_bg)
+    let bar_w = min_u64(68, if term_cols > 2 { term_cols - 2 } else { term_cols })
+    let off_y = (term_rows - 4).to_i16()
+    let safe_q = sanitize_single_line(s.overlay_query)
+    v.overlay("search_bar", tui.Overlay { width: .fixed(bar_w.to_u16()), height: .fixed(3u16), offset_x: 1i16, offset_y: off_y, background: ov_bg, border: tui.Border.Rounded, border_color: ov_border, padding: tui.Insets.x(1), anchor: tui.Anchor.Absolute, backdrop: false, trap_focus: false }, { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: fg, background: ov_bg }, { mut v =>
+                v.span("/ ", tui.Style { foreground: accent, bold: true })
+                v.span(safe_q, tui.Style { foreground: fg })
+                v.span("▏", tui.Style { foreground: accent, bold: true })
+            })
+            if !s.overlay_query.is_empty() {
+                let total_m = s.search_matches.len()
+                if total_m == 0 {
+                    v.text("[no matches]", foreground: warn, bold: true)
+                } else {
+                    let cur_m = match s.active_match {
+                        .Some(mi) => mi + 1,
+                        .None => 1,
+                    }
+                    v.text("[${cur_m}/${total_m} matches]", foreground: match_fg, bold: true)
+                }
+            } else {
+                v.text("Enter keep · Esc cancel", foreground: muted)
+            }
+        }
+    })
 }
 
 priv fn split_scroll_to_unified(d: pdiff_core.model.LoadedFileDiff, split_y: u64) -> u64 {
@@ -356,9 +590,9 @@ priv fn draw_unified_diff(s: pdiff_core.state.AppState, diff: pdiff_core.model.L
             } else {
                 0
             }
-            emitted += draw_unified_wrapped_row(row, th, num_w, code_cols, skip_sub, vp_rows - emitted, mut v)
+            emitted += draw_unified_wrapped_row(row, idx, s.search_matches, s.active_match, th, num_w, code_cols, skip_sub, vp_rows - emitted, mut v)
         } else {
-            draw_unified_row(row, diff, th, num_w, s.scroll_x, mut v)
+            draw_unified_row(row, idx, diff, s.search_matches, s.active_match, th, num_w, s.scroll_x, mut v)
             emitted += 1
         }
         idx += 1
@@ -380,7 +614,7 @@ priv fn draw_split_diff(s: pdiff_core.state.AppState, diff: pdiff_core.model.Loa
         match diff.split_rows[si] {
             .Full { row_idx } => {
                 if row_idx < diff.rows.len() {
-                    draw_unified_row(diff.rows[row_idx], diff, th, num_w, 0, mut v)
+                    draw_unified_row(diff.rows[row_idx], row_idx, diff, s.search_matches, s.active_match, th, num_w, 0, mut v)
                     emitted += 1
                 }
             }
@@ -391,9 +625,9 @@ priv fn draw_split_diff(s: pdiff_core.state.AppState, diff: pdiff_core.model.Loa
                     } else {
                         0
                     }
-                    emitted += draw_split_wrapped_pair(diff, left, right, th, left_w, right_w, num_w, left_code_cols, right_code_cols, skip_sub, vp_rows - emitted, mut v)
+                    emitted += draw_split_wrapped_pair(diff, left, right, s.search_matches, s.active_match, th, left_w, right_w, num_w, left_code_cols, right_code_cols, skip_sub, vp_rows - emitted, mut v)
                 } else {
-                    draw_split_pair(diff, left, right, th, left_w, right_w, num_w, s.scroll_x, mut v)
+                    draw_split_pair(diff, left, right, s.search_matches, s.active_match, th, left_w, right_w, num_w, s.scroll_x, mut v)
                     emitted += 1
                 }
             }
@@ -447,7 +681,7 @@ priv fn gap_expand_prompt(diff: pdiff_core.model.LoadedFileDiff, gap_idx: Option
     }
 }
 
-priv fn draw_unified_row(row: pdiff_core.model.DiffRow, diff: pdiff_core.model.LoadedFileDiff, th: pdiff_core.highlight.Theme, num_w: u64, scroll_x: u64, mut v: tui.View<UiMsg>) {
+priv fn draw_unified_row(row: pdiff_core.model.DiffRow, row_idx: u64, diff: pdiff_core.model.LoadedFileDiff, matches: Vec<pdiff_core.model.SearchMatch>, active_match: Option<u64>, th: pdiff_core.highlight.Theme, num_w: u64, scroll_x: u64, mut v: tui.View<UiMsg>) {
     let (row_bg, default_fg, gutter_fg) = row_colors(row, th)
     let old_col = fmt_line_num(row.old_line, num_w)
     let new_col = fmt_line_num(row.new_line, num_w)
@@ -458,7 +692,7 @@ priv fn draw_unified_row(row: pdiff_core.model.DiffRow, diff: pdiff_core.model.L
             .HunkHeader => {
                 let pad = repeat_spaces(num_w * 2 + 1)
                 v.span(" ${pad} ⋮ ", tui.Style { foreground: gutter_fg, dim: true })
-                emit_code_line_scrolled(row, default_fg, 0, mut v)
+                emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, 0, mut v)
                 match expand_info {
                     .Some((_, prompt)) => {
                         v.span("  ", tui.Style { foreground: gutter_fg })
@@ -470,22 +704,22 @@ priv fn draw_unified_row(row: pdiff_core.model.DiffRow, diff: pdiff_core.model.L
             .Notice => {
                 let pad = repeat_spaces(num_w * 2 + 1)
                 v.span(" ${pad}   ", tui.Style { foreground: gutter_fg, dim: true })
-                emit_code_line_scrolled(row, default_fg, 0, mut v)
+                emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, 0, mut v)
             }
             .Added => {
                 v.span(" ${old_col} ${new_col} ", tui.Style { foreground: gutter_fg, dim: true })
                 v.span("+ ", tui.Style { foreground: gutter_fg, bold: true })
-                emit_code_line_scrolled(row, default_fg, scroll_x, mut v)
+                emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
             }
             .Deleted => {
                 v.span(" ${old_col} ${new_col} ", tui.Style { foreground: gutter_fg, dim: true })
                 v.span("- ", tui.Style { foreground: gutter_fg, bold: true })
-                emit_code_line_scrolled(row, default_fg, scroll_x, mut v)
+                emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
             }
             .Context => {
                 v.span(" ${old_col} ${new_col} ", tui.Style { foreground: gutter_fg, dim: true })
                 v.span("  ", tui.Style { foreground: gutter_fg })
-                emit_code_line_scrolled(row, default_fg, scroll_x, mut v)
+                emit_code_line_scrolled(row, row_idx, matches, active_match, th, default_fg, scroll_x, mut v)
             }
         }
     })
@@ -495,9 +729,9 @@ priv fn draw_unified_row(row: pdiff_core.model.DiffRow, diff: pdiff_core.model.L
     }
 }
 
-priv fn draw_unified_wrapped_row(row: pdiff_core.model.DiffRow, th: pdiff_core.highlight.Theme, num_w: u64, code_cols: u64, skip_sub: u64, max_emit: u64, mut v: tui.View<UiMsg>) -> u64 {
+priv fn draw_unified_wrapped_row(row: pdiff_core.model.DiffRow, row_idx: u64, matches: Vec<pdiff_core.model.SearchMatch>, active_match: Option<u64>, th: pdiff_core.highlight.Theme, num_w: u64, code_cols: u64, skip_sub: u64, max_emit: u64, mut v: tui.View<UiMsg>) -> u64 {
     let (row_bg, default_fg, gutter_fg) = row_colors(row, th)
-    let (disp_text, disp_spans) = prepare_display_line(row)
+    let (disp_text, disp_spans) = prepare_display_line(row, row_idx, matches, active_match, th)
     let segs = compute_wrap_segments(disp_text, code_cols)
     let old_col = fmt_line_num(row.old_line, num_w)
     let new_col = fmt_line_num(row.new_line, num_w)
@@ -526,17 +760,17 @@ priv fn draw_unified_wrapped_row(row: pdiff_core.model.DiffRow, th: pdiff_core.h
     emitted
 }
 
-priv fn draw_split_pair(diff: pdiff_core.model.LoadedFileDiff, left: Option<u64>, right: Option<u64>, th: pdiff_core.highlight.Theme, left_w: u16, right_w: u16, num_w: u64, scroll_x: u64, mut v: tui.View<UiMsg>) {
+priv fn draw_split_pair(diff: pdiff_core.model.LoadedFileDiff, left: Option<u64>, right: Option<u64>, matches: Vec<pdiff_core.model.SearchMatch>, active_match: Option<u64>, th: pdiff_core.highlight.Theme, left_w: u16, right_w: u16, num_w: u64, scroll_x: u64, mut v: tui.View<UiMsg>) {
     let div_fg = rgba_to_tui(th.border)
     let bg = rgba_to_tui(th.bg)
     v.row(width: .Fill, height: .fixed(1)) { mut v =>
-        draw_split_side(diff, left, true, left_w, num_w, scroll_x, th, mut v)
+        draw_split_side(diff, left, true, left_w, num_w, scroll_x, matches, active_match, th, mut v)
         v.text("│", width: .fixed(1), height: .fixed(1), foreground: div_fg, background: bg)
-        draw_split_side(diff, right, false, right_w, num_w, scroll_x, th, mut v)
+        draw_split_side(diff, right, false, right_w, num_w, scroll_x, matches, active_match, th, mut v)
     }
 }
 
-priv fn draw_split_side(diff: pdiff_core.model.LoadedFileDiff, row_opt: Option<u64>, is_left: bool, col_w: u16, num_w: u64, scroll_x: u64, th: pdiff_core.highlight.Theme, mut v: tui.View<UiMsg>) {
+priv fn draw_split_side(diff: pdiff_core.model.LoadedFileDiff, row_opt: Option<u64>, is_left: bool, col_w: u16, num_w: u64, scroll_x: u64, matches: Vec<pdiff_core.model.SearchMatch>, active_match: Option<u64>, th: pdiff_core.highlight.Theme, mut v: tui.View<UiMsg>) {
     match row_opt {
         .None => {
             let filler_bg = rgba_to_tui(th.filler_bg)
@@ -562,18 +796,18 @@ priv fn draw_split_side(diff: pdiff_core.model.LoadedFileDiff, row_opt: Option<u
                 v.rich(tui.TextOptions { width: .fixed(col_w), height: .fixed(1), foreground: default_fg, background: row_bg }, { mut v =>
                     v.span(" ${num_str} ", tui.Style { foreground: gutter_fg, dim: true })
                     v.span(sign, tui.Style { foreground: gutter_fg, bold: (row.kind is .Added) || (row.kind is .Deleted) })
-                    emit_code_line_scrolled(row, default_fg, scroll_x, mut v)
+                    emit_code_line_scrolled(row, ri, matches, active_match, th, default_fg, scroll_x, mut v)
                 })
             }
         }
     }
 }
 
-priv fn draw_split_wrapped_pair(diff: pdiff_core.model.LoadedFileDiff, left: Option<u64>, right: Option<u64>, th: pdiff_core.highlight.Theme, left_w: u16, right_w: u16, num_w: u64, left_code_cols: u64, right_code_cols: u64, skip_sub: u64, max_emit: u64, mut v: tui.View<UiMsg>) -> u64 {
+priv fn draw_split_wrapped_pair(diff: pdiff_core.model.LoadedFileDiff, left: Option<u64>, right: Option<u64>, matches: Vec<pdiff_core.model.SearchMatch>, active_match: Option<u64>, th: pdiff_core.highlight.Theme, left_w: u16, right_w: u16, num_w: u64, left_code_cols: u64, right_code_cols: u64, skip_sub: u64, max_emit: u64, mut v: tui.View<UiMsg>) -> u64 {
     let div_fg = rgba_to_tui(th.border)
     let bg = rgba_to_tui(th.bg)
-    let (l_text, l_spans, l_segs) = prepare_side_wrapped(diff, left, left_code_cols)
-    let (r_text, r_spans, r_segs) = prepare_side_wrapped(diff, right, right_code_cols)
+    let (l_text, l_spans, l_segs) = prepare_side_wrapped(diff, left, left_code_cols, matches, active_match, th)
+    let (r_text, r_spans, r_segs) = prepare_side_wrapped(diff, right, right_code_cols, matches, active_match, th)
     let total_sub = if l_segs.len() >= r_segs.len() { l_segs.len() } else { r_segs.len() }
     let total_clamped: u64 = if total_sub > 0 { total_sub } else { 1 }
     let emitted: u64 = 0
@@ -590,12 +824,12 @@ priv fn draw_split_wrapped_pair(diff: pdiff_core.model.LoadedFileDiff, left: Opt
     emitted
 }
 
-priv fn prepare_side_wrapped(diff: pdiff_core.model.LoadedFileDiff, row_opt: Option<u64>, code_cols: u64) -> (str, Vec<pdiff_core.model.StyledSpan>, Vec<(u64, u64)>) {
+priv fn prepare_side_wrapped(diff: pdiff_core.model.LoadedFileDiff, row_opt: Option<u64>, code_cols: u64, matches: Vec<pdiff_core.model.SearchMatch>, active_match: Option<u64>, th: pdiff_core.highlight.Theme) -> (str, Vec<pdiff_core.model.StyledSpan>, Vec<(u64, u64)>) {
     match row_opt {
         .None => ("", [], []),
         .Some(ri) => {
             if ri >= diff.rows.len() { ("", [], []) } else {
-                let (t, sp) = prepare_display_line(diff.rows[ri])
+                let (t, sp) = prepare_display_line(diff.rows[ri], ri, matches, active_match, th)
                 let segs = compute_wrap_segments(t, code_cols);
                 (move t, move sp, move segs)
             }
@@ -645,14 +879,76 @@ priv fn draw_split_wrapped_cell(diff: pdiff_core.model.LoadedFileDiff, row_opt: 
     }
 }
 
-/// Emits code spans for a row with optional horizontal column scroll (`scroll_x`),
-/// keeping zero-alloc fast path on clean unwrapped/unscrolled lines.
-priv fn emit_code_line_scrolled(row: pdiff_core.model.DiffRow, default_fg: tui.Color, scroll_x: u64, mut v: tui.View<UiMsg>) {
+/// Overlays search match backgrounds onto `base_spans` for `row_idx`.
+priv fn overlay_search_spans(base_spans: Vec<pdiff_core.model.StyledSpan>, text_len: u64, matches: Vec<pdiff_core.model.SearchMatch>, m_idxs: Vec<u64>, active_match: Option<u64>, th: pdiff_core.highlight.Theme) -> Vec<pdiff_core.model.StyledSpan> {
+    let cover: Vec<pdiff_core.model.StyledSpan> = Vec.with_capacity<pdiff_core.model.StyledSpan>(base_spans.len() + m_idxs.len() * 2 + 2)
+    let plain_st = pdiff_core.model.SpanStyle { fg: th.plain }
+    let cur: u64 = 0
+    for sp in base_spans {
+        if sp.end <= sp.start || sp.start >= text_len { continue }
+        let s0 = if sp.start > cur { sp.start } else { cur }
+        let e0 = if sp.end <= text_len { sp.end } else { text_len }
+        if s0 > cur {
+            cover.push(pdiff_core.model.StyledSpan { start: cur, end: s0, style: plain_st })
+        }
+        if e0 > s0 {
+            cover.push(pdiff_core.model.StyledSpan { start: s0, end: e0, style: sp.style })
+            cur = e0
+        }
+    }
+    if cur < text_len {
+        cover.push(pdiff_core.model.StyledSpan { start: cur, end: text_len, style: plain_st })
+    }
+    let out: Vec<pdiff_core.model.StyledSpan> = Vec.with_capacity<pdiff_core.model.StyledSpan>(cover.len() + m_idxs.len() * 2)
+    let mi: u64 = 0
+    for sp in cover {
+        let pos = sp.start
+        while mi < m_idxs.len() && matches[m_idxs[mi]].end <= pos {
+            mi += 1
+        }
+        let k = mi
+        while k < m_idxs.len() && pos < sp.end {
+            let midx = m_idxs[k]
+            let m = matches[midx]
+            if m.start >= sp.end { break }
+            let ms = if m.start > pos { m.start } else { pos }
+            let me = if m.end < sp.end { m.end } else { sp.end }
+            if ms > pos {
+                out.push(pdiff_core.model.StyledSpan { start: pos, end: ms, style: sp.style })
+            }
+            if me > ms {
+                let is_active = active_match == .Some(midx)
+                let mst = if is_active {
+                    pdiff_core.model.SpanStyle { fg: th.search_active_fg, bg: th.search_active_bg, bold: true, dim: false, italic: sp.style.italic }
+                } else {
+                    pdiff_core.model.SpanStyle { fg: sp.style.fg, bg: th.search_match_bg, bold: sp.style.bold, dim: sp.style.dim, italic: sp.style.italic }
+                }
+                out.push(pdiff_core.model.StyledSpan { start: ms, end: me, style: mst })
+                pos = me
+            }
+            if m.end <= sp.end { k += 1 } else { break }
+        }
+        if pos < sp.end {
+            out.push(pdiff_core.model.StyledSpan { start: pos, end: sp.end, style: sp.style })
+        }
+    }
+    out
+}
+
+/// Emits code spans for a row with optional search highlights and horizontal column scroll (`scroll_x`),
+/// keeping zero-alloc fast path on clean, non-matching lines.
+priv fn emit_code_line_scrolled(row: pdiff_core.model.DiffRow, row_idx: u64, matches: Vec<pdiff_core.model.SearchMatch>, active_match: Option<u64>, th: pdiff_core.highlight.Theme, default_fg: tui.Color, scroll_x: u64, mut v: tui.View<UiMsg>) {
     let text = row.text
     if text.is_empty() { return }
+    let m_idxs = if matches.is_empty() { [] } else { pdiff_core.search.row_matches(matches, row_idx) }
     if !terminal.has_term_hazard(text) {
         let (vis_start, lead_pad) = col_skip_byte(text, scroll_x)
-        emit_spans_range(text, row.spans, vis_start, text.len(), lead_pad, default_fg, mut v)
+        if m_idxs.is_empty() {
+            emit_spans_range(text, row.spans, vis_start, text.len(), lead_pad, default_fg, mut v)
+        } else {
+            let overlaid = overlay_search_spans(row.spans, text.len(), matches, m_idxs, active_match, th)
+            emit_spans_range(text, overlaid, vis_start, text.len(), lead_pad, default_fg, mut v)
+        }
         return
     }
     if has_non_tab_hazard(text) {
@@ -670,22 +966,33 @@ priv fn emit_code_line_scrolled(row: pdiff_core.model.DiffRow, default_fg: tui.C
         }
         return
     }
-    let (expanded, mapped_spans) = expand_tabs_with_spans(text, row.spans)
+    let eff_spans = if m_idxs.is_empty() {
+        row.spans.clone()
+    } else {
+        overlay_search_spans(row.spans, text.len(), matches, m_idxs, active_match, th)
+    }
+    let (expanded, mapped_spans) = expand_tabs_with_spans(text, eff_spans)
     let (vis_start, lead_pad) = col_skip_byte(expanded, scroll_x)
     emit_spans_range(expanded, mapped_spans, vis_start, expanded.len(), lead_pad, default_fg, mut v)
 }
 
-/// Prepares a hazard-free, tab-expanded `(text, spans)` pair for wrapped rendering.
-priv fn prepare_display_line(row: pdiff_core.model.DiffRow) -> (str, Vec<pdiff_core.model.StyledSpan>) {
+/// Prepares a hazard-free, tab-expanded `(text, spans)` pair (with search overlays) for wrapped rendering.
+priv fn prepare_display_line(row: pdiff_core.model.DiffRow, row_idx: u64, matches: Vec<pdiff_core.model.SearchMatch>, active_match: Option<u64>, th: pdiff_core.highlight.Theme) -> (str, Vec<pdiff_core.model.StyledSpan>) {
     let text = row.text
     if text.is_empty() { return ("", []) }
-    if !terminal.has_term_hazard(text) {
-        return (text.clone(), row.spans.clone())
-    }
     if has_non_tab_hazard(text) {
         return (sanitize_code_line(text), [])
     }
-    expand_tabs_with_spans(text, row.spans)
+    let m_idxs = if matches.is_empty() { [] } else { pdiff_core.search.row_matches(matches, row_idx) }
+    let eff_spans = if m_idxs.is_empty() {
+        row.spans.clone()
+    } else {
+        overlay_search_spans(row.spans, text.len(), matches, m_idxs, active_match, th)
+    }
+    if !terminal.has_term_hazard(text) {
+        return (text.clone(), move eff_spans)
+    }
+    expand_tabs_with_spans(text, eff_spans)
 }
 
 /// Expands ASCII tabs to 4 spaces and remaps `StyledSpan` byte offsets cleanly.
@@ -788,7 +1095,7 @@ pub fn wrapped_line_count(raw_text: str, max_cols: u64) -> u64 {
     if count > 0 { count } else { 1 }
 }
 
-/// Emits syntax + intraline styled spans clipped to byte range `[range_start, range_end)`.
+/// Emits syntax + intraline + search styled spans clipped to byte range `[range_start, range_end)`.
 priv fn emit_spans_range(text: str, spans: Vec<pdiff_core.model.StyledSpan>, range_start: u64, range_end: u64, lead_pad: u64, default_fg: tui.Color, mut v: tui.View<UiMsg>) {
     if lead_pad > 0 {
         v.span(repeat_spaces(lead_pad), tui.Style { foreground: default_fg })
@@ -841,10 +1148,14 @@ priv fn draw_footer(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme
     let lbl_st = tui.Style { foreground: muted }
     v.row_keyed("footer", width: .Fill, height: .fixed(1), background: footer_bg, padding: tui.Insets.x(1), gap: 1) { mut v =>
         v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: muted, background: footer_bg }, { mut v =>
-            v.span("j/k", key_st)
-            v.span(" scroll  ", lbl_st)
-            v.span("h/l", key_st)
-            v.span(" pan  ", lbl_st)
+            v.span("Ctrl+P", key_st)
+            v.span(" files  ", lbl_st)
+            v.span("Space", key_st)
+            v.span(" cmds  ", lbl_st)
+            v.span("/", key_st)
+            v.span(" search  ", lbl_st)
+            v.span("y", key_st)
+            v.span(" copy  ", lbl_st)
             v.span("s", key_st)
             v.span(" split  ", lbl_st)
             v.span("w", key_st)
@@ -853,14 +1164,6 @@ priv fn draw_footer(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme
             v.span(" expand  ", lbl_st)
             v.span("]c/[c", key_st)
             v.span(" hunk  ", lbl_st)
-            v.span("]f/[f", key_st)
-            v.span(" file  ", lbl_st)
-            v.span("Tab", key_st)
-            v.span(" pane  ", lbl_st)
-            v.span("b", key_st)
-            v.span(" files  ", lbl_st)
-            v.span("r", key_st)
-            v.span(" reload  ", lbl_st)
             v.span("q", key_st)
             v.span(" quit", lbl_st)
         })

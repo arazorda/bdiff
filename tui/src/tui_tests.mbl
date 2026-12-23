@@ -1,4 +1,4 @@
---- Headless `tui.TestApp` tests for layout hygiene, key navigation, split view, wrap, horizontal scroll, context expansion, virtualization, and sanitization.
+--- Headless `tui.TestApp` tests for layout hygiene, compacted file tree, overlays, search, split view, wrap, horizontal scroll, context expansion, virtualization, and sanitization.
 module pdiff_tui.tui_tests
 
 import pdiff_core.diff_view (build_file_diff)
@@ -9,9 +9,11 @@ import pdiff_core.model (
   FileSummary,
   HunkAnchor,
   LoadedFileDiff,
+  OverlayMode,
+  ViewMode,
 )
 
-import pdiff_core.state (AppState, apply_loaded_diff, update)
+import pdiff_core.state (AppState, Effect, apply_loaded_diff, update)
 import pdiff_tui (CliOptions, VERSION, parse_args)
 
 import pdiff_tui.draw (
@@ -28,6 +30,7 @@ import pdiff_tui.keys (KeyBuffer, map_event)
 
 import terminal (
   Event,
+  KEY_BACKSPACE,
   KEY_DOWN,
   KEY_END,
   KEY_ENTER,
@@ -44,12 +47,19 @@ import terminal (
   MOD_CTRL,
   MOUSE_SCROLL_DOWN,
   MOUSE_SCROLL_UP,
+  clip_seq,
 )
 
 import tui (TestApp, VList, audit_focus, audit_frame, lint_layout)
 
 def key_ev(code : u32, mods : u8) -> Event =
   Event.Key { code, mods, kind = KEY_PRESS }
+
+def send_key(mut s : AppState, mut kb : KeyBuffer, code : u32, mods : u8) -> Effect =
+  let has_search = not s.search_query.is_empty()
+  case map_event(mut kb, key_ev(code, mods), s.focus, s.overlay, has_search) of
+    .Some(act) -> update(mut s, act)
+    .None      -> .None
 
 def sample_diff(path : str) -> LoadedFileDiff =
   LoadedFileDiff {
@@ -87,6 +97,21 @@ def sample_state() -> AppState =
   }
   let s = AppState.new(move session)
   apply_loaded_diff(mut s, 0, sample_diff("src/greet.mbl"))
+  s
+
+def nested_tree_state() -> AppState =
+  let session = DiffSession {
+    title = "Nested repo",
+    repo_root = "/repo",
+    target = .WorkingTree,
+    files = [
+      FileSummary { path = "src/components/ui/button.mbl", status = .Modified, added = 4, deleted = 1 },
+      FileSummary { path = "src/components/ui/modal.mbl", status = .Added, added = 10, deleted = 0 },
+      FileSummary { path = "README.md", status = .Modified, added = 2, deleted = 1 },
+    ],
+  }
+  let s = AppState.new(move session)
+  apply_loaded_diff(mut s, 0, sample_diff("src/components/ui/button.mbl"))
   s
 
 def real_multi_hunk_state() -> AppState =
@@ -138,7 +163,7 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" =
   let focus_issues = audit_focus(app.rt)
   assert focus_issues.is_empty()
   let screen = app.text()
-  assert screen.contains("pdiff v0.02")
+  assert screen.contains("pdiff v0.03")
   assert screen.contains("src/greet.mbl")
   assert screen.contains("+3")
   assert screen.contains("-1")
@@ -148,7 +173,147 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" =
   assert screen.contains("def greet")
   assert screen.contains("    \"hello, world!\"")
 
-test "key navigation covers scrolling, chords, v0.02 controls, sidebar toggle, and focus switch" =
+test "compacted SoA file tree renders folders and collapses on click" =
+  let s = nested_tree_state()
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(110u16, 20u16)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  -- Compacted directory `src/components/ui` should appear alongside its children and `README.md`.
+  assert app.contains("src/components/ui")
+  assert app.contains("button.mbl")
+  assert app.contains("modal.mbl")
+  assert app.contains("README.md")
+  -- Row 0 = header, Row 1 = sidebar header, Row 2 = compacted dir `src/components/ui`.
+  case app.click(5u16, 2u16) of
+    .Some(ix) ->
+      case app.rt.msg_at(ix) of
+        .Some(.Act { action }) ->
+          assert action is .ToggleTreeNode
+          let _ = update(mut s, action)
+        _ -> assert false
+    .None -> assert false
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  -- Children hidden while collapsed; root file `README.md` stays visible.
+  assert not app.contains("modal.mbl")
+  assert app.contains("README.md")
+
+test "fuzzy file picker modal opens with Ctrl+P, filters live, and jumps on Enter" =
+  let s = nested_tree_state()
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(110u16, 22u16)
+  let _ = send_key(mut s, mut kb, 112, MOD_CTRL)
+  assert s.overlay == OverlayMode.FilePicker
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert audit_focus(app.rt).is_empty()
+  assert app.contains("Go to File")
+
+  -- Type "mod" to fuzzy-match `src/components/ui/modal.mbl`.
+  let _ = send_key(mut s, mut kb, 109, 0)
+  let _ = send_key(mut s, mut kb, 111, 0)
+  let _ = send_key(mut s, mut kb, 100, 0)
+  assert s.overlay_query == "mod"
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert app.contains("> mod")
+  assert app.contains("modal.mbl")
+
+  -- Confirm selection with Enter -> closes modal and loads file index 1 (`modal.mbl`).
+  let eff = send_key(mut s, mut kb, KEY_ENTER, 0)
+  assert s.overlay == OverlayMode.None
+  assert s.selected_file == 1
+  assert eff == Effect.LoadFile { idx = 1 }
+
+test "command palette modal opens with Space, filters, and executes ToggleSplit" =
+  let s = sample_state()
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(110u16, 22u16)
+  assert s.view_mode == ViewMode.Unified
+  let _ = send_key(mut s, mut kb, 32, 0)
+  assert s.overlay == OverlayMode.CommandPalette
+  -- Type "split" to filter to Toggle Split View.
+  for ch in [115u32, 112u32, 108u32, 105u32, 116u32]
+    let _ = send_key(mut s, mut kb, ch, 0)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert audit_focus(app.rt).is_empty()
+  assert app.contains("Command Palette")
+  assert app.contains(": split")
+
+  let _ = send_key(mut s, mut kb, KEY_ENTER, 0)
+  assert s.overlay == OverlayMode.None
+  assert s.view_mode == ViewMode.Split
+
+test "in-diff search highlights matches, jumps with n/N, and clears on Esc" =
+  let s = sample_state()
+  let vl = VList.new(64)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(110u16, 18u16)
+  -- Press `/` and type "greet".
+  let _ = send_key(mut s, mut kb, 47, 0)
+  assert s.overlay == OverlayMode.Search
+  for ch in [103u32, 114u32, 101u32, 101u32, 116u32]
+    let _ = send_key(mut s, mut kb, ch, 0)
+  assert s.search_matches.len() >= 3
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert app.contains("/ greet")
+  assert app.contains("[match 1/")
+  -- Active match amber background (`0xe3b341` -> `48;2;227;179;65`) and match tint (`0x3d3014` -> `48;2;61;48;20`).
+  let ansi = app.ansi_str()
+  assert ansi.contains("48;2;227;179;65")
+  assert ansi.contains("48;2;61;48;20")
+
+  -- Enter closes search bar while preserving active search matches; `n`/`N` jump matches.
+  let _ = send_key(mut s, mut kb, KEY_ENTER, 0)
+  assert s.overlay == OverlayMode.None
+  assert s.search_query == "greet"
+  let _ = send_key(mut s, mut kb, 110, 0)
+  assert s.active_match == .Some(1)
+  let _ = send_key(mut s, mut kb, 78, 0)
+  assert s.active_match == .Some(0)
+
+  -- Backspace in search overlay & Esc in normal mode clears search.
+  let _ = send_key(mut s, mut kb, KEY_ESCAPE, 0)
+  assert s.search_query.is_empty()
+  assert s.search_matches.is_empty()
+
+  -- Verify overlay backspace removes last char.
+  let _ = send_key(mut s, mut kb, 47, 0)
+  let _ = send_key(mut s, mut kb, 97, 0)
+  let _ = send_key(mut s, mut kb, 98, 0)
+  let _ = send_key(mut s, mut kb, KEY_BACKSPACE, 0)
+  assert s.overlay_query == "a"
+  let _ = send_key(mut s, mut kb, KEY_ESCAPE, 0)
+  assert s.overlay == OverlayMode.None
+
+test "copy shortcuts y and Y produce CopyText effects and valid OSC 52 sequences" =
+  let s = sample_state()
+  let kb = KeyBuffer {}
+  let eff_path = send_key(mut s, mut kb, 121, 0)
+  assert eff_path == Effect.CopyText { text = "src/greet.mbl", label = "path" }
+  let seq = clip_seq("src/greet.mbl")
+  assert seq.starts_with("\u{1b}]52;c;")
+  assert seq.ends_with("\u{07}")
+
+  let eff_hunk = send_key(mut s, mut kb, 89, 0)
+  case eff_hunk of
+    .CopyText { text, label } ->
+      assert label == "hunk"
+      assert text.contains("@@ -1,4 +1,6 @@")
+      assert text.contains("+  let greeting")
+    _ -> assert false
+
+test "key navigation covers scrolling, chords, v0.02/v0.03 controls, sidebar toggle, and focus switch" =
   let s = sample_state()
   let vl = VList.new(64)
   let kb = KeyBuffer {}
@@ -156,74 +321,78 @@ test "key navigation covers scrolling, chords, v0.02 controls, sidebar toggle, a
   let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
 
   -- Scroll down with `j` / `Down`, up with `k` / `Up`.
-  let a1 = map_event(mut kb, key_ev(106, 0), s.focus)
+  let a1 = map_event(mut kb, key_ev(106, 0), s.focus, .None, false)
   assert a1 == .Some(.ScrollBy { delta = 1 })
-  assert map_event(mut kb, key_ev(KEY_DOWN, 0), s.focus) == .Some(.ScrollBy { delta = 1 })
+  assert map_event(mut kb, key_ev(KEY_DOWN, 0), s.focus, .None, false) == .Some(.ScrollBy { delta = 1 })
   let _ = update(mut s, .ScrollBy { delta = 1 })
   assert s.scroll_y == 1
-  let a2 = map_event(mut kb, key_ev(107, 0), s.focus)
+  let a2 = map_event(mut kb, key_ev(107, 0), s.focus, .None, false)
   assert a2 == .Some(.ScrollBy { delta = -1 })
-  assert map_event(mut kb, key_ev(KEY_UP, 0), s.focus) == .Some(.ScrollBy { delta = -1 })
+  assert map_event(mut kb, key_ev(KEY_UP, 0), s.focus, .None, false) == .Some(.ScrollBy { delta = -1 })
   let _ = update(mut s, .ScrollBy { delta = -1 })
   assert s.scroll_y == 0
 
-  -- v0.02 key mappings: `s`, `w`, `h`/`l`/`Left`/`Right`/`0`, `e`/`E`.
-  assert map_event(mut kb, key_ev(115, 0), s.focus) == .Some(.ToggleViewMode)
-  assert map_event(mut kb, key_ev(119, 0), s.focus) == .Some(.ToggleWrap)
-  assert map_event(mut kb, key_ev(104, 0), s.focus) == .Some(.ScrollX { delta = -4 })
-  assert map_event(mut kb, key_ev(KEY_LEFT, 0), s.focus) == .Some(.ScrollX { delta = -4 })
-  assert map_event(mut kb, key_ev(108, 0), s.focus) == .Some(.ScrollX { delta = 4 })
-  assert map_event(mut kb, key_ev(KEY_RIGHT, 0), s.focus) == .Some(.ScrollX { delta = 4 })
-  assert map_event(mut kb, key_ev(48, 0), s.focus) == .Some(.ScrollXReset)
-  assert map_event(mut kb, key_ev(101, 0), s.focus) == .Some(.ExpandNearestGap)
-  assert map_event(mut kb, key_ev(69, 0), s.focus) == .Some(.ExpandAllGaps)
+  -- v0.02 & v0.03 key mappings.
+  assert map_event(mut kb, key_ev(115, 0), s.focus, .None, false) == .Some(.ToggleViewMode)
+  assert map_event(mut kb, key_ev(119, 0), s.focus, .None, false) == .Some(.ToggleWrap)
+  assert map_event(mut kb, key_ev(104, 0), s.focus, .None, false) == .Some(.ScrollX { delta = -4 })
+  assert map_event(mut kb, key_ev(KEY_LEFT, 0), s.focus, .None, false) == .Some(.ScrollX { delta = -4 })
+  assert map_event(mut kb, key_ev(108, 0), s.focus, .None, false) == .Some(.ScrollX { delta = 4 })
+  assert map_event(mut kb, key_ev(KEY_RIGHT, 0), s.focus, .None, false) == .Some(.ScrollX { delta = 4 })
+  assert map_event(mut kb, key_ev(48, 0), s.focus, .None, false) == .Some(.ScrollXReset)
+  assert map_event(mut kb, key_ev(101, 0), s.focus, .None, false) == .Some(.ExpandNearestGap)
+  assert map_event(mut kb, key_ev(69, 0), s.focus, .None, false) == .Some(.ExpandAllGaps)
+  assert map_event(mut kb, key_ev(102, 0), s.focus, .None, false) == .Some(.OpenFilePicker)
+  assert map_event(mut kb, key_ev(58, 0), s.focus, .None, false) == .Some(.OpenCommandPalette)
+  assert map_event(mut kb, key_ev(47, 0), s.focus, .None, false) == .Some(.OpenSearch)
 
   -- Next hunk with `]c`, prev hunk with `[c`.
-  assert map_event(mut kb, key_ev(93, 0), s.focus) is .None
+  assert map_event(mut kb, key_ev(93, 0), s.focus, .None, false) is .None
   assert kb.pending == 93
-  assert map_event(mut kb, key_ev(99, 0), s.focus) == .Some(.NextHunk)
+  assert map_event(mut kb, key_ev(99, 0), s.focus, .None, false) == .Some(.NextHunk)
   assert kb.pending == 0
   let _ = update(mut s, .NextHunk)
   assert s.scroll_y == 6
 
-  assert map_event(mut kb, key_ev(91, 0), s.focus) is .None
-  assert map_event(mut kb, key_ev(99, 0), s.focus) == .Some(.PrevHunk)
+  assert map_event(mut kb, key_ev(91, 0), s.focus, .None, false) is .None
+  assert map_event(mut kb, key_ev(99, 0), s.focus, .None, false) == .Some(.PrevHunk)
   let _ = update(mut s, .PrevHunk)
   assert s.scroll_y == 0
 
   -- `G` jumps bottom, `gg` jumps top.
-  assert map_event(mut kb, key_ev(71, 0), s.focus) == .Some(.JumpBottom)
-  assert map_event(mut kb, key_ev(103, 0), s.focus) is .None
-  assert map_event(mut kb, key_ev(103, 0), s.focus) == .Some(.JumpTop)
+  assert map_event(mut kb, key_ev(71, 0), s.focus, .None, false) == .Some(.JumpBottom)
+  assert map_event(mut kb, key_ev(103, 0), s.focus, .None, false) is .None
+  assert map_event(mut kb, key_ev(103, 0), s.focus, .None, false) == .Some(.JumpTop)
 
   -- Next/prev file with `]f` / `[f` and `}` / `{`.
-  assert map_event(mut kb, key_ev(93, 0), s.focus) is .None
-  assert map_event(mut kb, key_ev(102, 0), s.focus) == .Some(.NextFile)
-  assert map_event(mut kb, key_ev(91, 0), s.focus) is .None
-  assert map_event(mut kb, key_ev(102, 0), s.focus) == .Some(.PrevFile)
-  assert map_event(mut kb, key_ev(125, 0), s.focus) == .Some(.NextFile)
-  assert map_event(mut kb, key_ev(123, 0), s.focus) == .Some(.PrevFile)
+  assert map_event(mut kb, key_ev(93, 0), s.focus, .None, false) is .None
+  assert map_event(mut kb, key_ev(102, 0), s.focus, .None, false) == .Some(.NextFile)
+  assert map_event(mut kb, key_ev(91, 0), s.focus, .None, false) is .None
+  assert map_event(mut kb, key_ev(102, 0), s.focus, .None, false) == .Some(.PrevFile)
+  assert map_event(mut kb, key_ev(125, 0), s.focus, .None, false) == .Some(.NextFile)
+  assert map_event(mut kb, key_ev(123, 0), s.focus, .None, false) == .Some(.PrevFile)
   let eff_next = update(mut s, .NextFile)
   assert eff_next == .LoadFile { idx = 1 }
   assert s.selected_file == 1
   let _ = update(mut s, .PrevFile)
   assert s.selected_file == 0
 
-  -- `Tab` switches focus to Sidebar; `j`/`k`/`Enter` navigate sidebar.
-  assert map_event(mut kb, key_ev(KEY_TAB, 0), s.focus) == .Some(.ToggleFocus)
+  -- `Tab` switches focus to Sidebar; tree visible rows are `[dir "src", greet.mbl, new_mod.mbl, old.mbl]`.
+  assert map_event(mut kb, key_ev(KEY_TAB, 0), s.focus, .None, false) == .Some(.ToggleFocus)
   let _ = update(mut s, .ToggleFocus)
   assert s.focus == .Sidebar
-  assert map_event(mut kb, key_ev(106, 0), s.focus) == .Some(.SidebarDown)
+  assert s.tree_cursor == 1
+  assert map_event(mut kb, key_ev(106, 0), s.focus, .None, false) == .Some(.SidebarDown)
   let _ = update(mut s, .SidebarDown)
-  assert s.sidebar_cursor == 1
-  assert map_event(mut kb, key_ev(107, 0), s.focus) == .Some(.SidebarUp)
-  assert map_event(mut kb, key_ev(KEY_ENTER, 0), s.focus) == .Some(.SidebarOpen)
+  assert s.tree_cursor == 2
+  assert map_event(mut kb, key_ev(107, 0), s.focus, .None, false) == .Some(.SidebarUp)
+  assert map_event(mut kb, key_ev(KEY_ENTER, 0), s.focus, .None, false) == .Some(.SidebarOpen)
   let eff_open = update(mut s, .SidebarOpen)
   assert eff_open == .LoadFile { idx = 1 }
   assert s.focus == .Diff
 
   -- `b` toggles sidebar visibility and re-renders cleanly without sidebar.
-  assert map_event(mut kb, key_ev(98, 0), s.focus) == .Some(.ToggleSidebar)
+  assert map_event(mut kb, key_ev(98, 0), s.focus, .None, false) == .Some(.ToggleSidebar)
   let _ = update(mut s, .ToggleSidebar)
   assert not s.sidebar_open
   let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
@@ -231,21 +400,21 @@ test "key navigation covers scrolling, chords, v0.02 controls, sidebar toggle, a
   assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
 
   -- Paging, mouse wheel, quit, reload, and release-ignore.
-  assert map_event(mut kb, key_ev(100, 0), .Diff) == .Some(.PageDown)
-  assert map_event(mut kb, key_ev(100, MOD_CTRL), .Diff) == .Some(.PageDown)
-  assert map_event(mut kb, key_ev(KEY_PAGE_DOWN, 0), .Diff) == .Some(.PageDown)
-  assert map_event(mut kb, key_ev(117, 0), .Diff) == .Some(.PageUp)
-  assert map_event(mut kb, key_ev(117, MOD_CTRL), .Diff) == .Some(.PageUp)
-  assert map_event(mut kb, key_ev(KEY_PAGE_UP, 0), .Diff) == .Some(.PageUp)
-  assert map_event(mut kb, key_ev(KEY_HOME, 0), .Diff) == .Some(.JumpTop)
-  assert map_event(mut kb, key_ev(KEY_END, 0), .Diff) == .Some(.JumpBottom)
-  assert map_event(mut kb, key_ev(114, 0), .Diff) == .Some(.Reload)
-  assert map_event(mut kb, key_ev(113, 0), .Diff) == .Some(.Quit)
-  assert map_event(mut kb, key_ev(99, MOD_CTRL), .Diff) == .Some(.Quit)
-  assert map_event(mut kb, Event.Key { code = 113, mods = 0, kind = KEY_RELEASE }, .Diff) is .None
-  assert map_event(mut kb, Event.Mouse { kind = MOUSE_SCROLL_DOWN, button = 0, col = 5, row = 5, mods = 0 }, .Diff) == .Some(.ScrollBy { delta = 3 })
-  assert map_event(mut kb, Event.Mouse { kind = MOUSE_SCROLL_UP, button = 0, col = 5, row = 5, mods = 0 }, .Diff) == .Some(.ScrollBy { delta = -3 })
-  assert map_event(mut kb, Event.Resize { cols = 120, rows = 40, width = 0, height = 0, inband = false }, .Diff) == .Some(.SetViewport { rows = 37, cols = 120 })
+  assert map_event(mut kb, key_ev(100, 0), .Diff, .None, false) == .Some(.PageDown)
+  assert map_event(mut kb, key_ev(100, MOD_CTRL), .Diff, .None, false) == .Some(.PageDown)
+  assert map_event(mut kb, key_ev(KEY_PAGE_DOWN, 0), .Diff, .None, false) == .Some(.PageDown)
+  assert map_event(mut kb, key_ev(117, 0), .Diff, .None, false) == .Some(.PageUp)
+  assert map_event(mut kb, key_ev(117, MOD_CTRL), .Diff, .None, false) == .Some(.PageUp)
+  assert map_event(mut kb, key_ev(KEY_PAGE_UP, 0), .Diff, .None, false) == .Some(.PageUp)
+  assert map_event(mut kb, key_ev(KEY_HOME, 0), .Diff, .None, false) == .Some(.JumpTop)
+  assert map_event(mut kb, key_ev(KEY_END, 0), .Diff, .None, false) == .Some(.JumpBottom)
+  assert map_event(mut kb, key_ev(114, 0), .Diff, .None, false) == .Some(.Reload)
+  assert map_event(mut kb, key_ev(113, 0), .Diff, .None, false) == .Some(.Quit)
+  assert map_event(mut kb, key_ev(99, MOD_CTRL), .Diff, .None, false) == .Some(.Quit)
+  assert map_event(mut kb, Event.Key { code = 113, mods = 0, kind = KEY_RELEASE }, .Diff, .None, false) is .None
+  assert map_event(mut kb, Event.Mouse { kind = MOUSE_SCROLL_DOWN, button = 0, col = 5, row = 5, mods = 0 }, .Diff, .None, false) == .Some(.ScrollBy { delta = 3 })
+  assert map_event(mut kb, Event.Mouse { kind = MOUSE_SCROLL_UP, button = 0, col = 5, row = 5, mods = 0 }, .Diff, .None, false) == .Some(.ScrollBy { delta = -3 })
+  assert map_event(mut kb, Event.Resize { cols = 120, rows = 40, width = 0, height = 0, inband = false }, .Diff, .None, false) == .Some(.SetViewport { rows = 37, cols = 120 })
 
 test "split view renders side-by-side with intraline highlights and falls back on narrow terminals" =
   let s = real_multi_hunk_state()
@@ -292,7 +461,7 @@ test "interactive context gap expansion works via click and keyboard" =
         .Some(.Act { action }) ->
           assert action == .ExpandGap { gap_idx = 0 }
           let _ = update(mut s, action)
-        .None -> assert false
+        _ -> assert false
     .None -> assert false
   let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
   assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
@@ -361,13 +530,13 @@ test "clicking a sidebar file row dispatches SelectFile" =
   let kb = KeyBuffer {}
   let app = TestApp.new @UiMsg(100u16, 20u16)
   let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
-  -- Row 0 = header, Row 1 = sidebar header ("FILES (3)"), Row 2 = file 0, Row 3 = file 1.
-  case app.click(4u16, 3u16) of
+  -- Row 0 = header, Row 1 = sidebar header, Row 2 = dir `src`, Row 3 = file 0 (`greet.mbl`), Row 4 = file 1 (`new_mod.mbl`).
+  case app.click(4u16, 4u16) of
     .Some(ix) ->
       assert app.rt.msg_at(ix) == .Some(.Act { action = .SelectFile { idx = 1 } })
     .None -> assert false
 
-test "terminal hazard escapes are sanitized across unified, split, scrolled, and wrapped paths" =
+test "terminal hazard escapes are sanitized across unified, split, scrolled, wrapped, and modal paths" =
   let hazard_path = "evil\u{1b}]2;TITLE\u{07}.rs"
   let hazard_line = "let x = \"\u{1b}[31mINJECT\u{1b}[0m\u{1b}]2;PWNED\u{07}\u{202e}safe_tail_text_here\";"
   let session = DiffSession {
@@ -395,9 +564,10 @@ test "terminal hazard escapes are sanitized across unified, split, scrolled, and
   assert rendered.contains("INJECT")
   assert rendered.contains("safe_tail")
 
-  -- Also verify split + wrap on hazard content leaks nothing.
+  -- Also verify split + wrap + file picker modal on hazard content leaks nothing.
   let _ = update(mut s, .ToggleViewMode)
   let _ = update(mut s, .ToggleWrap)
+  let _ = update(mut s, .OpenFilePicker)
   let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
   assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
   let rendered2 = app.text()
@@ -432,8 +602,8 @@ test "large 10000-row diff renders only visible window via VList" =
   assert app.contains("line_5000 = value")
   assert not app.contains("line_0 = value")
 
-test "cli argument parser handles v0.02 flags and all target forms" =
-  assert VERSION == "0.0.2"
+test "cli argument parser handles v0.03 flags and all target forms" =
+  assert VERSION == "0.0.3"
   let def_opts = CliOptions {}
   let split_wrap = CliOptions { view_mode = .Split, wrap_lines = true }
   assert parse_args([]) == .Run { target = .WorkingTree, options = def_opts }
@@ -457,10 +627,10 @@ test "cli argument parser handles v0.02 flags and all target forms" =
 
 test "chord cancel clears pending buffer and asymmetric gutter aligns wide line numbers" =
   let kb = KeyBuffer {}
-  assert map_event(mut kb, key_ev(93, 0), .Diff) is .None
+  assert map_event(mut kb, key_ev(93, 0), .Diff, .None, false) is .None
   assert kb.pending == 93
   assert kb.hint() == "]…"
-  assert map_event(mut kb, key_ev(KEY_ESCAPE, 0), .Diff) is .None
+  assert map_event(mut kb, key_ev(KEY_ESCAPE, 0), .Diff, .None, false) is .None
   assert kb.pending == 0
   assert kb.hint() == ""
 

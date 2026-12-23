@@ -1,10 +1,12 @@
---- Keyboard, mouse, and resize event mapping with 2-key prefix chord support for `pdiff_tui`.
+--- Keyboard, mouse, and resize event mapping with modal priority and 2-key chord support for `pdiff_tui`.
 module pdiff_tui.keys
 
+import pdiff_core.model (OverlayMode)
 import pdiff_core.state (Action, FocusPane)
 
 import terminal (
   Event,
+  KEY_BACKSPACE,
   KEY_DOWN,
   KEY_END,
   KEY_ENTER,
@@ -40,22 +42,71 @@ pub def KeyBuffer.hint(buf : KeyBuffer) -> str =
 pub def diff_viewport_rows(term_rows : u64) -> u64 =
   if term_rows > 3 then term_rows - 3 else 1
 
---- Maps one `terminal.Event` and current `focus` into an optional `pdiff_core.state.Action`.
-pub def map_event(mut buf : KeyBuffer, ev : Event, focus : FocusPane) -> Option Action =
+--- Maps one `terminal.Event` with modal overlay priority into an optional `pdiff_core.state.Action`.
+pub def map_event(
+  mut buf : KeyBuffer,
+  ev : Event,
+  focus : FocusPane,
+  overlay : OverlayMode,
+  has_search : bool,
+) -> Option Action =
   case ev of
-    .Key { code, mods, kind, key = _, us_key = _ } ->
-      map_key(mut buf, code, mods, kind, focus)
-    .Mouse { kind, button = _, col = _, row = _, mods = _, sub_x = _, sub_y = _ } ->
-      if kind == MOUSE_SCROLL_UP then .Some(.ScrollBy { delta = -3 })
-      else if kind == MOUSE_SCROLL_DOWN then .Some(.ScrollBy { delta = 3 })
-      else .None
     .Resize { cols, rows, width = _, height = _, inband = _ } ->
       if cols > 0 and rows > 0 then
         .Some(.SetViewport { rows = diff_viewport_rows(rows.to_u64()), cols = cols.to_u64() })
       else .None
+    .Key { code, mods, kind, key = _, us_key = _ } ->
+      if overlay != .None then
+        buf.pending = 0
+        map_overlay_key(code, mods, kind)
+      else
+        map_normal_key(mut buf, code, mods, kind, focus, has_search)
+    .Mouse { kind, button = _, col = _, row = _, mods = _, sub_x = _, sub_y = _ } ->
+      if overlay != .None then .None
+      else if kind == MOUSE_SCROLL_UP then .Some(.ScrollBy { delta = -3 })
+      else if kind == MOUSE_SCROLL_DOWN then .Some(.ScrollBy { delta = 3 })
+      else .None
     _ -> .None
 
-def map_key(mut buf : KeyBuffer, code : u32, mods : u8, kind : u8, focus : FocusPane) -> Option Action =
+def is_printable_scalar(code : u32) -> bool =
+  if code < 32 or code == 127 then false
+  else if code >= 0x80 and code < 0xa0 then false
+  else if code >= 0xd800 and code <= 0xf8ff then false
+  else code <= 0x10ffff
+
+def map_overlay_key(code : u32, mods : u8, kind : u8) -> Option Action =
+  if kind == KEY_RELEASE then return .None
+  let ctrl = (mods & MOD_CTRL) != 0
+  let alt = (mods & MOD_ALT) != 0
+  let super_mod = (mods & MOD_SUPER) != 0
+  let plain = not ctrl and not alt and not super_mod
+  -- Ctrl+C closes the active modal cleanly.
+  if (ctrl and not alt and not super_mod and (code == 99 or code == 67 or code == 3))
+    or (code == 3 and not alt and not super_mod) then
+    return .Some(.CloseOverlay)
+  if code == KEY_ESCAPE then return .Some(.CloseOverlay)
+  if code == KEY_ENTER and plain then return .Some(.OverlayConfirm)
+  if code == KEY_BACKSPACE and plain then return .Some(.OverlayBackspace)
+  if code == KEY_UP and plain then return .Some(.OverlayUp)
+  if code == KEY_DOWN and plain then return .Some(.OverlayDown)
+  if ctrl and not alt and not super_mod then
+    if code == 107 or code == 75 or code == 112 or code == 80 or code == 11 or code == 16 then
+      return .Some(.OverlayUp)
+    if code == 106 or code == 74 or code == 110 or code == 78 or code == 10 or code == 14 then
+      return .Some(.OverlayDown)
+    return .None
+  if plain and is_printable_scalar(code) then
+    return .Some(.OverlayChar { ch = code })
+  .None
+
+def map_normal_key(
+  mut buf : KeyBuffer,
+  code : u32,
+  mods : u8,
+  kind : u8,
+  focus : FocusPane,
+  has_search : bool,
+) -> Option Action =
   if kind == KEY_RELEASE then return .None
   let ctrl = (mods & MOD_CTRL) != 0
   let alt = (mods & MOD_ALT) != 0
@@ -80,14 +131,24 @@ def map_key(mut buf : KeyBuffer, code : u32, mods : u8, kind : u8, focus : Focus
     or (code == 3 and not alt and not super_mod) then
     return .Some(.Quit)
   if ctrl and not alt and not super_mod then
+    if code == 112 or code == 80 or code == 16 then return .Some(.OpenFilePicker)
     if code == 100 or code == 68 or code == 4 then return .Some(.PageDown)
     if code == 117 or code == 85 or code == 21 then return .Some(.PageUp)
     return .None
   if not plain then return .None
+  -- Escape clears active search highlights in normal mode.
+  if code == KEY_ESCAPE then
+    return if has_search then .Some(.ClearSearch) else .None
   -- Start a 2-key prefix chord.
   if code == 93 or code == 91 or code == 103 then
     buf.pending = code
     return .None
+  -- Overlays, search, and copy shortcuts.
+  if code == 102 then return .Some(.OpenFilePicker)
+  if code == 32 or code == 58 then return .Some(.OpenCommandPalette)
+  if code == 47 then return .Some(.OpenSearch)
+  if code == 121 then return .Some(.CopyFilePath)
+  if code == 89 then return .Some(.CopyCurrentHunk)
   -- Single-key navigation and commands.
   if code == 106 or code == KEY_DOWN then
     case focus of
@@ -112,8 +173,10 @@ def map_key(mut buf : KeyBuffer, code : u32, mods : u8, kind : u8, focus : Focus
   else if code == 117 or code == KEY_PAGE_UP then .Some(.PageUp)
   else if code == KEY_HOME then .Some(.JumpTop)
   else if code == 71 or code == KEY_END then .Some(.JumpBottom)
-  else if code == 110 then .Some(.NextHunk)
-  else if code == 78 then .Some(.PrevHunk)
+  else if code == 110 then
+    if has_search then .Some(.NextMatch) else .Some(.NextHunk)
+  else if code == 78 then
+    if has_search then .Some(.PrevMatch) else .Some(.PrevHunk)
   else if code == 125 then .Some(.NextFile)
   else if code == 123 then .Some(.PrevFile)
   else if code == KEY_TAB then .Some(.ToggleFocus)

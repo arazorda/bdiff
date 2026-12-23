@@ -17,25 +17,63 @@ pub fn diff_viewport_rows(term_rows: u64) -> u64 {
     if term_rows > 3 { term_rows - 3 } else { 1 }
 }
 
-/// Maps one `terminal.Event` and current `focus` into an optional `pdiff_core.state.Action`.
-pub fn map_event(mut r#buf: KeyBuffer, ev: terminal.Event, focus: pdiff_core.state.FocusPane) -> Option<pdiff_core.state.Action> {
+/// Maps one `terminal.Event` with modal overlay priority into an optional `pdiff_core.state.Action`.
+pub fn map_event(mut r#buf: KeyBuffer, ev: terminal.Event, focus: pdiff_core.state.FocusPane, overlay: pdiff_core.model.OverlayMode, has_search: bool) -> Option<pdiff_core.state.Action> {
     match ev {
-        .Key { code, mods, kind, key: _, us_key: _ } => {
-            map_key(mut r#buf, code, mods, kind, focus)
-        }
-        .Mouse { kind, button: _, col: _, row: _, mods: _, sub_x: _, sub_y: _ } => {
-            if kind == terminal.MOUSE_SCROLL_UP { .Some(.ScrollBy { delta: -3 }) } else if kind == terminal.MOUSE_SCROLL_DOWN { .Some(.ScrollBy { delta: 3 }) } else { .None }
-        }
         .Resize { cols, rows, width: _, height: _, inband: _ } => {
             if cols > 0 && rows > 0 {
                 .Some(.SetViewport { rows: diff_viewport_rows(rows.to_u64()), cols: cols.to_u64() })
             } else { .None }
         }
+        .Key { code, mods, kind, key: _, us_key: _ } => {
+            if overlay != .None {
+                r#buf.pending = 0
+                map_overlay_key(code, mods, kind)
+            } else {
+                map_normal_key(mut r#buf, code, mods, kind, focus, has_search)
+            }
+        }
+        .Mouse { kind, button: _, col: _, row: _, mods: _, sub_x: _, sub_y: _ } => {
+            if overlay != .None { .None } else if kind == terminal.MOUSE_SCROLL_UP { .Some(.ScrollBy { delta: -3 }) } else if kind == terminal.MOUSE_SCROLL_DOWN { .Some(.ScrollBy { delta: 3 }) } else { .None }
+        }
         _ => .None,
     }
 }
 
-priv fn map_key(mut r#buf: KeyBuffer, code: u32, mods: u8, kind: u8, focus: pdiff_core.state.FocusPane) -> Option<pdiff_core.state.Action> {
+priv fn is_printable_scalar(code: u32) -> bool {
+    if code < 32 || code == 127 { false } else if code >= 0x80 && code < 0xa0 { false } else if code >= 0xd800 && code <= 0xf8ff { false } else { code <= 0x10ffff }
+}
+
+priv fn map_overlay_key(code: u32, mods: u8, kind: u8) -> Option<pdiff_core.state.Action> {
+    if kind == terminal.KEY_RELEASE { return .None }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let alt = (mods & terminal.MOD_ALT) != 0
+    let super_mod = (mods & terminal.MOD_SUPER) != 0
+    let plain = !ctrl && !alt && !super_mod
+    if ctrl && !alt && !super_mod && (code == 99 || code == 67 || code == 3) || code == 3 && !alt && !super_mod {
+        return .Some(.CloseOverlay)
+    }
+    if code == terminal.KEY_ESCAPE { return .Some(.CloseOverlay) }
+    if code == terminal.KEY_ENTER && plain { return .Some(.OverlayConfirm) }
+    if code == terminal.KEY_BACKSPACE && plain { return .Some(.OverlayBackspace) }
+    if code == terminal.KEY_UP && plain { return .Some(.OverlayUp) }
+    if code == terminal.KEY_DOWN && plain { return .Some(.OverlayDown) }
+    if ctrl && !alt && !super_mod {
+        if code == 107 || code == 75 || code == 112 || code == 80 || code == 11 || code == 16 {
+            return .Some(.OverlayUp)
+        }
+        if code == 106 || code == 74 || code == 110 || code == 78 || code == 10 || code == 14 {
+            return .Some(.OverlayDown)
+        }
+        return .None
+    }
+    if plain && is_printable_scalar(code) {
+        return .Some(.OverlayChar { ch: code })
+    };
+    .None
+}
+
+priv fn map_normal_key(mut r#buf: KeyBuffer, code: u32, mods: u8, kind: u8, focus: pdiff_core.state.FocusPane, has_search: bool) -> Option<pdiff_core.state.Action> {
     if kind == terminal.KEY_RELEASE { return .None }
     let ctrl = (mods & terminal.MOD_CTRL) != 0
     let alt = (mods & terminal.MOD_ALT) != 0
@@ -61,15 +99,24 @@ priv fn map_key(mut r#buf: KeyBuffer, code: u32, mods: u8, kind: u8, focus: pdif
         return .Some(.Quit)
     }
     if ctrl && !alt && !super_mod {
+        if code == 112 || code == 80 || code == 16 { return .Some(.OpenFilePicker) }
         if code == 100 || code == 68 || code == 4 { return .Some(.PageDown) }
         if code == 117 || code == 85 || code == 21 { return .Some(.PageUp) }
         return .None
     }
     if !plain { return .None }
+    if code == terminal.KEY_ESCAPE {
+        return if has_search { .Some(.ClearSearch) } else { .None }
+    }
     if code == 93 || code == 91 || code == 103 {
         r#buf.pending = code
         return .None
     }
+    if code == 102 { return .Some(.OpenFilePicker) }
+    if code == 32 || code == 58 { return .Some(.OpenCommandPalette) }
+    if code == 47 { return .Some(.OpenSearch) }
+    if code == 121 { return .Some(.CopyFilePath) }
+    if code == 89 { return .Some(.CopyCurrentHunk) }
     if code == 106 || code == terminal.KEY_DOWN {
         match focus {
             .Sidebar => .Some(.SidebarDown),
@@ -85,5 +132,9 @@ priv fn map_key(mut r#buf: KeyBuffer, code: u32, mods: u8, kind: u8, focus: pdif
             .Sidebar => .Some(.SidebarOpen),
             .Diff => .None,
         }
-    } else if code == 104 || code == terminal.KEY_LEFT { .Some(.ScrollX { delta: -4 }) } else if code == 108 || code == terminal.KEY_RIGHT { .Some(.ScrollX { delta: 4 }) } else if code == 48 { .Some(.ScrollXReset) } else if code == 115 { .Some(.ToggleViewMode) } else if code == 119 { .Some(.ToggleWrap) } else if code == 101 { .Some(.ExpandNearestGap) } else if code == 69 { .Some(.ExpandAllGaps) } else if code == 100 || code == terminal.KEY_PAGE_DOWN { .Some(.PageDown) } else if code == 117 || code == terminal.KEY_PAGE_UP { .Some(.PageUp) } else if code == terminal.KEY_HOME { .Some(.JumpTop) } else if code == 71 || code == terminal.KEY_END { .Some(.JumpBottom) } else if code == 110 { .Some(.NextHunk) } else if code == 78 { .Some(.PrevHunk) } else if code == 125 { .Some(.NextFile) } else if code == 123 { .Some(.PrevFile) } else if code == terminal.KEY_TAB { .Some(.ToggleFocus) } else if code == 98 { .Some(.ToggleSidebar) } else if code == 114 { .Some(.Reload) } else if code == 113 { .Some(.Quit) } else { .None }
+    } else if code == 104 || code == terminal.KEY_LEFT { .Some(.ScrollX { delta: -4 }) } else if code == 108 || code == terminal.KEY_RIGHT { .Some(.ScrollX { delta: 4 }) } else if code == 48 { .Some(.ScrollXReset) } else if code == 115 { .Some(.ToggleViewMode) } else if code == 119 { .Some(.ToggleWrap) } else if code == 101 { .Some(.ExpandNearestGap) } else if code == 69 { .Some(.ExpandAllGaps) } else if code == 100 || code == terminal.KEY_PAGE_DOWN { .Some(.PageDown) } else if code == 117 || code == terminal.KEY_PAGE_UP { .Some(.PageUp) } else if code == terminal.KEY_HOME { .Some(.JumpTop) } else if code == 71 || code == terminal.KEY_END { .Some(.JumpBottom) } else if code == 110 {
+        if has_search { .Some(.NextMatch) } else { .Some(.NextHunk) }
+    } else if code == 78 {
+        if has_search { .Some(.PrevMatch) } else { .Some(.PrevHunk) }
+    } else if code == 125 { .Some(.NextFile) } else if code == 123 { .Some(.PrevFile) } else if code == terminal.KEY_TAB { .Some(.ToggleFocus) } else if code == 98 { .Some(.ToggleSidebar) } else if code == 114 { .Some(.Reload) } else if code == 113 { .Some(.Quit) } else { .None }
 }
