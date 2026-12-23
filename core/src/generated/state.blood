@@ -57,6 +57,8 @@ pub enum Action {
     ToggleIgnoreWhitespace
     ToggleDiffAlgorithm
     SetDiffOpts { opts: pdiff_core.model.DiffOpts }
+    CycleTheme
+    SetThemeByName { idx: u64 }
     SetWatching { on: bool }
     WatchReload
     SetViewport { rows: u64, cols: u64 }
@@ -108,7 +110,7 @@ pub struct AppState {
 
 /// Built-in command palette catalog.
 pub fn default_commands() -> Vec<pdiff_core.model.CommandSpec> {
-    [pdiff_core.model.CommandSpec { id: .ToggleSplit, title: "Toggle split / unified view", shortcut: "s", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleWrap, title: "Toggle line wrap", shortcut: "w", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleSidebar, title: "Toggle file sidebar", shortcut: "b", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleIgnoreWhitespace, title: "Toggle ignore whitespace", shortcut: "W", category: "Diff" }, pdiff_core.model.CommandSpec { id: .ToggleDiffAlgorithm, title: "Toggle minimal diff algorithm", shortcut: "A", category: "Diff" }, pdiff_core.model.CommandSpec { id: .ExpandAllContext, title: "Expand all hidden context", shortcut: "E", category: "Diff" }, pdiff_core.model.CommandSpec { id: .CollapseAllDirs, title: "Collapse all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .ExpandAllDirs, title: "Expand all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .CopyFilePath, title: "Copy active file path", shortcut: "y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentHunk, title: "Copy current hunk patch", shortcut: "Y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentLine, title: "Copy current line text", shortcut: "", category: "Copy" }, pdiff_core.model.CommandSpec { id: .ReloadDiff, title: "Reload diff", shortcut: "r", category: "Diff" }, pdiff_core.model.CommandSpec { id: .NextHunk, title: "Jump to next hunk", shortcut: "]c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevHunk, title: "Jump to previous hunk", shortcut: "[c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .NextFile, title: "Next changed file", shortcut: "]f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevFile, title: "Previous changed file", shortcut: "[f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .Quit, title: "Quit pdiff", shortcut: "q", category: "App" }]
+    [pdiff_core.model.CommandSpec { id: .ToggleSplit, title: "Toggle split / unified view", shortcut: "s", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleWrap, title: "Toggle line wrap", shortcut: "w", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleSidebar, title: "Toggle file sidebar", shortcut: "b", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleIgnoreWhitespace, title: "Toggle ignore whitespace", shortcut: "W", category: "Diff" }, pdiff_core.model.CommandSpec { id: .ToggleDiffAlgorithm, title: "Toggle minimal diff algorithm", shortcut: "A", category: "Diff" }, pdiff_core.model.CommandSpec { id: .CycleTheme, title: "Cycle color theme", shortcut: "t", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemePierreDark, title: "Theme: Pierre Dark", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemePierreLight, title: "Theme: Pierre Light", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemeGithubDark, title: "Theme: GitHub Dark", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ThemeCatppuccinMocha, title: "Theme: Catppuccin Mocha", shortcut: "", category: "Theme" }, pdiff_core.model.CommandSpec { id: .ExpandAllContext, title: "Expand all hidden context", shortcut: "E", category: "Diff" }, pdiff_core.model.CommandSpec { id: .CollapseAllDirs, title: "Collapse all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .ExpandAllDirs, title: "Expand all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .CopyFilePath, title: "Copy active file path", shortcut: "y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentHunk, title: "Copy current hunk patch", shortcut: "Y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentLine, title: "Copy current line text", shortcut: "", category: "Copy" }, pdiff_core.model.CommandSpec { id: .ReloadDiff, title: "Reload diff", shortcut: "r", category: "Diff" }, pdiff_core.model.CommandSpec { id: .NextHunk, title: "Jump to next hunk", shortcut: "]c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevHunk, title: "Jump to previous hunk", shortcut: "[c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .NextFile, title: "Next changed file", shortcut: "]f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevFile, title: "Previous changed file", shortcut: "[f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .Quit, title: "Quit pdiff", shortcut: "q", category: "App" }]
 }
 
 /// Constructs initial `AppState` for `session` using `Theme.pierre_dark()`.
@@ -201,6 +203,33 @@ pub fn apply_loaded_diff(mut s: AppState, idx: u64, move loaded: pdiff_core.mode
             refresh_search(mut s, false)
         }
     }
+}
+
+/// Switches the active color `theme`, re-highlights `active_diff` and every cached file diff,
+/// and updates `s.status_msg`.
+pub fn set_theme(mut s: AppState, move t: pdiff_core.highlight.Theme) {
+    s.theme = move t
+    let taken = s.active_diff.take()
+    match move taken {
+        .None => (),
+        .Some(loaded) => {
+            pdiff_core.highlight.highlight_file_diff(mut loaded, s.theme)
+            s.active_diff = .Some(move loaded)
+        }
+    }
+    let i: u64 = 0
+    while i < s.cache.len() {
+        let entry = s.cache[i].take()
+        match move entry {
+            .None => (),
+            .Some(cached) => {
+                pdiff_core.highlight.highlight_file_diff(mut cached, s.theme)
+                s.cache[i] = .Some(move cached)
+            }
+        }
+        i += 1
+    }
+    s.status_msg = "Theme: ${s.theme.name}"
 }
 
 /// Pure state transition function returning the next `Effect` to execute.
@@ -467,6 +496,24 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
                 s.diff_opts = opts
                 apply_diff_opts_change(mut s, "")
             }
+        }
+        .CycleTheme => {
+            let next = pdiff_core.theme.next_builtin_theme(s.theme.name)
+            set_theme(mut s, move next);
+            .None
+        }
+        .SetThemeByName { idx } => {
+            let chosen = {
+                match idx {
+                    0 => pdiff_core.highlight.Theme.pierre_dark(),
+                    1 => pdiff_core.highlight.Theme.pierre_light(),
+                    2 => pdiff_core.highlight.Theme.github_dark(),
+                    3 => pdiff_core.highlight.Theme.catppuccin_mocha(),
+                    _ => pdiff_core.highlight.Theme.pierre_dark(),
+                }
+            }
+            set_theme(mut s, move chosen);
+            .None
         }
         .SetWatching { on } => {
             s.watching = on;
@@ -1192,11 +1239,11 @@ priv fn run_command(mut s: AppState, id: pdiff_core.model.CommandId) -> Effect {
         .ToggleSidebar => update(mut s, .ToggleSidebar),
         .ToggleIgnoreWhitespace => update(mut s, .ToggleIgnoreWhitespace),
         .ToggleDiffAlgorithm => update(mut s, .ToggleDiffAlgorithm),
-        .CycleTheme => .None,
-        .ThemePierreDark => .None,
-        .ThemePierreLight => .None,
-        .ThemeGithubDark => .None,
-        .ThemeCatppuccinMocha => .None,
+        .CycleTheme => update(mut s, .CycleTheme),
+        .ThemePierreDark => update(mut s, .SetThemeByName { idx: 0 }),
+        .ThemePierreLight => update(mut s, .SetThemeByName { idx: 1 }),
+        .ThemeGithubDark => update(mut s, .SetThemeByName { idx: 2 }),
+        .ThemeCatppuccinMocha => update(mut s, .SetThemeByName { idx: 3 }),
         .ExpandAllContext => update(mut s, .ExpandAllGaps),
         .CollapseAllDirs => update(mut s, .CollapseAllDirs),
         .ExpandAllDirs => update(mut s, .ExpandAllDirs),

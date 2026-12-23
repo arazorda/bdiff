@@ -12,7 +12,8 @@ import pdiff_core.model (
 
 import pdiff_core.state (
   AppState, Effect, active_hunk_header, apply_loaded_diff, apply_session, current_hunk_index,
-  default_commands, hunk_count, is_file_cached, max_scroll, selected_summary, total_rows, update,
+  default_commands, hunk_count, is_file_cached, max_scroll, selected_summary, set_theme,
+  total_rows, update,
 )
 
 def span_fg_for(row : DiffRow, needle : str) -> Option u32 =
@@ -557,7 +558,7 @@ test "state ExpandGap, ExpandNearestGap, and ExpandAllGaps rebuild and re-highli
 
 test "state fuzzy file picker and command palette filter, navigate, and execute" =
   let s = AppState.new(sample_session())
-  assert default_commands().len() == 17
+  assert default_commands().len() == 22
 
   -- OpenFilePicker lists all 3 files initially; typing "lib" filters to src/lib.ts (idx 1)
   assert update(mut s, .OpenFilePicker) == .None
@@ -580,7 +581,7 @@ test "state fuzzy file picker and command palette filter, navigate, and execute"
   -- OpenCommandPalette filters commands and executes ToggleSplit on Enter
   assert update(mut s, .OpenCommandPalette) == .None
   assert s.overlay == OverlayMode.CommandPalette
-  assert s.picker_hits.len() == 17
+  assert s.picker_hits.len() == 22
   type_ascii(mut s, "split")
   assert s.picker_hits.len() >= 1
   assert update(mut s, .OverlayConfirm) == .None
@@ -761,3 +762,84 @@ test "state diff options toggle cache and reload; watch reload preserves scroll 
   -- Applying a shorter reloaded diff clamps scroll_y safely
   apply_loaded_diff(mut s, 1, make_multi_hunk_diff("src/main.rs", 4))
   assert s.scroll_y == total_rows(s) - 1
+
+test "highlight_file_diff uses 30-lang lexer and populates lang_name for mbl, go, yaml, and shebang" =
+  let theme = Theme.pierre_dark()
+  let mbl = LoadedFileDiff {
+    path = "core/src/state.mbl",
+    rows = [
+      DiffRow.hunk_header("@@ -1,2 +1,2 @@"),
+      DiffRow.added(1, "pub def greet(name : str) -> str = \"hi\" -- note"),
+    ],
+  }
+  highlight_file_diff(mut mbl, theme)
+  assert mbl.lang_name == "blood-ml"
+  assert span_fg_for(mbl.rows[1], "pub") == .Some(theme.keyword)
+  assert span_fg_for(mbl.rows[1], "def") == .Some(theme.keyword)
+  assert span_fg_for(mbl.rows[1], "-- note") == .Some(theme.comment)
+
+  let go_diff = LoadedFileDiff {
+    path = "cmd/server.go",
+    rows = [DiffRow.added(1, "func main() { return }")],
+  }
+  highlight_file_diff(mut go_diff, theme)
+  assert go_diff.lang_name == "go"
+  assert span_fg_for(go_diff.rows[0], "func") == .Some(theme.keyword)
+
+  let yaml_diff = LoadedFileDiff {
+    path = "ci/pipeline.yaml",
+    rows = [DiffRow.added(1, "timeout: 30 # seconds")],
+  }
+  highlight_file_diff(mut yaml_diff, theme)
+  assert yaml_diff.lang_name == "yaml"
+  assert span_fg_for(yaml_diff.rows[0], "timeout") == .Some(theme.property)
+
+  let script = LoadedFileDiff {
+    path = "bin/deploy",
+    rows = [
+      DiffRow.context(1, 1, "#!/usr/bin/env python3"),
+      DiffRow.added(2, "def run(): return 1"),
+    ],
+  }
+  highlight_file_diff(mut script, theme)
+  assert script.lang_name == "python"
+  assert span_fg_for(script.rows[1], "def") == .Some(theme.keyword)
+
+test "state CycleTheme and set_theme re-highlight active and cached diffs immediately" =
+  let s = AppState.new(sample_session())
+  apply_loaded_diff(mut s, 0, make_split_diff("src/main.rs"))
+  assert update(mut s, .NextFile) == .LoadFile { idx = 1 }
+  apply_loaded_diff(mut s, 1, make_split_diff("src/lib.ts"))
+
+  -- Initially pierre-dark keyword color on active file (index 1)
+  case s.active_diff of
+    .Some(d) -> assert span_fg_for(d.rows[1], "let") == .Some(Theme.pierre_dark().keyword)
+    .None    -> assert false
+
+  -- CycleTheme switches pierre-dark -> pierre-light and re-highlights active + cached diffs
+  assert update(mut s, .CycleTheme) == .None
+  assert s.theme.name == "pierre-light"
+  assert s.theme.is_light
+  assert s.status_msg == "Theme: pierre-light"
+  case s.active_diff of
+    .Some(d) -> assert span_fg_for(d.rows[1], "let") == .Some(Theme.pierre_light().keyword)
+    .None    -> assert false
+
+  -- Switching back to cached file 0 shows pierre-light keyword colors (no stale dark colors!)
+  assert update(mut s, .PrevFile) == .None
+  case s.active_diff of
+    .Some(d) -> assert span_fg_for(d.rows[1], "let") == .Some(Theme.pierre_light().keyword)
+    .None    -> assert false
+
+  -- RunCommand dispatches built-in theme presets and set_theme accepts custom themes
+  assert update(mut s, .RunCommand { id = .ThemeCatppuccinMocha }) == .None
+  assert s.theme.name == "catppuccin-mocha"
+  case s.active_diff of
+    .Some(d) -> assert span_fg_for(d.rows[1], "let") == .Some(Theme.catppuccin_mocha().keyword)
+    .None    -> assert false
+
+  let custom = Theme.github_dark()
+  custom.name = "custom-test"
+  set_theme(mut s, move custom)
+  assert s.theme.name == "custom-test"
+  assert s.status_msg == "Theme: custom-test"

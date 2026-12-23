@@ -10,6 +10,7 @@ import pdiff_core.model (
 )
 
 import pdiff_core.search (search_diff)
+import pdiff_core.theme (next_builtin_theme)
 import pdiff_core.tree (FileTree, fuzzy_filter_commands, fuzzy_filter_files)
 
 --- Which pane currently receives keyboard navigation.
@@ -66,6 +67,8 @@ pub data Action
   | ToggleIgnoreWhitespace
   | ToggleDiffAlgorithm
   | SetDiffOpts { opts : DiffOpts }
+  | CycleTheme
+  | SetThemeByName { idx : u64 }
   | SetWatching { on : bool }
   | WatchReload
   | SetViewport { rows : u64, cols : u64 }
@@ -121,6 +124,11 @@ pub def default_commands() -> Vec CommandSpec =
     CommandSpec { id = .ToggleSidebar, title = "Toggle file sidebar", shortcut = "b", category = "View" },
     CommandSpec { id = .ToggleIgnoreWhitespace, title = "Toggle ignore whitespace", shortcut = "W", category = "Diff" },
     CommandSpec { id = .ToggleDiffAlgorithm, title = "Toggle minimal diff algorithm", shortcut = "A", category = "Diff" },
+    CommandSpec { id = .CycleTheme, title = "Cycle color theme", shortcut = "t", category = "Theme" },
+    CommandSpec { id = .ThemePierreDark, title = "Theme: Pierre Dark", shortcut = "", category = "Theme" },
+    CommandSpec { id = .ThemePierreLight, title = "Theme: Pierre Light", shortcut = "", category = "Theme" },
+    CommandSpec { id = .ThemeGithubDark, title = "Theme: GitHub Dark", shortcut = "", category = "Theme" },
+    CommandSpec { id = .ThemeCatppuccinMocha, title = "Theme: Catppuccin Mocha", shortcut = "", category = "Theme" },
     CommandSpec { id = .ExpandAllContext, title = "Expand all hidden context", shortcut = "E", category = "Diff" },
     CommandSpec { id = .CollapseAllDirs, title = "Collapse all folders", shortcut = "", category = "Tree" },
     CommandSpec { id = .ExpandAllDirs, title = "Expand all folders", shortcut = "", category = "Tree" },
@@ -221,6 +229,27 @@ pub def apply_loaded_diff(mut s : AppState, idx : u64, move loaded : LoadedFileD
     clamp_scroll_in_bounds(mut s)
     if not s.search_query.is_empty() then
       refresh_search(mut s, false)
+
+--- Switches the active color `theme`, re-highlights `active_diff` and every cached file diff,
+--- and updates `s.status_msg`.
+pub def set_theme(mut s : AppState, move t : Theme) =
+  s.theme = move t
+  let taken = s.active_diff.take()
+  case move taken of
+    .None -> ()
+    .Some(loaded) ->
+      highlight_file_diff(mut loaded, s.theme)
+      s.active_diff = .Some(move loaded)
+  let i : u64 = 0
+  while i < s.cache.len()
+    let entry = s.cache[i].take()
+    case move entry of
+      .None -> ()
+      .Some(cached) ->
+        highlight_file_diff(mut cached, s.theme)
+        s.cache[i] = .Some(move cached)
+    i += 1
+  s.status_msg = "Theme: ${s.theme.name}"
 
 --- Pure state transition function returning the next `Effect` to execute.
 pub def update(mut s : AppState, action : Action) -> Effect =
@@ -431,6 +460,20 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       else
         s.diff_opts = opts
         apply_diff_opts_change(mut s, "")
+    .CycleTheme ->
+      let next = next_builtin_theme(s.theme.name)
+      set_theme(mut s, move next)
+      .None
+    .SetThemeByName { idx } ->
+      let chosen =
+        case idx of
+          0 -> Theme.pierre_dark()
+          1 -> Theme.pierre_light()
+          2 -> Theme.github_dark()
+          3 -> Theme.catppuccin_mocha()
+          _ -> Theme.pierre_dark()
+      set_theme(mut s, move chosen)
+      .None
     .SetWatching { on } ->
       s.watching = on
       .None
@@ -983,11 +1026,11 @@ def run_command(mut s : AppState, id : CommandId) -> Effect =
     .ToggleSidebar -> update(mut s, .ToggleSidebar)
     .ToggleIgnoreWhitespace -> update(mut s, .ToggleIgnoreWhitespace)
     .ToggleDiffAlgorithm -> update(mut s, .ToggleDiffAlgorithm)
-    .CycleTheme -> .None
-    .ThemePierreDark -> .None
-    .ThemePierreLight -> .None
-    .ThemeGithubDark -> .None
-    .ThemeCatppuccinMocha -> .None
+    .CycleTheme -> update(mut s, .CycleTheme)
+    .ThemePierreDark -> update(mut s, .SetThemeByName { idx = 0 })
+    .ThemePierreLight -> update(mut s, .SetThemeByName { idx = 1 })
+    .ThemeGithubDark -> update(mut s, .SetThemeByName { idx = 2 })
+    .ThemeCatppuccinMocha -> update(mut s, .SetThemeByName { idx = 3 })
     .ExpandAllContext -> update(mut s, .ExpandAllGaps)
     .CollapseAllDirs -> update(mut s, .CollapseAllDirs)
     .ExpandAllDirs -> update(mut s, .ExpandAllDirs)

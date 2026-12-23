@@ -1,0 +1,388 @@
+--- Built-in theme registry, cycling, and VS Code / TextMate JSONC theme loader.
+--- Pure, zero UI dependencies, using `std.json` and `pkg/color`.
+module pdiff_core.theme
+
+import color (Rgba, from_rgba_u32, parse_hex, to_rgba_u32)
+import pdiff_core.highlight (Theme)
+import pdiff_core.model (rgba_a)
+import std.json (Bad, Cursor, Kind)
+
+--- Failure loading or parsing an external VS Code JSONC theme.
+pub data ThemeError
+  = InvalidJson { message : str }
+  | EmptyTheme
+  | Io { message : str }
+  deriving Eq, Show
+
+--- Human-readable description of `err`.
+pub def ThemeError.describe(err : ThemeError) -> str =
+  case err of
+    .InvalidJson { message } -> "invalid theme JSON: ${message}"
+    .EmptyTheme -> "theme defines neither colors nor tokenColors"
+    .Io { message } -> "cannot read theme file: ${message}"
+
+--- Ordered list of built-in theme names.
+pub def builtin_theme_names() -> Vec str =
+  ["pierre-dark", "pierre-light", "github-dark", "catppuccin-mocha"]
+
+--- Resolves a built-in theme by name or alias (case-insensitive).
+pub def builtin_theme(name : str) -> Option Theme =
+  let key = name.trim()
+  if eq_ci(key, "pierre-dark") or eq_ci(key, "dark") or eq_ci(key, "pierre") then
+    .Some(Theme.pierre_dark())
+  else if eq_ci(key, "pierre-light") or eq_ci(key, "light") then
+    .Some(Theme.pierre_light())
+  else if eq_ci(key, "github-dark") or eq_ci(key, "github") then
+    .Some(Theme.github_dark())
+  else if eq_ci(key, "catppuccin-mocha") or eq_ci(key, "catppuccin") or eq_ci(key, "mocha") then
+    .Some(Theme.catppuccin_mocha())
+  else .None
+
+--- Cycles to the next built-in theme (`pierre-dark` -> `pierre-light` -> `github-dark` -> `catppuccin-mocha`).
+pub def next_builtin_theme(current_name : str) -> Theme =
+  let key = current_name.trim()
+  if eq_ci(key, "pierre-dark") then Theme.pierre_light()
+  else if eq_ci(key, "pierre-light") then Theme.github_dark()
+  else if eq_ci(key, "github-dark") then Theme.catppuccin_mocha()
+  else Theme.pierre_dark()
+
+--- Parses a CSS/VS Code hex color (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`) into `0xRRGGBBAA`.
+pub def parse_hex_color(s : str) -> Option u32 =
+  let trimmed = s.trim()
+  parse_hex(trimmed)
+
+--- Alpha-blends `fg_rgba` over opaque `bg_rgba` in linear sRGB, returning opaque `0xRRGGBBFF`.
+pub def blend_over(fg_rgba, bg_rgba : u32) -> u32 =
+  let a_byte = rgba_a(fg_rgba)
+  if a_byte == 255u8 then return fg_rgba
+  if a_byte == 0u8 then return bg_rgba | 0xffu32
+  let fg = from_rgba_u32(fg_rgba)
+  let bg = from_rgba_u32(bg_rgba)
+  let a = fg.a
+  let inv = 1.0f32 - a
+  to_rgba_u32(Rgba.new(fg.r * a + bg.r * inv, fg.g * a + bg.g * inv, fg.b * a + bg.b * inv, 1.0f32))
+
+--- True when `rgba` has light-background relative luminance in linear sRGB.
+pub def is_light_color(rgba : u32) -> bool =
+  let c = from_rgba_u32(rgba)
+  0.2126f32 * c.r + 0.7152f32 * c.g + 0.0722f32 * c.b > 0.22f32
+
+--- Strips `//` line comments, `/* ... */` block comments, and trailing commas before `}` or `]`
+--- while preserving JSON string literals verbatim.
+pub def strip_jsonc(raw : str) -> str =
+  let no_comments = strip_jsonc_comments(raw)
+  strip_trailing_commas(no_comments)
+
+--- Parses a VS Code / TextMate JSONC theme string into a complete `Theme`, using
+--- `Theme.pierre_light()` or `Theme.pierre_dark()` as baseline so partial themes stay crisp.
+pub def parse_vscode_theme(raw : str, fallback_name : str) -> Theme
+  fails ThemeError =
+  let cleaned = strip_jsonc(raw)
+  try
+    parse_vscode_json(cleaned, fallback_name)?
+  catch
+    ThemeError.InvalidJson { message } -> fail ThemeError.InvalidJson { message }
+    ThemeError.EmptyTheme -> fail ThemeError.EmptyTheme
+    ThemeError.Io { message } -> fail ThemeError.Io { message }
+    err -> fail ThemeError.InvalidJson { message = err.format() }
+
+def parse_vscode_json(cleaned : str, fallback_name : str) -> Theme
+  fails Bad, ThemeError =
+  let root = Cursor.new(cleaned)
+  let _ = root.raw()?
+  if root.kind()? != Kind.Object then
+    fail ThemeError.InvalidJson { message = "root JSON value must be an object" }
+  let has_colors = root.opt_field("colors")?.is_some()
+  let has_tokens = root.opt_field("tokenColors")?.is_some()
+  if not has_colors and not has_tokens then
+    fail ThemeError.EmptyTheme
+  let raw_name = root.opt_str("name")? ?? ""
+  let theme_name =
+    if not raw_name.trim().is_empty() then raw_name.trim().clone()
+    else if not fallback_name.trim().is_empty() then fallback_name.trim().clone()
+    else "custom"
+  let type_str = root.opt_str("type")? ?? ""
+  let explicit_bg = find_editor_bg(root)?
+  let light =
+    if eq_ci(type_str, "light") or eq_ci(type_str, "hclight") then true
+    else if eq_ci(type_str, "dark") or eq_ci(type_str, "hcdark") then false
+    else
+      case explicit_bg of
+        .Some(bg_c) -> is_light_color(bg_c)
+        .None       -> false
+  let t = if light then Theme.pierre_light() else Theme.pierre_dark()
+  t.name = theme_name
+  t.is_light = light
+  case explicit_bg of
+    .Some(bg_c) -> t.bg = bg_c | 0xffu32
+    .None       -> ()
+  case root.opt_field("colors")? of
+    .Some(colors_cur) ->
+      if colors_cur.kind()? == Kind.Object then
+        apply_vscode_colors(colors_cur, mut t)?
+    .None -> ()
+  case root.opt_field("tokenColors")? of
+    .Some(tokens_cur) ->
+      if tokens_cur.kind()? == Kind.Array then
+        apply_vscode_token_colors(tokens_cur, mut t)?
+    .None -> ()
+  t
+
+def find_editor_bg(root : Cursor) -> Option u32
+  fails Bad =
+  case root.opt_field("colors")? of
+    .None -> .None
+    .Some(c) ->
+      if c.kind()? != Kind.Object then return .None
+      case c.opt_str("editor.background")? of
+        .Some(hex) -> parse_hex_color(hex)
+        .None      -> .None
+
+def apply_vscode_colors(colors_cur : Cursor, mut t : Theme)
+  fails Bad =
+  -- Pass 1: surfaces and base foregrounds
+  let c1 = colors_cur
+  while c1.next_field()? is .Some(f)
+    if f.value.kind()? != Kind.Str then continue
+    let val = f.value.as_str()?
+    let parsed = case parse_hex_color(val) of
+      .Some(col) -> col
+      .None      -> continue
+    if f.key_eq("editor.foreground") then
+      let fg = blend_over(parsed, t.bg)
+      t.fg = fg
+      t.plain = fg
+      t.variable = fg
+    else if f.key_eq("sideBar.background") then
+      t.surface = blend_over(parsed, t.bg)
+    else if f.key_eq("editorWidget.background") then
+      t.overlay_bg = blend_over(parsed, t.bg)
+    else if f.key_eq("sideBar.border") or f.key_eq("panel.border") then
+      t.border = blend_over(parsed, t.bg)
+    else if f.key_eq("editorLineNumber.foreground") then
+      let muted = blend_over(parsed, t.bg)
+      t.fg_muted = muted
+      t.notice_fg = muted
+    else if f.key_eq("focusBorder") then
+      let acc = blend_over(parsed, t.bg)
+      t.accent = acc
+      t.overlay_border = acc
+      t.expand_fg = acc
+    else if f.key_eq("editorGroupHeader.tabsBackground") then
+      let hdr = blend_over(parsed, t.bg)
+      t.header_bg = hdr
+      t.sticky_bg = hdr
+    else if f.key_eq("diffEditor.insertedLineBackground") then
+      t.add_bg = blend_over(parsed, t.bg)
+    else if f.key_eq("diffEditor.removedLineBackground") then
+      t.del_bg = blend_over(parsed, t.bg)
+    else if f.key_eq("diffEditor.diagonalFill") then
+      t.filler_bg = blend_over(parsed, t.bg)
+    else if f.key_eq("editorGutter.addedBackground") or f.key_eq("gitDecoration.addedResourceForeground") then
+      let c = blend_over(parsed, t.bg)
+      t.add_gutter_fg = c
+      t.status_added = c
+    else if f.key_eq("editorGutter.deletedBackground") or f.key_eq("gitDecoration.deletedResourceForeground") then
+      let c = blend_over(parsed, t.bg)
+      t.del_gutter_fg = c
+      t.status_deleted = c
+    else if f.key_eq("gitDecoration.modifiedResourceForeground") then
+      t.status_modified = blend_over(parsed, t.bg)
+    else if f.key_eq("gitDecoration.untrackedResourceForeground") then
+      t.status_untracked = blend_over(parsed, t.bg)
+    else if f.key_eq("gitDecoration.conflictingResourceForeground") then
+      t.status_conflict = blend_over(parsed, t.bg)
+    else if f.key_eq("gitDecoration.renamedResourceForeground") then
+      t.status_renamed = blend_over(parsed, t.bg)
+    else if f.key_eq("editor.findMatchBackground") then
+      t.search_active_bg = blend_over(parsed, t.bg)
+      t.search_active_fg = if is_light_color(t.search_active_bg) then 0x1f2328ff else 0x0d1117ff
+    else if f.key_eq("editor.findMatchHighlightBackground") then
+      t.search_match_bg = blend_over(parsed, t.bg)
+  -- Pass 2: layered overlays that blend over `surface`, `add_bg`, or `del_bg`
+  let c2 = colors_cur
+  while c2.next_field()? is .Some(f)
+    if f.value.kind()? != Kind.Str then continue
+    let val = f.value.as_str()?
+    let parsed = case parse_hex_color(val) of
+      .Some(col) -> col
+      .None      -> continue
+    if f.key_eq("list.activeSelectionBackground") then
+      t.selection_bg = blend_over(parsed, t.surface)
+    else if f.key_eq("diffEditor.insertedTextBackground") then
+      t.add_word_bg = blend_over(parsed, t.add_bg)
+    else if f.key_eq("diffEditor.removedTextBackground") then
+      t.del_word_bg = blend_over(parsed, t.del_bg)
+
+def apply_vscode_token_colors(tokens_cur : Cursor, mut t : Theme)
+  fails Bad =
+  let arr = tokens_cur
+  while arr.next_elem()? is .Some(entry)
+    if entry.kind()? != Kind.Object then continue
+    let settings = case entry.opt_field("settings")? of
+      .Some(s) -> s
+      .None    -> continue
+    if settings.kind()? != Kind.Object then continue
+    let fg_hex = case settings.opt_str("foreground")? of
+      .Some(s) -> s
+      .None    -> continue
+    let fg = case parse_hex_color(fg_hex) of
+      .Some(col) -> blend_over(col, t.bg)
+      .None      -> continue
+    case entry.opt_field("scope")? of
+      .None -> ()
+      .Some(scope_cur) ->
+        case scope_cur.kind()? of
+          .Str ->
+            let raw_scope = scope_cur.as_str()?
+            apply_scope_list(raw_scope, fg, mut t)
+          .Array ->
+            let sc_arr = scope_cur
+            while sc_arr.next_elem()? is .Some(el)
+              if el.kind()? == Kind.Str then
+                let s = el.as_str()?
+                apply_scope_list(s, fg, mut t)
+          _ -> ()
+
+def apply_scope_list(scope_csv : str, fg : u32, mut t : Theme) =
+  for part in scope_csv.split(",")
+    let sc = part.trim()
+    if not sc.is_empty() then
+      apply_single_scope(sc, fg, mut t)
+
+def scope_matches(sc, prefix : str) -> bool =
+  if sc.len() < prefix.len() then return false
+  for i in 0u64..prefix.len()
+    if ascii_lower(sc.byte(i)) != ascii_lower(prefix.byte(i)) then return false
+  sc.len() == prefix.len() or sc.byte(prefix.len()) == '.' or sc.byte(prefix.len()) == ' '
+
+def apply_single_scope(sc : str, fg : u32, mut t : Theme) =
+  if scope_matches(sc, "comment") then
+    t.comment = fg
+  else if scope_matches(sc, "string") then
+    t.string_lit = fg
+  else if scope_matches(sc, "constant.numeric") then
+    t.number = fg
+  else if scope_matches(sc, "keyword.operator") then
+    t.operator = fg
+  else if scope_matches(sc, "keyword") or scope_matches(sc, "storage") then
+    t.keyword = fg
+  else if scope_matches(sc, "entity.name.type")
+    or scope_matches(sc, "entity.name.class")
+    or scope_matches(sc, "entity.name.struct")
+    or scope_matches(sc, "entity.name.enum")
+    or scope_matches(sc, "support.type")
+    or scope_matches(sc, "support.class") then
+    t.ty = fg
+  else if scope_matches(sc, "entity.name.function")
+    or scope_matches(sc, "support.function")
+    or scope_matches(sc, "meta.function-call") then
+    t.func = fg
+  else if scope_matches(sc, "variable.parameter") then
+    t.parameter = fg
+  else if scope_matches(sc, "variable.other.property")
+    or scope_matches(sc, "variable.other.member")
+    or scope_matches(sc, "entity.other.attribute-name")
+    or scope_matches(sc, "support.type.property-name") then
+    t.property = fg
+  else if scope_matches(sc, "constant.language") or scope_matches(sc, "constant") then
+    t.constant = fg
+  else if scope_matches(sc, "variable") then
+    t.variable = fg
+  else if scope_matches(sc, "punctuation") then
+    t.punctuation = fg
+  else if scope_matches(sc, "markup.inserted") then
+    t.addition = fg
+  else if scope_matches(sc, "markup.deleted") then
+    t.deletion = fg
+  else if scope_matches(sc, "markup.heading") or scope_matches(sc, "meta.diff.header") then
+    t.info = fg
+
+def strip_jsonc_comments(raw : str) -> str =
+  let n = raw.len()
+  let out = std.bytes.Bytes.with_capacity(n)
+  let i : u64 = 0
+  let in_str = false
+  let escaped = false
+  while i < n
+    let b = raw.byte(i)
+    if in_str then
+      out.push_byte(b)
+      if escaped then
+        escaped = false
+      else if b == '\\' then
+        escaped = true
+      else if b == '"' then
+        in_str = false
+      i += 1
+    else if b == '"' then
+      in_str = true
+      out.push_byte(b)
+      i += 1
+    else if b == '/' and i + 1 < n and raw.byte(i + 1) == '/' then
+      i += 2
+      while i < n and raw.byte(i) != '\n'
+        i += 1
+    else if b == '/' and i + 1 < n and raw.byte(i + 1) == '*' then
+      i += 2
+      while i < n
+        let cb = raw.byte(i)
+        if cb == '*' and i + 1 < n and raw.byte(i + 1) == '/' then
+          i += 2
+          break
+        if cb == '\n' then out.push_byte('\n')
+        i += 1
+    else
+      out.push_byte(b)
+      i += 1
+  std.text.from_utf8_lossy(out.view_of())
+
+def is_json_ws(b : u8) -> bool =
+  b == ' ' or b == '\t' or b == '\n' or b == '\r'
+
+def strip_trailing_commas(src : str) -> str =
+  let n = src.len()
+  let out = std.bytes.Bytes.with_capacity(n)
+  let i : u64 = 0
+  let in_str = false
+  let escaped = false
+  while i < n
+    let b = src.byte(i)
+    if in_str then
+      out.push_byte(b)
+      if escaped then
+        escaped = false
+      else if b == '\\' then
+        escaped = true
+      else if b == '"' then
+        in_str = false
+      i += 1
+    else if b == '"' then
+      in_str = true
+      out.push_byte(b)
+      i += 1
+    else if b == ',' then
+      let j = i + 1
+      while j < n and is_json_ws(src.byte(j))
+        j += 1
+      if j < n and (src.byte(j) == '}' or src.byte(j) == ']') then
+        i += 1
+      else
+        out.push_byte(b)
+        i += 1
+    else
+      out.push_byte(b)
+      i += 1
+  std.text.from_utf8_lossy(out.view_of())
+
+def ascii_lower(b : u8) -> u8 =
+  if b >= 65 and b <= 90 then b + 32 else b
+
+def eq_ci(a, b : str) -> bool =
+  if a.len() != b.len() then false
+  else
+    let i : u64 = 0
+    while i < a.len()
+      if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) then return false
+      i += 1
+    true

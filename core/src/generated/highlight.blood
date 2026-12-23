@@ -4,6 +4,8 @@ namespace pdiff_core.highlight
 /// Pierre-inspired color palette in packed `0xRRGGBBAA` (`0` = inherit/unset).
 @derive(Eq, Show)
 pub struct Theme {
+    pub name: str = "pierre-dark"
+    pub is_light: bool = false
     pub bg: u32
     pub surface: u32
     pub surface_alt: u32
@@ -58,7 +60,22 @@ pub struct Theme {
 
 /// Default Pierre-inspired crisp dark theme.
 pub fn Theme.pierre_dark() -> Theme {
-    Theme { bg: 0x0d1117ff, surface: 0x131820ff, surface_alt: 0x1a202bff, border: 0x262e3dff, fg: 0xe6edf3ff, fg_muted: 0x7d8590ff, accent: 0x58a6ffff, selection_bg: 0x1f2d42ff, header_bg: 0x161b24ff, sticky_bg: 0x19202dff, tree_dir_fg: 0x8bb9feff, overlay_bg: 0x161c26ff, overlay_border: 0x58a6ffff, add_bg: 0x12261eff, add_word_bg: 0x1f5236ff, add_gutter_fg: 0x3fb950ff, del_bg: 0x2a161aff, del_word_bg: 0x5a232bff, del_gutter_fg: 0xf85149ff, filler_bg: 0x11151dff, hunk_bg: 0x151e2eff, hunk_fg: 0x79c0ffff, expand_fg: 0x6cb6ffff, notice_fg: 0x8b949eff, search_match_bg: 0x3d3014ff, search_active_bg: 0xe3b341ff, search_active_fg: 0x0d1117ff, status_added: 0x3fb950ff, status_modified: 0xd29922ff, status_deleted: 0xf85149ff, status_renamed: 0xbc8cffff, status_copied: 0x56d4ddff, status_untracked: 0x79c0ffff, status_conflict: 0xf0883eff, keyword: 0xff7b72ff, string_lit: 0xa5d6ffff, comment: 0x768390ff, number: 0x79c0ffff, ty: 0xffa657ff, func: 0xd2a8ffff, property: 0x7ee787ff, parameter: 0xffa657ff, variable: 0xe6edf3ff, constant: 0x79c0ffff, operator: 0xff7b72ff, punctuation: 0x9da7b3ff, addition: 0x56d364ff, deletion: 0xff7b72ff, info: 0x79c0ffff, plain: 0xe6edf3ff }
+    Theme { name: "pierre-dark", is_light: false, bg: 0x0d1117ff, surface: 0x131820ff, surface_alt: 0x1a202bff, border: 0x262e3dff, fg: 0xe6edf3ff, fg_muted: 0x7d8590ff, accent: 0x58a6ffff, selection_bg: 0x1f2d42ff, header_bg: 0x161b24ff, sticky_bg: 0x19202dff, tree_dir_fg: 0x8bb9feff, overlay_bg: 0x161c26ff, overlay_border: 0x58a6ffff, add_bg: 0x12261eff, add_word_bg: 0x1f5236ff, add_gutter_fg: 0x3fb950ff, del_bg: 0x2a161aff, del_word_bg: 0x5a232bff, del_gutter_fg: 0xf85149ff, filler_bg: 0x11151dff, hunk_bg: 0x151e2eff, hunk_fg: 0x79c0ffff, expand_fg: 0x6cb6ffff, notice_fg: 0x8b949eff, search_match_bg: 0x3d3014ff, search_active_bg: 0xe3b341ff, search_active_fg: 0x0d1117ff, status_added: 0x3fb950ff, status_modified: 0xd29922ff, status_deleted: 0xf85149ff, status_renamed: 0xbc8cffff, status_copied: 0x56d4ddff, status_untracked: 0x79c0ffff, status_conflict: 0xf0883eff, keyword: 0xff7b72ff, string_lit: 0xa5d6ffff, comment: 0x768390ff, number: 0x79c0ffff, ty: 0xffa657ff, func: 0xd2a8ffff, property: 0x7ee787ff, parameter: 0xffa657ff, variable: 0xe6edf3ff, constant: 0x79c0ffff, operator: 0xff7b72ff, punctuation: 0x9da7b3ff, addition: 0x56d364ff, deletion: 0xff7b72ff, info: 0x79c0ffff, plain: 0xe6edf3ff }
+}
+
+/// Pierre-inspired crisp daylight theme with high-contrast diff tints.
+pub fn Theme.pierre_light() -> Theme {
+    Theme { name: "pierre-light", is_light: true, bg: 0xffffffff, surface: 0xf6f8faff, surface_alt: 0xeaeef2ff, border: 0xd0d7deff, fg: 0x1f2328ff, fg_muted: 0x656d76ff, accent: 0x0969daff, selection_bg: 0xddf4ffff, header_bg: 0xf6f8faff, sticky_bg: 0xeef2f6ff, tree_dir_fg: 0x0969daff, overlay_bg: 0xffffffff, overlay_border: 0x0969daff, add_bg: 0xe6ffecff, add_word_bg: 0xabf2bcff, add_gutter_fg: 0x1a7f37ff, del_bg: 0xffebe9ff, del_word_bg: 0xffcecbff, del_gutter_fg: 0xcf222eff, filler_bg: 0xf6f8faff, hunk_bg: 0xddf4ffff, hunk_fg: 0x0969daff, expand_fg: 0x0550aeff, notice_fg: 0x656d76ff, search_match_bg: 0xfff8c5ff, search_active_bg: 0xd4a72cff, search_active_fg: 0x1f2328ff, status_added: 0x1a7f37ff, status_modified: 0x9a6700ff, status_deleted: 0xcf222eff, status_renamed: 0x8250dfff, status_copied: 0x1b7c83ff, status_untracked: 0x0969daff, status_conflict: 0xbc4c00ff, keyword: 0xcf222eff, string_lit: 0x0a3069ff, comment: 0x6e7781ff, number: 0x0550aeff, ty: 0x953800ff, func: 0x8250dfff, property: 0x116329ff, parameter: 0x953800ff, variable: 0x1f2328ff, constant: 0x0550aeff, operator: 0xcf222eff, punctuation: 0x57606aff, addition: 0x1a7f37ff, deletion: 0xcf222eff, info: 0x0969daff, plain: 0x1f2328ff }
+}
+
+/// Authentic GitHub Dark Default theme.
+pub fn Theme.github_dark() -> Theme {
+    Theme { name: "github-dark", is_light: false, bg: 0x0d1117ff, surface: 0x161b22ff, surface_alt: 0x21262dff, border: 0x30363dff, fg: 0xc9d1d9ff, fg_muted: 0x8b949eff, accent: 0x58a6ffff, selection_bg: 0x132c54ff, header_bg: 0x161b22ff, sticky_bg: 0x1c2128ff, tree_dir_fg: 0x79c0ffff, overlay_bg: 0x161b22ff, overlay_border: 0x58a6ffff, add_bg: 0x0f2d1eff, add_word_bg: 0x1d5b37ff, add_gutter_fg: 0x3fb950ff, del_bg: 0x34161aff, del_word_bg: 0x6b252cff, del_gutter_fg: 0xf85149ff, filler_bg: 0x13171eff, hunk_bg: 0x12263aff, hunk_fg: 0x58a6ffff, expand_fg: 0x79c0ffff, notice_fg: 0x8b949eff, search_match_bg: 0x3b2e10ff, search_active_bg: 0xd29922ff, search_active_fg: 0x0d1117ff, status_added: 0x3fb950ff, status_modified: 0xd29922ff, status_deleted: 0xf85149ff, status_renamed: 0xd2a8ffff, status_copied: 0x56d4ddff, status_untracked: 0x58a6ffff, status_conflict: 0xdb6d28ff, keyword: 0xff7b72ff, string_lit: 0xa5d6ffff, comment: 0x8b949eff, number: 0x79c0ffff, ty: 0xffa657ff, func: 0xd2a8ffff, property: 0x79c0ffff, parameter: 0xffa657ff, variable: 0xc9d1d9ff, constant: 0x79c0ffff, operator: 0xff7b72ff, punctuation: 0x8b949eff, addition: 0x56d364ff, deletion: 0xffa198ff, info: 0x79c0ffff, plain: 0xc9d1d9ff }
+}
+
+/// Authentic Catppuccin Mocha dark pastel theme.
+pub fn Theme.catppuccin_mocha() -> Theme {
+    Theme { name: "catppuccin-mocha", is_light: false, bg: 0x1e1e2eff, surface: 0x181825ff, surface_alt: 0x313244ff, border: 0x45475aff, fg: 0xcdd6f4ff, fg_muted: 0xa6adc8ff, accent: 0x89b4faff, selection_bg: 0x313244ff, header_bg: 0x181825ff, sticky_bg: 0x242537ff, tree_dir_fg: 0x89b4faff, overlay_bg: 0x181825ff, overlay_border: 0xcba6f7ff, add_bg: 0x22332cff, add_word_bg: 0x335346ff, add_gutter_fg: 0xa6e3a1ff, del_bg: 0x38242fff, del_word_bg: 0x5c3445ff, del_gutter_fg: 0xf38ba8ff, filler_bg: 0x1a1a28ff, hunk_bg: 0x242942ff, hunk_fg: 0x89b4faff, expand_fg: 0x94e2d5ff, notice_fg: 0x9399b2ff, search_match_bg: 0x453b2cff, search_active_bg: 0xf9e2afff, search_active_fg: 0x1e1e2eff, status_added: 0xa6e3a1ff, status_modified: 0xf9e2afff, status_deleted: 0xf38ba8ff, status_renamed: 0xcba6f7ff, status_copied: 0x94e2d5ff, status_untracked: 0x89dcebff, status_conflict: 0xfab387ff, keyword: 0xcba6f7ff, string_lit: 0xa6e3a1ff, comment: 0x6c7086ff, number: 0xfab387ff, ty: 0xf9e2afff, func: 0x89b4faff, property: 0x94e2d5ff, parameter: 0xeba0acff, variable: 0xcdd6f4ff, constant: 0xfab387ff, operator: 0x89dcebff, punctuation: 0x9399b2ff, addition: 0xa6e3a1ff, deletion: 0xf38ba8ff, info: 0x89b4faff, plain: 0xcdd6f4ff }
 }
 
 /// Maps a file status badge to its theme color.
@@ -98,9 +115,25 @@ pub fn tone_style(tone: syntax.Tone, theme: Theme) -> pdiff_core.model.SpanStyle
     }
 }
 
-/// Detects the syntax language for a file path from its extension or filename.
+/// Detects the `pkg/syntax` language for a file path (kept for backward compatibility).
 pub fn detect_lang(path: str) -> syntax.Lang {
-    syntax.lang_from_name(lexer_name_for_path(path))
+    match pdiff_core.lex.detect_lang_id(path) {
+        .Blood | .BloodMl => syntax.Lang.Blood,
+        .Rust => syntax.Lang.Rust,
+        .WebScript => syntax.Lang.WebScript,
+        .Python => syntax.Lang.Python,
+        .Shell => syntax.Lang.Shell,
+        .Json => syntax.Lang.Json,
+        .C | .Cpp => syntax.Lang.C,
+        .Sql => syntax.Lang.Sql,
+        .Diff => syntax.Lang.Diff,
+        _ => syntax.Lang.Plain,
+    }
+}
+
+/// Detects the full 30-language `pdiff_core.lex.LangId` for a file path.
+pub fn detect_lang_id(path: str) -> pdiff_core.lex.LangId {
+    pdiff_core.lex.detect_lang_id(path)
 }
 
 /// Splits and merges `spans` with sorted `intraline` byte ranges, applying `word_bg` while
@@ -149,16 +182,15 @@ pub fn merge_intraline_spans(spans: Vec<pdiff_core.model.StyledSpan>, intraline:
     out
 }
 
-/// Highlights every row in `loaded` in place using separate old-side and new-side lexers,
-/// layering `add_word_bg` / `del_word_bg` over syntax spans wherever `row.intraline` is present.
-/// 
-/// Context lines advance both lexers (short-circuiting to one pass when both lexers are equal),
-/// deleted lines advance only the old lexer, and added lines advance only the new lexer so
-/// multi-line comments and strings on one side never corrupt the other side.
+/// Highlights every row in `loaded` in place using the 30-language stateful `pdiff_core.lex`
+/// engine with separate old-side and new-side states, sets `loaded.lang_name`, and layers
+/// `add_word_bg` / `del_word_bg` over syntax spans wherever `row.intraline` is present.
 pub fn highlight_file_diff(mut loaded: pdiff_core.model.LoadedFileDiff, theme: Theme) {
-    let name = lexer_name_for_path(loaded.path)
-    let old_lex: syntax.Lexer = syntax.start(name)
-    let new_lex: syntax.Lexer = syntax.start(name)
+    let first_line = first_code_line(loaded)
+    let lang = pdiff_core.lex.detect_lang_with_shebang(loaded.path, first_line)
+    loaded.lang_name = pdiff_core.lex.lang_name(lang)
+    let old_state = pdiff_core.lex.LexState.initial()
+    let new_state = pdiff_core.lex.LexState.initial()
     let raw: Vec<syntax.Span> = []
     let scratch: Vec<syntax.Span> = []
     let hunk_style = pdiff_core.model.SpanStyle { fg: theme.hunk_fg, bold: true }
@@ -167,8 +199,8 @@ pub fn highlight_file_diff(mut loaded: pdiff_core.model.LoadedFileDiff, theme: T
         row.spans = []
         match row.kind {
             .HunkHeader => {
-                old_lex.reset()
-                new_lex.reset()
+                old_state.reset()
+                new_state.reset()
                 if row.text.len() > 0 {
                     row.spans.push(pdiff_core.model.StyledSpan { start: 0, end: row.text.len(), style: hunk_style })
                 }
@@ -179,24 +211,24 @@ pub fn highlight_file_diff(mut loaded: pdiff_core.model.LoadedFileDiff, theme: T
                 }
             }
             .Context => {
-                if old_lex == new_lex {
-                    syntax.lex_line(mut new_lex, row.text, mut raw)
-                    old_lex = new_lex
+                if old_state == new_state {
+                    pdiff_core.lex.lex_line(lang, mut new_state, row.text, mut raw)
+                    old_state = new_state.clone()
                 } else {
-                    syntax.lex_line(mut old_lex, row.text, mut scratch)
-                    syntax.lex_line(mut new_lex, row.text, mut raw)
+                    pdiff_core.lex.lex_line(lang, mut old_state, row.text, mut scratch)
+                    pdiff_core.lex.lex_line(lang, mut new_state, row.text, mut raw)
                 }
                 push_styled(raw, theme, mut row.spans)
             }
             .Deleted => {
-                syntax.lex_line(mut old_lex, row.text, mut raw)
+                pdiff_core.lex.lex_line(lang, mut old_state, row.text, mut raw)
                 push_styled(raw, theme, mut row.spans)
                 if !row.intraline.is_empty() {
                     row.spans = merge_intraline_spans(row.spans, row.intraline, row.text.len(), theme.del_word_bg, theme.plain)
                 }
             }
             .Added => {
-                syntax.lex_line(mut new_lex, row.text, mut raw)
+                pdiff_core.lex.lex_line(lang, mut new_state, row.text, mut raw)
                 push_styled(raw, theme, mut row.spans)
                 if !row.intraline.is_empty() {
                     row.spans = merge_intraline_spans(row.spans, row.intraline, row.text.len(), theme.add_word_bg, theme.plain)
@@ -206,60 +238,28 @@ pub fn highlight_file_diff(mut loaded: pdiff_core.model.LoadedFileDiff, theme: T
     }
 }
 
+priv fn first_code_line(loaded: pdiff_core.model.LoadedFileDiff) -> str {
+    if !loaded.new_lines.is_empty() && !loaded.new_lines[0].is_empty() {
+        return loaded.new_lines[0].clone()
+    }
+    if !loaded.old_lines.is_empty() && !loaded.old_lines[0].is_empty() {
+        return loaded.old_lines[0].clone()
+    }
+    for row in loaded.rows {
+        match row.kind {
+            .Context | .Added | .Deleted => {
+                if !row.text.is_empty() { return row.text.clone() }
+            }
+            .HunkHeader | .Notice => (),
+        }
+    }
+    ""
+}
+
 priv fn push_styled(raw: Vec<syntax.Span>, theme: Theme, mut out: Vec<pdiff_core.model.StyledSpan>) {
     for sp in raw {
         if sp.end > sp.start {
             out.push(pdiff_core.model.StyledSpan { start: sp.start, end: sp.end, style: tone_style(sp.tone, theme) })
         }
-    }
-}
-
-priv fn lexer_name_for_path(path: str) -> str {
-    let base = path_basename(path)
-    if is_shell_filename(base) { "sh" } else {
-        let ext = path_extension(base)
-        if ext.is_empty() { "plain" } else if eq_ci(ext, "blood") || eq_ci(ext, "mbl") { "blood" } else if eq_ci(ext, "rs") { "rust" } else if eq_ci(ext, "tsx") { "tsx" } else if eq_ci(ext, "jsx") { "jsx" } else if eq_ci(ext, "ts") || eq_ci(ext, "mts") || eq_ci(ext, "cts") { "ts" } else if eq_ci(ext, "js") || eq_ci(ext, "mjs") || eq_ci(ext, "cjs") { "js" } else if eq_ci(ext, "py") || eq_ci(ext, "pyi") || eq_ci(ext, "pyw") { "python" } else if eq_ci(ext, "sh") || eq_ci(ext, "bash") || eq_ci(ext, "zsh") || eq_ci(ext, "ksh") || eq_ci(ext, "fish") { "sh" } else if eq_ci(ext, "json") || eq_ci(ext, "jsonc") || eq_ci(ext, "json5") { "json" } else if eq_ci(ext, "c") || eq_ci(ext, "h") || eq_ci(ext, "cc") || eq_ci(ext, "cpp") || eq_ci(ext, "cxx") || eq_ci(ext, "hpp") || eq_ci(ext, "hxx") || eq_ci(ext, "hh") || eq_ci(ext, "m") || eq_ci(ext, "mm") { "c" } else if eq_ci(ext, "sql") { "sql" } else if eq_ci(ext, "diff") || eq_ci(ext, "patch") { "diff" } else { "plain" }
-    }
-}
-
-priv fn is_shell_filename(base: str) -> bool {
-    eq_ci(base, ".bashrc") || eq_ci(base, ".zshrc") || eq_ci(base, ".bash_profile") || eq_ci(base, ".zprofile") || eq_ci(base, ".profile") || eq_ci(base, "bashrc") || eq_ci(base, "zshrc")
-}
-
-priv fn path_basename(path: str) -> view str from { path } {
-    let n = path.len()
-    let start: u64 = 0
-    let i: u64 = 0
-    while i < n {
-        let b = path.byte(i)
-        if b == 47 || b == 92 { start = i + 1 }
-        i += 1
-    }
-    path[start..n]
-}
-
-priv fn path_extension(base: str) -> view str from { base } {
-    let n = base.len()
-    let dot: u64 = 0
-    let i: u64 = 1
-    while i < n {
-        if base.byte(i) == 46 { dot = i }
-        i += 1
-    }
-    if dot > 0 && dot + 1 < n { base[(dot + 1)..n] } else { base[n..n] }
-}
-
-priv fn ascii_lower(b: u8) -> u8 {
-    if b >= 65 && b <= 90 { b + 32 } else { b }
-}
-
-priv fn eq_ci(a: str, b: str) -> bool {
-    if a.len() != b.len() { false } else {
-        let i: u64 = 0
-        while i < a.len() {
-            if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { return false }
-            i += 1
-        }
-        true
     }
 }

@@ -1,11 +1,18 @@
---- Renderer-agnostic syntax highlighting and theme palette for `pdiff`.
+--- Renderer-agnostic syntax highlighting and curated theme palettes for `pdiff`.
 module pdiff_core.highlight
 
-import syntax (Lang, Lexer, Span, Tone, lang_from_name, lex_line, start)
+import pdiff_core.lex (
+  LangId, LexState, detect_lang_id as lex_detect_lang_id, detect_lang_with_shebang,
+  lang_name as lex_lang_name, lex_line as lex_lang_line,
+)
+
 import pdiff_core.model (FileStatus, IntralineSpan, LoadedFileDiff, SpanStyle, StyledSpan)
+import syntax (Lang, Span, Tone)
 
 --- Pierre-inspired color palette in packed `0xRRGGBBAA` (`0` = inherit/unset).
 pub record Theme
+  pub name : str = "pierre-dark"
+  pub is_light : bool = false
   -- UI chrome
   pub bg : u32
   pub surface : u32
@@ -64,6 +71,8 @@ pub record Theme
 --- Default Pierre-inspired crisp dark theme.
 pub def Theme.pierre_dark() -> Theme =
   Theme {
+    name = "pierre-dark",
+    is_light = false,
     bg = 0x0d1117ff,
     surface = 0x131820ff,
     surface_alt = 0x1a202bff,
@@ -116,6 +125,177 @@ pub def Theme.pierre_dark() -> Theme =
     plain = 0xe6edf3ff,
   }
 
+--- Pierre-inspired crisp daylight theme with high-contrast diff tints.
+pub def Theme.pierre_light() -> Theme =
+  Theme {
+    name = "pierre-light",
+    is_light = true,
+    bg = 0xffffffff,
+    surface = 0xf6f8faff,
+    surface_alt = 0xeaeef2ff,
+    border = 0xd0d7deff,
+    fg = 0x1f2328ff,
+    fg_muted = 0x656d76ff,
+    accent = 0x0969daff,
+    selection_bg = 0xddf4ffff,
+    header_bg = 0xf6f8faff,
+    sticky_bg = 0xeef2f6ff,
+    tree_dir_fg = 0x0969daff,
+    overlay_bg = 0xffffffff,
+    overlay_border = 0x0969daff,
+    add_bg = 0xe6ffecff,
+    add_word_bg = 0xabf2bcff,
+    add_gutter_fg = 0x1a7f37ff,
+    del_bg = 0xffebe9ff,
+    del_word_bg = 0xffcecbff,
+    del_gutter_fg = 0xcf222eff,
+    filler_bg = 0xf6f8faff,
+    hunk_bg = 0xddf4ffff,
+    hunk_fg = 0x0969daff,
+    expand_fg = 0x0550aeff,
+    notice_fg = 0x656d76ff,
+    search_match_bg = 0xfff8c5ff,
+    search_active_bg = 0xd4a72cff,
+    search_active_fg = 0x1f2328ff,
+    status_added = 0x1a7f37ff,
+    status_modified = 0x9a6700ff,
+    status_deleted = 0xcf222eff,
+    status_renamed = 0x8250dfff,
+    status_copied = 0x1b7c83ff,
+    status_untracked = 0x0969daff,
+    status_conflict = 0xbc4c00ff,
+    keyword = 0xcf222eff,
+    string_lit = 0x0a3069ff,
+    comment = 0x6e7781ff,
+    number = 0x0550aeff,
+    ty = 0x953800ff,
+    func = 0x8250dfff,
+    property = 0x116329ff,
+    parameter = 0x953800ff,
+    variable = 0x1f2328ff,
+    constant = 0x0550aeff,
+    operator = 0xcf222eff,
+    punctuation = 0x57606aff,
+    addition = 0x1a7f37ff,
+    deletion = 0xcf222eff,
+    info = 0x0969daff,
+    plain = 0x1f2328ff,
+  }
+
+--- Authentic GitHub Dark Default theme.
+pub def Theme.github_dark() -> Theme =
+  Theme {
+    name = "github-dark",
+    is_light = false,
+    bg = 0x0d1117ff,
+    surface = 0x161b22ff,
+    surface_alt = 0x21262dff,
+    border = 0x30363dff,
+    fg = 0xc9d1d9ff,
+    fg_muted = 0x8b949eff,
+    accent = 0x58a6ffff,
+    selection_bg = 0x132c54ff,
+    header_bg = 0x161b22ff,
+    sticky_bg = 0x1c2128ff,
+    tree_dir_fg = 0x79c0ffff,
+    overlay_bg = 0x161b22ff,
+    overlay_border = 0x58a6ffff,
+    add_bg = 0x0f2d1eff,
+    add_word_bg = 0x1d5b37ff,
+    add_gutter_fg = 0x3fb950ff,
+    del_bg = 0x34161aff,
+    del_word_bg = 0x6b252cff,
+    del_gutter_fg = 0xf85149ff,
+    filler_bg = 0x13171eff,
+    hunk_bg = 0x12263aff,
+    hunk_fg = 0x58a6ffff,
+    expand_fg = 0x79c0ffff,
+    notice_fg = 0x8b949eff,
+    search_match_bg = 0x3b2e10ff,
+    search_active_bg = 0xd29922ff,
+    search_active_fg = 0x0d1117ff,
+    status_added = 0x3fb950ff,
+    status_modified = 0xd29922ff,
+    status_deleted = 0xf85149ff,
+    status_renamed = 0xd2a8ffff,
+    status_copied = 0x56d4ddff,
+    status_untracked = 0x58a6ffff,
+    status_conflict = 0xdb6d28ff,
+    keyword = 0xff7b72ff,
+    string_lit = 0xa5d6ffff,
+    comment = 0x8b949eff,
+    number = 0x79c0ffff,
+    ty = 0xffa657ff,
+    func = 0xd2a8ffff,
+    property = 0x79c0ffff,
+    parameter = 0xffa657ff,
+    variable = 0xc9d1d9ff,
+    constant = 0x79c0ffff,
+    operator = 0xff7b72ff,
+    punctuation = 0x8b949eff,
+    addition = 0x56d364ff,
+    deletion = 0xffa198ff,
+    info = 0x79c0ffff,
+    plain = 0xc9d1d9ff,
+  }
+
+--- Authentic Catppuccin Mocha dark pastel theme.
+pub def Theme.catppuccin_mocha() -> Theme =
+  Theme {
+    name = "catppuccin-mocha",
+    is_light = false,
+    bg = 0x1e1e2eff,
+    surface = 0x181825ff,
+    surface_alt = 0x313244ff,
+    border = 0x45475aff,
+    fg = 0xcdd6f4ff,
+    fg_muted = 0xa6adc8ff,
+    accent = 0x89b4faff,
+    selection_bg = 0x313244ff,
+    header_bg = 0x181825ff,
+    sticky_bg = 0x242537ff,
+    tree_dir_fg = 0x89b4faff,
+    overlay_bg = 0x181825ff,
+    overlay_border = 0xcba6f7ff,
+    add_bg = 0x22332cff,
+    add_word_bg = 0x335346ff,
+    add_gutter_fg = 0xa6e3a1ff,
+    del_bg = 0x38242fff,
+    del_word_bg = 0x5c3445ff,
+    del_gutter_fg = 0xf38ba8ff,
+    filler_bg = 0x1a1a28ff,
+    hunk_bg = 0x242942ff,
+    hunk_fg = 0x89b4faff,
+    expand_fg = 0x94e2d5ff,
+    notice_fg = 0x9399b2ff,
+    search_match_bg = 0x453b2cff,
+    search_active_bg = 0xf9e2afff,
+    search_active_fg = 0x1e1e2eff,
+    status_added = 0xa6e3a1ff,
+    status_modified = 0xf9e2afff,
+    status_deleted = 0xf38ba8ff,
+    status_renamed = 0xcba6f7ff,
+    status_copied = 0x94e2d5ff,
+    status_untracked = 0x89dcebff,
+    status_conflict = 0xfab387ff,
+    keyword = 0xcba6f7ff,
+    string_lit = 0xa6e3a1ff,
+    comment = 0x6c7086ff,
+    number = 0xfab387ff,
+    ty = 0xf9e2afff,
+    func = 0x89b4faff,
+    property = 0x94e2d5ff,
+    parameter = 0xeba0acff,
+    variable = 0xcdd6f4ff,
+    constant = 0xfab387ff,
+    operator = 0x89dcebff,
+    punctuation = 0x9399b2ff,
+    addition = 0xa6e3a1ff,
+    deletion = 0xf38ba8ff,
+    info = 0x89b4faff,
+    plain = 0xcdd6f4ff,
+  }
+
 --- Maps a file status badge to its theme color.
 pub def status_color(status : FileStatus, theme : Theme) -> u32 =
   case status of
@@ -149,9 +329,22 @@ pub def tone_style(tone : Tone, theme : Theme) -> SpanStyle =
     .Deletion    -> SpanStyle.with_fg(theme.deletion)
     .Info        -> SpanStyle.with_fg(theme.info)
 
---- Detects the syntax language for a file path from its extension or filename.
+--- Detects the `pkg/syntax` language for a file path (kept for backward compatibility).
 pub def detect_lang(path : str) -> Lang =
-  lang_from_name(lexer_name_for_path(path))
+  case lex_detect_lang_id(path) of
+    .Blood | .BloodMl -> Lang.Blood
+    .Rust -> Lang.Rust
+    .WebScript -> Lang.WebScript
+    .Python -> Lang.Python
+    .Shell -> Lang.Shell
+    .Json -> Lang.Json
+    .C | .Cpp -> Lang.C
+    .Sql -> Lang.Sql
+    .Diff -> Lang.Diff
+    _ -> Lang.Plain
+
+--- Detects the full 30-language `pdiff_core.lex.LangId` for a file path.
+pub def detect_lang_id(path : str) -> LangId = lex_detect_lang_id(path)
 
 --- Splits and merges `spans` with sorted `intraline` byte ranges, applying `word_bg` while
 --- preserving each token's syntax foreground and font attributes.
@@ -205,16 +398,15 @@ pub def merge_intraline_spans(
           if seg_end >= is_hi then j += 1
   out
 
---- Highlights every row in `loaded` in place using separate old-side and new-side lexers,
---- layering `add_word_bg` / `del_word_bg` over syntax spans wherever `row.intraline` is present.
----
---- Context lines advance both lexers (short-circuiting to one pass when both lexers are equal),
---- deleted lines advance only the old lexer, and added lines advance only the new lexer so
---- multi-line comments and strings on one side never corrupt the other side.
+--- Highlights every row in `loaded` in place using the 30-language stateful `pdiff_core.lex`
+--- engine with separate old-side and new-side states, sets `loaded.lang_name`, and layers
+--- `add_word_bg` / `del_word_bg` over syntax spans wherever `row.intraline` is present.
 pub def highlight_file_diff(mut loaded : LoadedFileDiff, theme : Theme) =
-  let name = lexer_name_for_path(loaded.path)
-  let old_lex : Lexer = start(name)
-  let new_lex : Lexer = start(name)
+  let first_line = first_code_line(loaded)
+  let lang = detect_lang_with_shebang(loaded.path, first_line)
+  loaded.lang_name = lex_lang_name(lang)
+  let old_state = LexState.initial()
+  let new_state = LexState.initial()
   let raw : Vec Span = []
   let scratch : Vec Span = []
   let hunk_style = SpanStyle { fg = theme.hunk_fg, bold = true }
@@ -223,93 +415,45 @@ pub def highlight_file_diff(mut loaded : LoadedFileDiff, theme : Theme) =
     row.spans = []
     case row.kind of
       .HunkHeader ->
-        old_lex.reset()
-        new_lex.reset()
+        old_state.reset()
+        new_state.reset()
         if row.text.len() > 0 then
           row.spans.push(StyledSpan { start = 0, end = row.text.len(), style = hunk_style })
       .Notice ->
         if row.text.len() > 0 then
           row.spans.push(StyledSpan { start = 0, end = row.text.len(), style = notice_style })
       .Context ->
-        if old_lex == new_lex then
-          lex_line(mut new_lex, row.text, mut raw)
-          old_lex = new_lex
+        if old_state == new_state then
+          lex_lang_line(lang, mut new_state, row.text, mut raw)
+          old_state = new_state.clone()
         else
-          lex_line(mut old_lex, row.text, mut scratch)
-          lex_line(mut new_lex, row.text, mut raw)
+          lex_lang_line(lang, mut old_state, row.text, mut scratch)
+          lex_lang_line(lang, mut new_state, row.text, mut raw)
         push_styled(raw, theme, mut row.spans)
       .Deleted ->
-        lex_line(mut old_lex, row.text, mut raw)
+        lex_lang_line(lang, mut old_state, row.text, mut raw)
         push_styled(raw, theme, mut row.spans)
         if not row.intraline.is_empty() then
           row.spans = merge_intraline_spans(row.spans, row.intraline, row.text.len(), theme.del_word_bg, theme.plain)
       .Added ->
-        lex_line(mut new_lex, row.text, mut raw)
+        lex_lang_line(lang, mut new_state, row.text, mut raw)
         push_styled(raw, theme, mut row.spans)
         if not row.intraline.is_empty() then
           row.spans = merge_intraline_spans(row.spans, row.intraline, row.text.len(), theme.add_word_bg, theme.plain)
+
+def first_code_line(loaded : LoadedFileDiff) -> str =
+  if not loaded.new_lines.is_empty() and not loaded.new_lines[0].is_empty() then
+    return loaded.new_lines[0].clone()
+  if not loaded.old_lines.is_empty() and not loaded.old_lines[0].is_empty() then
+    return loaded.old_lines[0].clone()
+  for row in loaded.rows
+    case row.kind of
+      .Context | .Added | .Deleted ->
+        if not row.text.is_empty() then return row.text.clone()
+      .HunkHeader | .Notice -> ()
+  ""
 
 def push_styled(raw : Vec Span, theme : Theme, mut out : Vec StyledSpan) =
   for sp in raw
     if sp.end > sp.start then
       out.push(StyledSpan { start = sp.start, end = sp.end, style = tone_style(sp.tone, theme) })
-
-def lexer_name_for_path(path : str) -> str =
-  let base = path_basename(path)
-  if is_shell_filename(base) then "sh"
-  else
-    let ext = path_extension(base)
-    if ext.is_empty() then "plain"
-    else if eq_ci(ext, "blood") or eq_ci(ext, "mbl") then "blood"
-    else if eq_ci(ext, "rs") then "rust"
-    else if eq_ci(ext, "tsx") then "tsx"
-    else if eq_ci(ext, "jsx") then "jsx"
-    else if eq_ci(ext, "ts") or eq_ci(ext, "mts") or eq_ci(ext, "cts") then "ts"
-    else if eq_ci(ext, "js") or eq_ci(ext, "mjs") or eq_ci(ext, "cjs") then "js"
-    else if eq_ci(ext, "py") or eq_ci(ext, "pyi") or eq_ci(ext, "pyw") then "python"
-    else if eq_ci(ext, "sh") or eq_ci(ext, "bash") or eq_ci(ext, "zsh") or eq_ci(ext, "ksh") or eq_ci(ext, "fish") then "sh"
-    else if eq_ci(ext, "json") or eq_ci(ext, "jsonc") or eq_ci(ext, "json5") then "json"
-    else if eq_ci(ext, "c") or eq_ci(ext, "h") or eq_ci(ext, "cc") or eq_ci(ext, "cpp") or eq_ci(ext, "cxx") or eq_ci(ext, "hpp") or eq_ci(ext, "hxx") or eq_ci(ext, "hh") or eq_ci(ext, "m") or eq_ci(ext, "mm") then "c"
-    else if eq_ci(ext, "sql") then "sql"
-    else if eq_ci(ext, "diff") or eq_ci(ext, "patch") then "diff"
-    else "plain"
-
-def is_shell_filename(base : str) -> bool =
-  eq_ci(base, ".bashrc")
-    or eq_ci(base, ".zshrc")
-    or eq_ci(base, ".bash_profile")
-    or eq_ci(base, ".zprofile")
-    or eq_ci(base, ".profile")
-    or eq_ci(base, "bashrc")
-    or eq_ci(base, "zshrc")
-
-def path_basename(path : str) -> view str from path =
-  let n = path.len()
-  let start : u64 = 0
-  let i : u64 = 0
-  while i < n
-    let b = path.byte(i)
-    if b == 47 or b == 92 then start = i + 1
-    i += 1
-  path[start..n]
-
-def path_extension(base : str) -> view str from base =
-  let n = base.len()
-  let dot : u64 = 0
-  let i : u64 = 1
-  while i < n
-    if base.byte(i) == 46 then dot = i
-    i += 1
-  if dot > 0 and dot + 1 < n then base[dot + 1..n] else base[n..n]
-
-def ascii_lower(b : u8) -> u8 =
-  if b >= 65 and b <= 90 then b + 32 else b
-
-def eq_ci(a, b : str) -> bool =
-  if a.len() != b.len() then false
-  else
-    let i : u64 = 0
-    while i < a.len()
-      if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) then return false
-      i += 1
-    true
