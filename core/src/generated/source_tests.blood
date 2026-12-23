@@ -361,3 +361,69 @@ test "expand_all_gaps reveals every hidden line and updates split_rows" {
     assert !pdiff_core.diff_view.expand_all_gaps(mut d)
     assert !pdiff_core.diff_view.expand_gap(mut d, 0, 0)
 }
+
+test "build_file_diff_with supports IgnoreAll whitespace and Minimal algorithm" {
+    let old_txt = "  let x = 1\n  let y = 2\n"
+    let new_txt = "let   x=1\n\tlet  y = 2\n"
+    let exact = pdiff_core.diff_view.build_file_diff_with("ws.mbl", old_txt, new_txt, 3, pdiff_core.model.DiffOpts {})
+    assert exact.added == 2 && exact.deleted == 2
+    let ignored = pdiff_core.diff_view.build_file_diff_with("ws.mbl", old_txt, new_txt, 3, pdiff_core.model.DiffOpts { space: pdiff_core.model.SpaceMode.IgnoreAll })
+    assert ignored.added == 0 && ignored.deleted == 0
+    assert ignored.rows[0].text == "No text differences"
+    let minimal = pdiff_core.diff_view.build_file_diff_with("min.mbl", "a\nb\nc\nd\n", "a\nx\nc\nd\n", 3, pdiff_core.model.DiffOpts { algo: pdiff_core.model.AlgoMode.Minimal })
+    assert minimal.added == 1 && minimal.deleted == 1
+}
+
+test "pair_renames_pure detects exact OID, edited >=50%, and keeps <50% separate" {
+    let oid_same = git.Oid.hash_object(git.ObjectFormat.Sha1, git.ObjectKind.Blob, "identical\n")
+    let oid_old_edit = git.Oid.hash_object(git.ObjectFormat.Sha1, git.ObjectKind.Blob, "a\nb\nc\nd\ne\n")
+    let oid_new_edit = git.Oid.hash_object(git.ObjectFormat.Sha1, git.ObjectKind.Blob, "a\nb\nc\nd\nE\n")
+    let oid_unrel_a = git.Oid.hash_object(git.ObjectFormat.Sha1, git.ObjectKind.Blob, "foo\nbar\nbaz\n")
+    let oid_unrel_b = git.Oid.hash_object(git.ObjectFormat.Sha1, git.ObjectKind.Blob, "111\n222\n333\n")
+    let files: Vec<pdiff_core.model.FileSummary> = [pdiff_core.model.FileSummary { path: "old/exact.mbl", status: .Deleted, old_oid: .Some(oid_same) }, pdiff_core.model.FileSummary { path: "new/exact.mbl", status: .Added, new_oid: .Some(oid_same) }, pdiff_core.model.FileSummary { path: "old/moved.mbl", status: .Deleted, old_oid: .Some(oid_old_edit) }, pdiff_core.model.FileSummary { path: "new/moved.mbl", status: .Added, new_oid: .Some(oid_new_edit) }, pdiff_core.model.FileSummary { path: "old/gone.mbl", status: .Deleted, old_oid: .Some(oid_unrel_a) }, pdiff_core.model.FileSummary { path: "new/fresh.mbl", status: .Added, new_oid: .Some(oid_unrel_b) }]
+    let b_old_edit: Vec<u8> = ['a', '\n', 'b', '\n', 'c', '\n', 'd', '\n', 'e', '\n']
+    let b_new_edit: Vec<u8> = ['a', '\n', 'b', '\n', 'c', '\n', 'd', '\n', 'E', '\n']
+    let b_unrel_a: Vec<u8> = ['f', 'o', 'o', '\n', 'b', 'a', 'r', '\n']
+    let b_unrel_b: Vec<u8> = ['1', '1', '1', '\n', '2', '2', '2', '\n']
+    let del_texts: Vec<Option<Vec<u8>>> = [.None, .Some(b_old_edit), .Some(b_unrel_a)]
+    let add_texts: Vec<Option<Vec<u8>>> = [.None, .Some(b_new_edit), .Some(b_unrel_b)]
+    pdiff_core.source.pair_renames_pure(mut files, del_texts, add_texts, false)
+    assert files.len() == 4
+    assert files[0].path == "new/exact.mbl"
+    assert files[0].status == pdiff_core.model.FileStatus.Renamed
+    assert files[0].old_path == .Some("old/exact.mbl")
+    assert files[0].similarity == 100
+    assert files[1].path == "new/fresh.mbl" && files[1].status == pdiff_core.model.FileStatus.Added
+    assert files[2].path == "new/moved.mbl"
+    assert files[2].status == pdiff_core.model.FileStatus.Renamed
+    assert files[2].old_path == .Some("old/moved.mbl")
+    assert files[2].similarity == 80
+    assert files[3].path == "old/gone.mbl" && files[3].status == pdiff_core.model.FileStatus.Deleted
+    assert pdiff_core.source.line_similarity_pct("a\nb\nc\nd\n", "a\nb\nc\nX\n") == 75
+    assert pdiff_core.source.line_similarity_pct("foo\n", "bar\n") == 0
+}
+
+test "load_patch_file reads and parses a multi-file patch under MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/patches")?
+        std.sys.write_text("/patches/demo.patch", "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n")?
+        let parsed = pdiff_core.source.load_patch_file("/patches/demo.patch")?
+        assert parsed.session.files.len() == 1
+        assert parsed.session.files[0].path == "a.txt"
+        assert parsed.diffs[0].added == 1 && parsed.diffs[0].deleted == 1
+        let sess = pdiff_core.source.load_session("/patches", .PatchFile { path: "demo.patch" })?
+        assert sess.files.len() == 1
+    }
+}
+
+test "load_session MergeBase and load_file_diff_with work on real mlblood repo" {
+    provide { std.sys.SystemFs } {
+        let mb = pdiff_core.source.load_session("/Users/givigelashvili/Development/mlblood", .MergeBase { from: "HEAD~1", to: "HEAD" })?
+        assert mb.title == "HEAD~1...HEAD"
+        if mb.files.len() > 0 {
+            let loaded = pdiff_core.source.load_file_diff_with(mb, 0, pdiff_core.source.DEFAULT_CONTEXT, pdiff_core.model.DiffOpts { space: pdiff_core.model.SpaceMode.IgnoreAll, algo: pdiff_core.model.AlgoMode.Minimal })?
+            assert loaded.path == mb.files[0].path
+            assert loaded.rows.len() > 0
+        }
+    }
+}

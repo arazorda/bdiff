@@ -7,6 +7,13 @@ pub const DEFAULT_CONTEXT: u64 = 3
 /// Maximum worktree or standalone file size read into memory (64 MiB).
 pub const MAX_FILE_BYTES: u64 = 67_108_864
 
+/// Bounds for Pass-2 content-similarity rename detection.
+priv const RENAME_MAX_CANDIDATES: u64 = 64
+
+priv const RENAME_MAX_BYTES: u64 = 524_288
+
+priv const RENAME_MIN_PCT: u8 = 50
+
 /// Git mode mask for submodule / gitlink entries (`S_IFGITLINK`).
 priv const MODE_KIND_MASK: u32 = 0xF000
 
@@ -187,6 +194,18 @@ priv fn peel_rev_tree(mut store: git.object.Store, oid: git.Oid, rev: str) -> gi
     }
 }
 
+priv fn merge_base_checked(mut store: git.object.Store, a: git.Oid, b: git.Oid, rev_label: str) -> Option<git.Oid> needs { std.sys.Fs } fails { SourceError } {
+    try {
+        git.rev.merge_base(mut store, a, b)?
+    } catch {
+        git.Error.BadRevSpec | git.Error.ObjectNotFound => {
+            fail SourceError.BadRevision { rev: rev_label.clone() }
+        }
+        std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
+        e => fail git_err(e),
+    }
+}
+
 priv fn read_commit_tree(mut store: git.object.Store, oid: git.Oid) -> git.Oid needs { std.sys.Fs } fails { SourceError } {
     let c = try {
         store.read_commit(oid)?
@@ -256,6 +275,312 @@ priv fn stat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fa
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } | std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => .None,
         std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
     }
+}
+
+@overflow(wrap)
+priv fn hash_line_bytes(line: [u8]) -> u64 {
+    let h: u64 = std.hash.FNV_BASIS
+    for i in 0u64..line.len {
+        h = (h ^ line[i].to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+    }
+    h
+}
+
+priv fn hash_lines_sorted(data: [u8]) -> Vec<u64> {
+    let hashes: Vec<u64> = []
+    let pos: u64 = 0
+    let n = data.len
+    while pos < n {
+        let nl = std.bytes.find_byte(data, pos, n, '\n')
+        let hi = if nl < n { nl } else { n }
+        let end = if hi > pos && data[hi - 1] == '\r' { hi - 1 } else { hi }
+        hashes.push(hash_line_bytes(data[pos..end]))
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    hashes.sort()
+    hashes
+}
+
+priv fn sorted_hash_similarity(a: Vec<u64>, b: Vec<u64>) -> u8 {
+    let na = a.len()
+    let nb = b.len()
+    if na == 0 || nb == 0 { return 0u8 }
+    let i: u64 = 0
+    let j: u64 = 0
+    let common: u64 = 0
+    while i < na && j < nb {
+        if a[i] == b[j] {
+            common += 1
+            i += 1
+            j += 1
+        } else if a[i] < b[j] {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    let denom = if na > nb { na } else { nb }
+    let pct = common * 100 / denom
+    if pct > 100 { 100u8 } else { pct.to_u8() }
+}
+
+/// Computes line-hash multiset similarity percentage (0..100) between two text byte slices.
+/// Returns `0` if either input is binary or empty.
+pub fn line_similarity_pct(a: [u8], b: [u8]) -> u8 {
+    if a.len == 0 || b.len == 0 || diff.is_binary(a) || diff.is_binary(b) { return 0u8 }
+    let ha = hash_lines_sorted(a)
+    let hb = hash_lines_sorted(b)
+    sorted_hash_similarity(ha, hb)
+}
+
+priv fn basename_of(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            return path[(i + 1)..n].clone()
+        }
+    }
+    path.clone()
+}
+
+@derive(Copy, Eq)
+priv struct RenamePair {
+    priv di: u64
+    priv ai: u64
+    priv pct: u8
+    priv same_base: bool
+}
+
+priv fn cmp_rename_pair(a: RenamePair, b: RenamePair) -> std.Ordering {
+    if a.pct > b.pct { return .Less }
+    if a.pct < b.pct { return .Greater }
+    if a.same_base && !b.same_base { return .Less }
+    if !a.same_base && b.same_base { return .Greater }
+    if a.di < b.di { return .Less }
+    if a.di > b.di { return .Greater }
+    if a.ai < b.ai { .Less } else if a.ai > b.ai { .Greater } else { .Equal }
+}
+
+priv fn make_renamed_summary(del_f: pdiff_core.model.FileSummary, add_f: pdiff_core.model.FileSummary, similarity: u8) -> pdiff_core.model.FileSummary {
+    pdiff_core.model.FileSummary { path: add_f.path.clone(), status: .Renamed, staged: del_f.staged || add_f.staged, old_mode: del_f.old_mode, new_mode: add_f.new_mode, old_oid: del_f.old_oid, new_oid: add_f.new_oid, old_path: .Some(del_f.path.clone()), similarity }
+}
+
+priv fn try_read_rename_blob(mut store: git.object.Store, oid_opt: Option<git.Oid>, mode: u32) -> Option<Vec<u8>> needs { std.sys.Fs } fails { SourceError } {
+    if (mode & MODE_KIND_MASK) == MODE_GITLINK { return .None }
+    match oid_opt {
+        .None => .None,
+        .Some(oid) => {
+            let hdr_ok = try {
+                let hdr = store.read_header(oid)?;
+                (hdr.kind is git.ObjectKind.Blob) && hdr.size <= RENAME_MAX_BYTES
+            } catch {
+                git.Error.ObjectNotFound | git.Error.ObjectTooLarge { .. } | git.Error.BadObject { .. } | git.Error.InvalidOid | git.Error.DecompressFailed => false,
+                std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
+                e => fail git_err(e),
+            }
+            if !hdr_ok { return .None }
+            try {
+                let data = store.read_blob(oid)?
+                if diff.is_binary(data.view_of()) { .None } else { .Some(data) }
+            } catch {
+                git.Error.ObjectNotFound | git.Error.ObjectTooLarge { .. } | git.Error.BadObject { .. } | git.Error.InvalidOid | git.Error.DecompressFailed => .None,
+                std.sys.IoError { kind, path } => fail io_err(std.sys.IoError { kind, path }),
+                e => fail git_err(e),
+            }
+        }
+    }
+}
+
+priv fn try_read_rename_disk(repo_root: str, rel_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if repo_root.is_empty() || rel_path.is_empty() { return .None }
+    if rel_path.byte(rel_path.len() - 1) == '/' { return .None }
+    let abs = std.path.join_in(std.path.host_flavor(), repo_root, rel_path)
+    try {
+        let st = std.sys.Fs.lstat(abs)?
+        if !(st.kind is std.sys.FileKind.File) || st.len > RENAME_MAX_BYTES { return .None }
+        let raw = std.sys.Fs.read_regular_bounded(abs, RENAME_MAX_BYTES)?
+        if diff.is_binary(raw.view_of()) { .None } else { .Some(raw.into_vec()) }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Pure Pass-1 + Pass-2 rename pairing over `files` given pre-loaded text bytes per candidate.
+pub fn pair_renames_pure(mut files: Vec<pdiff_core.model.FileSummary>, del_texts: Vec<Option<Vec<u8>>>, add_texts: Vec<Option<Vec<u8>>>, worktree_mode: bool) {
+    let fn_len = files.len()
+    let del_idxs: Vec<u64> = []
+    let add_idxs: Vec<u64> = []
+    for i in 0u64..fn_len {
+        let st = files[i].status
+        if st == pdiff_core.model.FileStatus.Deleted && (files[i].old_oid is .Some(_)) {
+            del_idxs.push(i)
+        } else if st == pdiff_core.model.FileStatus.Added || worktree_mode && st == pdiff_core.model.FileStatus.Untracked {
+            add_idxs.push(i)
+        }
+    }
+    if del_idxs.is_empty() || add_idxs.is_empty() { return }
+    let dn = del_idxs.len()
+    let an = add_idxs.len()
+    let del_used: Vec<bool> = Vec.filled<bool>(dn, false)
+    let add_used: Vec<bool> = Vec.filled<bool>(an, false)
+    let file_consumed: Vec<bool> = Vec.filled<bool>(fn_len, false)
+    let renamed: Vec<pdiff_core.model.FileSummary> = []
+    for di in 0u64..dn {
+        let d_fidx = del_idxs[di]
+        if files[d_fidx].old_oid is .Some(d_oid) {
+            for ai in 0u64..an {
+                if !add_used[ai] {
+                    let a_fidx = add_idxs[ai]
+                    if files[a_fidx].new_oid == .Some(d_oid) {
+                        del_used[di] = true
+                        add_used[ai] = true
+                        file_consumed[d_fidx] = true
+                        file_consumed[a_fidx] = true
+                        renamed.push(make_renamed_summary(files[d_fidx], files[a_fidx], 100u8))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let rem_del: u64 = 0
+    for u in del_used {
+        if !u { rem_del += 1 }
+    }
+    let rem_add: u64 = 0
+    for u in add_used {
+        if !u { rem_add += 1 }
+    }
+    if rem_del > 0 && rem_add > 0 && rem_del <= RENAME_MAX_CANDIDATES && rem_add <= RENAME_MAX_CANDIDATES {
+        let del_hashes: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(dn)
+        for di in 0u64..dn {
+            if del_used[di] || di >= del_texts.len() {
+                del_hashes.push([])
+            } else {
+                match del_texts[di] {
+                    .Some(bytes) => del_hashes.push(hash_lines_sorted(bytes.view_of())),
+                    .None => del_hashes.push([]),
+                }
+            }
+        }
+        let add_hashes: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(an)
+        for ai in 0u64..an {
+            if add_used[ai] || ai >= add_texts.len() {
+                add_hashes.push([])
+            } else {
+                match add_texts[ai] {
+                    .Some(bytes) => add_hashes.push(hash_lines_sorted(bytes.view_of())),
+                    .None => add_hashes.push([]),
+                }
+            }
+        }
+        let pairs: Vec<RenamePair> = []
+        for di in 0u64..dn {
+            if del_used[di] || del_hashes[di].is_empty() { continue }
+            let d_base = basename_of(files[del_idxs[di]].path)
+            for ai in 0u64..an {
+                if add_used[ai] || add_hashes[ai].is_empty() { continue }
+                let pct = sorted_hash_similarity(del_hashes[di], add_hashes[ai])
+                if pct >= RENAME_MIN_PCT {
+                    let a_base = basename_of(files[add_idxs[ai]].path)
+                    pairs.push(RenamePair { di, ai, pct, same_base: d_base == a_base })
+                }
+            }
+        }
+        pairs.sort_by({ (x, y: RenamePair) -> std.Ordering => cmp_rename_pair(x, y) })
+        for p in pairs {
+            if !del_used[p.di] && !add_used[p.ai] {
+                let d_fidx = del_idxs[p.di]
+                let a_fidx = add_idxs[p.ai]
+                del_used[p.di] = true
+                add_used[p.ai] = true
+                file_consumed[d_fidx] = true
+                file_consumed[a_fidx] = true
+                renamed.push(make_renamed_summary(files[d_fidx], files[a_fidx], p.pct))
+            }
+        }
+    }
+    if renamed.is_empty() { return }
+    let merged: Vec<pdiff_core.model.FileSummary> = Vec.with_capacity<pdiff_core.model.FileSummary>(fn_len)
+    for i in 0u64..fn_len {
+        if !file_consumed[i] {
+            merged.push(files[i].clone())
+        }
+    }
+    for rf in move renamed {
+        merged.push(move rf)
+    }
+    merged.sort_by({ (a, b: pdiff_core.model.FileSummary) -> std.Ordering => a.path.cmp(b.path) })
+    files = merged
+}
+
+/// Detects renames across Deleted + Added (and Untracked in working tree) entries in `files`.
+priv fn detect_renames(repo: git.Repo, mut store: git.object.Store, mut files: Vec<pdiff_core.model.FileSummary>, worktree_mode: bool) needs { std.sys.Fs } fails { SourceError } {
+    let del_idxs: Vec<u64> = []
+    let add_idxs: Vec<u64> = []
+    for i in 0u64..files.len() {
+        let st = files[i].status
+        if st == pdiff_core.model.FileStatus.Deleted && (files[i].old_oid is .Some(_)) {
+            del_idxs.push(i)
+        } else if st == pdiff_core.model.FileStatus.Added || worktree_mode && st == pdiff_core.model.FileStatus.Untracked {
+            add_idxs.push(i)
+        }
+    }
+    if del_idxs.is_empty() || add_idxs.is_empty() { return }
+    let exact_del: Vec<bool> = Vec.filled<bool>(del_idxs.len(), false)
+    let exact_add: Vec<bool> = Vec.filled<bool>(add_idxs.len(), false)
+    let rem_del: u64 = del_idxs.len()
+    let rem_add: u64 = add_idxs.len()
+    for di in 0u64..del_idxs.len() {
+        if files[del_idxs[di]].old_oid is .Some(d_oid) {
+            for ai in 0u64..add_idxs.len() {
+                if !exact_add[ai] && files[add_idxs[ai]].new_oid == .Some(d_oid) {
+                    exact_del[di] = true
+                    exact_add[ai] = true
+                    rem_del -= 1
+                    rem_add -= 1
+                    break
+                }
+            }
+        }
+    }
+    let del_texts: Vec<Option<Vec<u8>>> = []
+    let add_texts: Vec<Option<Vec<u8>>> = []
+    if rem_del > 0 && rem_add > 0 && rem_del <= RENAME_MAX_CANDIDATES && rem_add <= RENAME_MAX_CANDIDATES {
+        for di in 0u64..del_idxs.len() {
+            if exact_del[di] {
+                del_texts.push(.None)
+            } else {
+                let f = files[del_idxs[di]]
+                del_texts.push(try_read_rename_blob(mut store, f.old_oid, f.old_mode)?)
+            }
+        }
+        for ai in 0u64..add_idxs.len() {
+            if exact_add[ai] {
+                add_texts.push(.None)
+            } else {
+                let f = files[add_idxs[ai]]
+                if worktree_mode && !repo.bare {
+                    add_texts.push(try_read_rename_disk(repo.root, f.path))
+                } else {
+                    add_texts.push(try_read_rename_blob(mut store, f.new_oid, f.new_mode)?)
+                }
+            }
+        }
+    }
+    pair_renames_pure(mut files, del_texts, add_texts, worktree_mode)
+}
+
+/// Reads a multi-file `.patch` / `.diff` file from disk and parses it into a `ParsedPatch`.
+pub fn load_patch_file(path: str) -> pdiff_core.model.ParsedPatch needs { std.sys.Fs } fails { SourceError } {
+    let raw = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
+    }
+    pdiff_core.patch.parse_patch(path, raw.view_of())
 }
 
 priv fn load_file_pair_session(cwd: str, old_path: str, new_path: str) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError } {
@@ -361,6 +686,7 @@ priv fn load_working_tree_session(cwd: str) -> pdiff_core.model.DiffSession need
         }
     }
     files.sort_by({ (a, b: pdiff_core.model.FileSummary) -> std.Ordering => a.path.cmp(b.path) })
+    detect_renames(repo, mut store, mut files, true)?
     let title = match head_branch_opt(repo)? {
         .Some(branch) => "Working tree (${branch})",
         .None => "Working tree",
@@ -379,6 +705,7 @@ priv fn load_staged_session(cwd: str) -> pdiff_core.model.DiffSession needs { st
     for fd in deltas {
         files.push(summary_from_delta(fd, true))
     }
+    detect_renames(repo, mut store, mut files, false)?
     let title = match head_branch_opt(repo)? {
         .Some(branch) => "Staged (${branch})",
         .None => "Staged changes",
@@ -404,6 +731,7 @@ priv fn load_commit_session(cwd: str, rev: str) -> pdiff_core.model.DiffSession 
     for fd in deltas {
         files.push(summary_from_delta(fd, false))
     }
+    detect_renames(repo, mut store, mut files, false)?
     let short_id = commit_oid.short_hex(7)
     let title = {
         if commit.summary.len() > 0 {
@@ -428,7 +756,29 @@ priv fn load_range_session(cwd: str, from_rev: str, to_rev: str) -> pdiff_core.m
     for fd in deltas {
         files.push(summary_from_delta(fd, false))
     }
+    detect_renames(repo, mut store, mut files, false)?
     pdiff_core.model.DiffSession { title: "${from_rev}..${to_rev}", repo_root: root, target: .Range { from: from_rev.clone(), to: to_rev.clone() }, files }
+}
+
+priv fn load_merge_base_session(cwd: str, from_rev: str, to_rev: str) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError } {
+    let repo = open_repo(cwd)?
+    let root = if repo.bare { repo.git_dir.clone() } else { repo.root.clone() }
+    let store = open_store(repo)?
+    let from_oid = resolve_rev(repo, mut store, from_rev)?
+    let to_oid = resolve_rev(repo, mut store, to_rev)?
+    let mb_opt = merge_base_checked(mut store, from_oid, to_oid, "${from_rev}...${to_rev}")?
+    let base_tree: Option<git.Oid> = match mb_opt {
+        .Some(mb) => .Some(peel_rev_tree(mut store, mb, from_rev)?),
+        .None => .None,
+    }
+    let to_tree = peel_rev_tree(mut store, to_oid, to_rev)?
+    let deltas = diff_trees_checked(mut store, base_tree, .Some(to_tree))?
+    let files: Vec<pdiff_core.model.FileSummary> = Vec.with_capacity<pdiff_core.model.FileSummary>(deltas.len())
+    for fd in deltas {
+        files.push(summary_from_delta(fd, false))
+    }
+    detect_renames(repo, mut store, mut files, false)?
+    pdiff_core.model.DiffSession { title: "${from_rev}...${to_rev}", repo_root: root, target: .MergeBase { from: from_rev.clone(), to: to_rev.clone() }, files }
 }
 
 /// Loads session metadata and changed file list for `target` without eagerly diffing file bodies.
@@ -439,9 +789,9 @@ pub fn load_session(cwd: str, target: pdiff_core.model.DiffTarget) -> pdiff_core
         .Staged => load_staged_session(cwd)?,
         .Commit { rev } => load_commit_session(cwd, rev)?,
         .Range { from, to } => load_range_session(cwd, from, to)?,
-        .MergeBase { from, to } => load_range_session(cwd, from, to)?,
-        .PatchFile { path } => fail SourceError.Io { message: "patch file loader not implemented: ${path}" },
-        .PatchStdin => fail SourceError.Io { message: "stdin patch loader not implemented" },
+        .MergeBase { from, to } => load_merge_base_session(cwd, from, to)?,
+        .PatchFile { path } => load_patch_file(resolve_local_path(cwd, path))?.session,
+        .PatchStdin => fail SourceError.Io { message: "use pdiff_core.patch.parse_patch for stdin patches" },
     }
 }
 
@@ -502,7 +852,7 @@ priv fn read_disk_file(path: str) -> DiskRead needs { std.sys.Fs } fails { Sourc
     }
 }
 
-priv fn load_file_pair_diff(session: pdiff_core.model.DiffSession, summary: pdiff_core.model.FileSummary, old_path: str, new_path: str, context: u64) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
+priv fn load_file_pair_diff(session: pdiff_core.model.DiffSession, summary: pdiff_core.model.FileSummary, old_path: str, new_path: str, context: u64, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
     let old_abs = resolve_local_path(session.repo_root, old_path)
     let new_abs = resolve_local_path(session.repo_root, new_path)
     let old_bytes = match read_disk_file(old_abs)? {
@@ -513,10 +863,10 @@ priv fn load_file_pair_diff(session: pdiff_core.model.DiffSession, summary: pdif
         .Notice { message } => return pdiff_core.model.LoadedFileDiff.notice(summary.path, message),
         .Content { bytes } => bytes,
     }
-    pdiff_core.diff_view.build_file_diff(summary.path, old_bytes.view_of(), new_bytes.view_of(), context)
+    pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
 }
 
-priv fn load_working_tree_file_diff(session: pdiff_core.model.DiffSession, summary: pdiff_core.model.FileSummary, context: u64) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
+priv fn load_working_tree_file_diff(session: pdiff_core.model.DiffSession, summary: pdiff_core.model.FileSummary, context: u64, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
     if summary.path.len() > 0 && summary.path.byte(summary.path.len() - 1) == '/' {
         return pdiff_core.model.LoadedFileDiff.notice(summary.path, "Nested repository or directory: ${summary.path}")
     }
@@ -536,31 +886,37 @@ priv fn load_working_tree_file_diff(session: pdiff_core.model.DiffSession, summa
             }
         }
     }
-    pdiff_core.diff_view.build_file_diff(summary.path, old_bytes.view_of(), new_bytes.view_of(), context)
+    pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
 }
 
-priv fn load_object_pair_diff(session: pdiff_core.model.DiffSession, summary: pdiff_core.model.FileSummary, context: u64) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
+priv fn load_object_pair_diff(session: pdiff_core.model.DiffSession, summary: pdiff_core.model.FileSummary, context: u64, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
     let repo = open_repo(session.repo_root)?
     let store = open_store(repo)?
     let old_bytes = read_object_bytes(mut store, summary.old_oid, summary.old_mode)?
     let new_bytes = read_object_bytes(mut store, summary.new_oid, summary.new_mode)?
-    pdiff_core.diff_view.build_file_diff(summary.path, old_bytes.view_of(), new_bytes.view_of(), context)
+    pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
 }
 
-/// Lazily fetches old/new bytes for `session.files[file_idx]` and builds its `LoadedFileDiff`.
-pub fn load_file_diff(session: pdiff_core.model.DiffSession, file_idx: u64, context: u64) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
+/// Lazily fetches old/new bytes for `session.files[file_idx]` and builds its `LoadedFileDiff`
+/// with configurable whitespace and algorithm `opts`.
+pub fn load_file_diff_with(session: pdiff_core.model.DiffSession, file_idx: u64, context: u64, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
     if file_idx >= session.files.len() {
         fail SourceError.Io { message: "file index ${file_idx} out of range (files: ${session.files.len()})" }
     }
     let summary = session.files[file_idx]
     match session.target {
-        .FilePair { old_path, new_path } => load_file_pair_diff(session, summary, old_path, new_path, context)?,
-        .WorkingTree => load_working_tree_file_diff(session, summary, context)?,
-        .Staged => load_object_pair_diff(session, summary, context)?,
-        .Commit { .. } => load_object_pair_diff(session, summary, context)?,
-        .Range { .. } => load_object_pair_diff(session, summary, context)?,
-        .MergeBase { .. } => load_object_pair_diff(session, summary, context)?,
+        .FilePair { old_path, new_path } => load_file_pair_diff(session, summary, old_path, new_path, context, opts)?,
+        .WorkingTree => load_working_tree_file_diff(session, summary, context, opts)?,
+        .Staged => load_object_pair_diff(session, summary, context, opts)?,
+        .Commit { .. } => load_object_pair_diff(session, summary, context, opts)?,
+        .Range { .. } => load_object_pair_diff(session, summary, context, opts)?,
+        .MergeBase { .. } => load_object_pair_diff(session, summary, context, opts)?,
         .PatchFile { .. } => pdiff_core.model.LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed"),
         .PatchStdin => pdiff_core.model.LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed"),
     }
+}
+
+/// Lazily fetches old/new bytes for `session.files[file_idx]` using default `DiffOpts`.
+pub fn load_file_diff(session: pdiff_core.model.DiffSession, file_idx: u64, context: u64) -> pdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError } {
+    load_file_diff_with(session, file_idx, context, pdiff_core.model.DiffOpts {})?
 }

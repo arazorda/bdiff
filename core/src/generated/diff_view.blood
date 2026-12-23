@@ -164,23 +164,40 @@ priv fn materialize_from_gaps(old_lines: Vec<str>, new_lines: Vec<str>, raw_edit
     (rows, hunks, split_rows)
 }
 
+priv fn to_diff_options(opts: pdiff_core.model.DiffOpts) -> diff.Options {
+    let space: diff.Space = match opts.space {
+        pdiff_core.model.SpaceMode.Exact => diff.Space.Exact,
+        pdiff_core.model.SpaceMode.IgnoreAll => diff.Space.All,
+    }
+    let algorithm: diff.Algorithm = match opts.algo {
+        pdiff_core.model.AlgoMode.Standard => diff.Algorithm.Standard,
+        pdiff_core.model.AlgoMode.Minimal => diff.Algorithm.Minimal,
+    }
+    diff.Options { space, algorithm }
+}
+
 /// Computes line-level diff rows, intraline word spans, split rows, hunk anchors, and expandable
-/// context gaps. Leaves `spans` empty on every row so syntax highlighting runs independently.
-pub fn build_file_diff(path: str, old_bytes: [u8], new_bytes: [u8], context: u64) -> pdiff_core.model.LoadedFileDiff {
+/// context gaps using configurable whitespace and algorithm `opts`.
+pub fn build_file_diff_with(path: str, old_bytes: [u8], new_bytes: [u8], context: u64, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.LoadedFileDiff {
     if diff.is_binary(old_bytes) || diff.is_binary(new_bytes) {
         return pdiff_core.model.LoadedFileDiff.binary(path)
     }
-    let edits = diff.diff_lines(old_bytes, new_bytes)
-    let st = diff.stats(edits.view_of())
+    let cmp = diff.compare(old_bytes, new_bytes, to_diff_options(opts), context)
+    let st = diff.stats(cmp.edits.view_of())
     if st.added == 0 && st.deleted == 0 {
         return pdiff_core.model.LoadedFileDiff.notice(path, "No text differences")
     }
     let old_lines = split_display_lines(old_bytes)
     let new_lines = split_display_lines(new_bytes)
-    let raw_edits = convert_edits(edits)
+    let raw_edits = convert_edits(cmp.edits)
     let gaps = initial_gaps(raw_edits, context)
     let (rows, hunks, split_rows) = materialize_from_gaps(old_lines, new_lines, raw_edits, mut gaps)
     pdiff_core.model.LoadedFileDiff { path: path.clone(), is_binary: false, added: st.added, deleted: st.deleted, rows, split_rows, hunks, old_lines, new_lines, gaps, raw_edits }
+}
+
+/// Computes line-level diff rows with default `DiffOpts` (`Exact` whitespace, `Standard` algorithm).
+pub fn build_file_diff(path: str, old_bytes: [u8], new_bytes: [u8], context: u64) -> pdiff_core.model.LoadedFileDiff {
+    build_file_diff_with(path, old_bytes, new_bytes, context, pdiff_core.model.DiffOpts {})
 }
 
 /// Reveals up to `step` hidden lines from `loaded.gaps[gap_idx]` and rebuilds `rows`, `hunks`,

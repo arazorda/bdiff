@@ -2,6 +2,7 @@
 --- Lazily loads file contents on demand so session startup stays fast even on large repositories.
 module pdiff_core.source
 
+import diff (is_binary)
 import git as grepo
 import git.diff as gdiff
 import git.index as gindex
@@ -9,9 +10,15 @@ import git.object as gobj
 import git.refs as grefs
 import git.rev as grev
 import git.status as gstatus
-import pdiff_core.diff_view (build_file_diff)
-import pdiff_core.model (DiffSession, DiffTarget, FileStatus, FileSummary, LoadedFileDiff)
-import std.bytes (Bytes)
+import pdiff_core.diff_view (build_file_diff_with)
+
+import pdiff_core.model (
+  DiffOpts, DiffSession, DiffTarget, FileStatus, FileSummary, LoadedFileDiff, ParsedPatch,
+)
+
+import pdiff_core.patch (parse_patch)
+import std.bytes (Bytes, find_byte)
+import std.hash (FNV_BASIS, FNV_PRIME)
 import std.path (host_flavor, is_abs_in, join_in)
 import std.sys (FileKind, Fs, IoError, IoKind, Stat)
 
@@ -20,6 +27,11 @@ pub const DEFAULT_CONTEXT : u64 = 3
 
 --- Maximum worktree or standalone file size read into memory (64 MiB).
 pub const MAX_FILE_BYTES : u64 = 67_108_864
+
+--- Bounds for Pass-2 content-similarity rename detection.
+const RENAME_MAX_CANDIDATES : u64 = 64
+const RENAME_MAX_BYTES : u64 = 524_288
+const RENAME_MIN_PCT : u8 = 50
 
 --- Git mode mask for submodule / gitlink entries (`S_IFGITLINK`).
 const MODE_KIND_MASK : u32 = 0xF000
@@ -186,6 +198,17 @@ def peel_rev_tree(mut store : gobj.Store, oid : grepo.Oid, rev : str) -> grepo.O
     IoError { kind, path } -> fail io_err(IoError { kind, path })
     e -> fail git_err(e)
 
+def merge_base_checked(mut store : gobj.Store, a, b : grepo.Oid, rev_label : str) -> Option grepo.Oid
+  needs Fs
+  fails SourceError =
+  try
+    grev.merge_base(mut store, a, b)?
+  catch
+    grepo.Error.BadRevSpec | grepo.Error.ObjectNotFound ->
+      fail SourceError.BadRevision { rev = rev_label.clone() }
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail git_err(e)
+
 def read_commit_tree(mut store : gobj.Store, oid : grepo.Oid) -> grepo.Oid
   needs Fs
   fails SourceError =
@@ -254,6 +277,281 @@ def stat_optional(path : str) -> Option Stat
   catch
     IoError { kind = IoKind.NotFound, .. } | IoError { kind = IoKind.NotDir, .. } -> .None
     IoError { kind, path = p } -> fail io_err(IoError { kind, path = p })
+
+-- ---------------------------------------------------------------------------
+-- Rename detection (Pass 1: exact OID, Pass 2: bounded line-hash similarity)
+-- ---------------------------------------------------------------------------
+
+@overflow(wrap)
+def hash_line_bytes(line : [u8]) -> u64 =
+  let h : u64 = FNV_BASIS
+  for i in 0u64..line.len
+    h = (h ^ line[i].to_u64()).wrapping_mul(FNV_PRIME)
+  h
+
+def hash_lines_sorted(data : [u8]) -> Vec u64 =
+  let hashes : Vec u64 = []
+  let pos : u64 = 0
+  let n = data.len
+  while pos < n
+    let nl = find_byte(data, pos, n, '\n')
+    let hi = if nl < n then nl else n
+    let end = if hi > pos and data[hi - 1] == '\r' then hi - 1 else hi
+    hashes.push(hash_line_bytes(data[pos..end]))
+    pos = if nl < n then nl + 1 else n
+  hashes.sort()
+  hashes
+
+def sorted_hash_similarity(a, b : Vec u64) -> u8 =
+  let na = a.len()
+  let nb = b.len()
+  if na == 0 or nb == 0 then return 0u8
+  let i : u64 = 0
+  let j : u64 = 0
+  let common : u64 = 0
+  while i < na and j < nb
+    if a[i] == b[j] then
+      common += 1
+      i += 1
+      j += 1
+    else if a[i] < b[j] then
+      i += 1
+    else
+      j += 1
+  let denom = if na > nb then na else nb
+  let pct = (common * 100) / denom
+  if pct > 100 then 100u8 else pct.to_u8()
+
+--- Computes line-hash multiset similarity percentage (0..100) between two text byte slices.
+--- Returns `0` if either input is binary or empty.
+pub def line_similarity_pct(a, b : [u8]) -> u8 =
+  if a.len == 0 or b.len == 0 or is_binary(a) or is_binary(b) then return 0u8
+  let ha = hash_lines_sorted(a)
+  let hb = hash_lines_sorted(b)
+  sorted_hash_similarity(ha, hb)
+
+def basename_of(path : str) -> str =
+  let n = path.len()
+  let i = n
+  while i > 0
+    i -= 1
+    if path.byte(i) == '/' then
+      return path[i + 1..n].clone()
+  path.clone()
+
+record RenamePair
+  di        : u64
+  ai        : u64
+  pct       : u8
+  same_base : bool
+  deriving Copy, Eq
+
+def cmp_rename_pair(a, b : RenamePair) -> std.Ordering =
+  if a.pct > b.pct then return .Less
+  if a.pct < b.pct then return .Greater
+  if a.same_base and not b.same_base then return .Less
+  if not a.same_base and b.same_base then return .Greater
+  if a.di < b.di then return .Less
+  if a.di > b.di then return .Greater
+  if a.ai < b.ai then .Less
+  else if a.ai > b.ai then .Greater
+  else .Equal
+
+def make_renamed_summary(del_f, add_f : FileSummary, similarity : u8) -> FileSummary =
+  FileSummary {
+    path = add_f.path.clone(),
+    status = .Renamed,
+    staged = del_f.staged or add_f.staged,
+    old_mode = del_f.old_mode,
+    new_mode = add_f.new_mode,
+    old_oid = del_f.old_oid,
+    new_oid = add_f.new_oid,
+    old_path = .Some(del_f.path.clone()),
+    similarity,
+  }
+
+def try_read_rename_blob(mut store : gobj.Store, oid_opt : Option grepo.Oid, mode : u32) -> Option (Vec u8)
+  needs Fs
+  fails SourceError =
+  if (mode & MODE_KIND_MASK) == MODE_GITLINK then return .None
+  case oid_opt of
+    .None -> .None
+    .Some(oid) ->
+      let hdr_ok = try
+        let hdr = store.read_header(oid)?
+        hdr.kind is grepo.ObjectKind.Blob and hdr.size <= RENAME_MAX_BYTES
+      catch
+        grepo.Error.ObjectNotFound | grepo.Error.ObjectTooLarge { .. } | grepo.Error.BadObject { .. } | grepo.Error.InvalidOid | grepo.Error.DecompressFailed -> false
+        IoError { kind, path } -> fail io_err(IoError { kind, path })
+        e -> fail git_err(e)
+      if not hdr_ok then return .None
+      try
+        let data = store.read_blob(oid)?
+        if is_binary(data.view_of()) then .None else .Some(data)
+      catch
+        grepo.Error.ObjectNotFound | grepo.Error.ObjectTooLarge { .. } | grepo.Error.BadObject { .. } | grepo.Error.InvalidOid | grepo.Error.DecompressFailed -> .None
+        IoError { kind, path } -> fail io_err(IoError { kind, path })
+        e -> fail git_err(e)
+
+def try_read_rename_disk(repo_root, rel_path : str) -> Option (Vec u8)
+  needs Fs =
+  if repo_root.is_empty() or rel_path.is_empty() then return .None
+  if rel_path.byte(rel_path.len() - 1) == '/' then return .None
+  let abs = join_in(host_flavor(), repo_root, rel_path)
+  try
+    let st = Fs.lstat(abs)?
+    if not (st.kind is FileKind.File) or st.len > RENAME_MAX_BYTES then return .None
+    let raw = Fs.read_regular_bounded(abs, RENAME_MAX_BYTES)?
+    if is_binary(raw.view_of()) then .None else .Some(raw.into_vec())
+  catch
+    IoError { .. } -> .None
+
+--- Pure Pass-1 + Pass-2 rename pairing over `files` given pre-loaded text bytes per candidate.
+pub def pair_renames_pure(mut files : Vec FileSummary, del_texts, add_texts : Vec (Option (Vec u8)), worktree_mode : bool) =
+  let fn_len = files.len()
+  let del_idxs : Vec u64 = []
+  let add_idxs : Vec u64 = []
+  for i in 0u64..fn_len
+    let st = files[i].status
+    if st == FileStatus.Deleted and files[i].old_oid is .Some(_) then
+      del_idxs.push(i)
+    else if st == FileStatus.Added or (worktree_mode and st == FileStatus.Untracked) then
+      add_idxs.push(i)
+  if del_idxs.is_empty() or add_idxs.is_empty() then return
+  let dn = del_idxs.len()
+  let an = add_idxs.len()
+  let del_used : Vec bool = Vec.filled @bool(dn, false)
+  let add_used : Vec bool = Vec.filled @bool(an, false)
+  let file_consumed : Vec bool = Vec.filled @bool(fn_len, false)
+  let renamed : Vec FileSummary = []
+  -- Pass 1: exact OID match (100% rename, zero blob reads)
+  for di in 0u64..dn
+    let d_fidx = del_idxs[di]
+    if files[d_fidx].old_oid is .Some(d_oid) then
+      for ai in 0u64..an
+        if not add_used[ai] then
+          let a_fidx = add_idxs[ai]
+          if files[a_fidx].new_oid == .Some(d_oid) then
+            del_used[di] = true
+            add_used[ai] = true
+            file_consumed[d_fidx] = true
+            file_consumed[a_fidx] = true
+            renamed.push(make_renamed_summary(files[d_fidx], files[a_fidx], 100u8))
+            break
+  -- Pass 2: bounded line-hash similarity >= 50%
+  let rem_del : u64 = 0
+  for u in del_used
+    if not u then rem_del += 1
+  let rem_add : u64 = 0
+  for u in add_used
+    if not u then rem_add += 1
+  if rem_del > 0 and rem_add > 0 and rem_del <= RENAME_MAX_CANDIDATES and rem_add <= RENAME_MAX_CANDIDATES then
+    let del_hashes : Vec (Vec u64) = Vec.with_capacity @(Vec u64)(dn)
+    for di in 0u64..dn
+      if del_used[di] or di >= del_texts.len() then
+        del_hashes.push([])
+      else
+        case del_texts[di] of
+          .Some(bytes) -> del_hashes.push(hash_lines_sorted(bytes.view_of()))
+          .None        -> del_hashes.push([])
+    let add_hashes : Vec (Vec u64) = Vec.with_capacity @(Vec u64)(an)
+    for ai in 0u64..an
+      if add_used[ai] or ai >= add_texts.len() then
+        add_hashes.push([])
+      else
+        case add_texts[ai] of
+          .Some(bytes) -> add_hashes.push(hash_lines_sorted(bytes.view_of()))
+          .None        -> add_hashes.push([])
+    let pairs : Vec RenamePair = []
+    for di in 0u64..dn
+      if del_used[di] or del_hashes[di].is_empty() then continue
+      let d_base = basename_of(files[del_idxs[di]].path)
+      for ai in 0u64..an
+        if add_used[ai] or add_hashes[ai].is_empty() then continue
+        let pct = sorted_hash_similarity(del_hashes[di], add_hashes[ai])
+        if pct >= RENAME_MIN_PCT then
+          let a_base = basename_of(files[add_idxs[ai]].path)
+          pairs.push(RenamePair { di, ai, pct, same_base = d_base == a_base })
+    pairs.sort_by \(x, y : RenamePair) : std.Ordering -> cmp_rename_pair(x, y)
+    for p in pairs
+      if not del_used[p.di] and not add_used[p.ai] then
+        let d_fidx = del_idxs[p.di]
+        let a_fidx = add_idxs[p.ai]
+        del_used[p.di] = true
+        add_used[p.ai] = true
+        file_consumed[d_fidx] = true
+        file_consumed[a_fidx] = true
+        renamed.push(make_renamed_summary(files[d_fidx], files[a_fidx], p.pct))
+  if renamed.is_empty() then return
+  let merged : Vec FileSummary = Vec.with_capacity @FileSummary(fn_len)
+  for i in 0u64..fn_len
+    if not file_consumed[i] then
+      merged.push(files[i].clone())
+  for rf in move renamed
+    merged.push(move rf)
+  merged.sort_by \(a, b : FileSummary) : std.Ordering -> a.path.cmp(b.path)
+  files = merged
+
+--- Detects renames across Deleted + Added (and Untracked in working tree) entries in `files`.
+def detect_renames(repo : grepo.Repo, mut store : gobj.Store, mut files : Vec FileSummary, worktree_mode : bool)
+  needs Fs
+  fails SourceError =
+  let del_idxs : Vec u64 = []
+  let add_idxs : Vec u64 = []
+  for i in 0u64..files.len()
+    let st = files[i].status
+    if st == FileStatus.Deleted and files[i].old_oid is .Some(_) then
+      del_idxs.push(i)
+    else if st == FileStatus.Added or (worktree_mode and st == FileStatus.Untracked) then
+      add_idxs.push(i)
+  if del_idxs.is_empty() or add_idxs.is_empty() then return
+  -- Check how many unmatched candidates remain after Pass-1 exact OID matching before reading blobs.
+  let exact_del : Vec bool = Vec.filled @bool(del_idxs.len(), false)
+  let exact_add : Vec bool = Vec.filled @bool(add_idxs.len(), false)
+  let rem_del : u64 = del_idxs.len()
+  let rem_add : u64 = add_idxs.len()
+  for di in 0u64..del_idxs.len()
+    if files[del_idxs[di]].old_oid is .Some(d_oid) then
+      for ai in 0u64..add_idxs.len()
+        if not exact_add[ai] and files[add_idxs[ai]].new_oid == .Some(d_oid) then
+          exact_del[di] = true
+          exact_add[ai] = true
+          rem_del -= 1
+          rem_add -= 1
+          break
+  let del_texts : Vec (Option (Vec u8)) = []
+  let add_texts : Vec (Option (Vec u8)) = []
+  if rem_del > 0 and rem_add > 0 and rem_del <= RENAME_MAX_CANDIDATES and rem_add <= RENAME_MAX_CANDIDATES then
+    for di in 0u64..del_idxs.len()
+      if exact_del[di] then
+        del_texts.push(.None)
+      else
+        let f = files[del_idxs[di]]
+        del_texts.push(try_read_rename_blob(mut store, f.old_oid, f.old_mode)?)
+    for ai in 0u64..add_idxs.len()
+      if exact_add[ai] then
+        add_texts.push(.None)
+      else
+        let f = files[add_idxs[ai]]
+        if worktree_mode and not repo.bare then
+          add_texts.push(try_read_rename_disk(repo.root, f.path))
+        else
+          add_texts.push(try_read_rename_blob(mut store, f.new_oid, f.new_mode)?)
+  pair_renames_pure(mut files, del_texts, add_texts, worktree_mode)
+
+-- ---------------------------------------------------------------------------
+-- Session loaders
+-- ---------------------------------------------------------------------------
+
+--- Reads a multi-file `.patch` / `.diff` file from disk and parses it into a `ParsedPatch`.
+pub def load_patch_file(path : str) -> ParsedPatch
+  needs Fs
+  fails SourceError =
+  let raw = try
+    Fs.read_regular_bounded(path, MAX_FILE_BYTES)?
+  catch
+    IoError { kind, path = p } -> fail io_err(IoError { kind, path = p })
+  parse_patch(path, raw.view_of())
 
 def load_file_pair_session(cwd, old_path, new_path : str) -> DiffSession
   needs Fs
@@ -370,6 +668,7 @@ def load_working_tree_session(cwd : str) -> DiffSession
             old_oid,
           })
   files.sort_by \(a, b : FileSummary) : std.Ordering -> a.path.cmp(b.path)
+  detect_renames(repo, mut store, mut files, true)?
   let title = case head_branch_opt(repo)? of
     .Some(branch) -> "Working tree (${branch})"
     .None         -> "Working tree"
@@ -392,6 +691,7 @@ def load_staged_session(cwd : str) -> DiffSession
   let files : Vec FileSummary = Vec.with_capacity @FileSummary(deltas.len())
   for fd in deltas
     files.push(summary_from_delta(fd, true))
+  detect_renames(repo, mut store, mut files, false)?
   let title = case head_branch_opt(repo)? of
     .Some(branch) -> "Staged (${branch})"
     .None         -> "Staged changes"
@@ -419,6 +719,7 @@ def load_commit_session(cwd, rev : str) -> DiffSession
   let files : Vec FileSummary = Vec.with_capacity @FileSummary(deltas.len())
   for fd in deltas
     files.push(summary_from_delta(fd, false))
+  detect_renames(repo, mut store, mut files, false)?
   let short_id = commit_oid.short_hex(7)
   let title =
     if commit.summary.len() > 0 then
@@ -446,10 +747,36 @@ def load_range_session(cwd, from_rev, to_rev : str) -> DiffSession
   let files : Vec FileSummary = Vec.with_capacity @FileSummary(deltas.len())
   for fd in deltas
     files.push(summary_from_delta(fd, false))
+  detect_renames(repo, mut store, mut files, false)?
   DiffSession {
     title = "${from_rev}..${to_rev}",
     repo_root = root,
     target = .Range { from = from_rev.clone(), to = to_rev.clone() },
+    files,
+  }
+
+def load_merge_base_session(cwd, from_rev, to_rev : str) -> DiffSession
+  needs Fs
+  fails SourceError =
+  let repo = open_repo(cwd)?
+  let root = if repo.bare then repo.git_dir.clone() else repo.root.clone()
+  let store = open_store(repo)?
+  let from_oid = resolve_rev(repo, mut store, from_rev)?
+  let to_oid = resolve_rev(repo, mut store, to_rev)?
+  let mb_opt = merge_base_checked(mut store, from_oid, to_oid, "${from_rev}...${to_rev}")?
+  let base_tree : Option grepo.Oid = case mb_opt of
+    .Some(mb) -> .Some(peel_rev_tree(mut store, mb, from_rev)?)
+    .None     -> .None
+  let to_tree = peel_rev_tree(mut store, to_oid, to_rev)?
+  let deltas = diff_trees_checked(mut store, base_tree, .Some(to_tree))?
+  let files : Vec FileSummary = Vec.with_capacity @FileSummary(deltas.len())
+  for fd in deltas
+    files.push(summary_from_delta(fd, false))
+  detect_renames(repo, mut store, mut files, false)?
+  DiffSession {
+    title = "${from_rev}...${to_rev}",
+    repo_root = root,
+    target = .MergeBase { from = from_rev.clone(), to = to_rev.clone() },
     files,
   }
 
@@ -463,9 +790,13 @@ pub def load_session(cwd : str, target : DiffTarget) -> DiffSession
     .Staged -> load_staged_session(cwd)?
     .Commit { rev } -> load_commit_session(cwd, rev)?
     .Range { from, to } -> load_range_session(cwd, from, to)?
-    .MergeBase { from, to } -> load_range_session(cwd, from, to)?
-    .PatchFile { path } -> fail SourceError.Io { message = "patch file loader not implemented: ${path}" }
-    .PatchStdin -> fail SourceError.Io { message = "stdin patch loader not implemented" }
+    .MergeBase { from, to } -> load_merge_base_session(cwd, from, to)?
+    .PatchFile { path } -> load_patch_file(resolve_local_path(cwd, path))?.session
+    .PatchStdin -> fail SourceError.Io { message = "use pdiff_core.patch.parse_patch for stdin patches" }
+
+-- ---------------------------------------------------------------------------
+-- Lazy per-file diff loaders
+-- ---------------------------------------------------------------------------
 
 def read_object_bytes(mut store : gobj.Store, oid_opt : Option grepo.Oid, mode : u32) -> Vec u8
   needs Fs
@@ -514,7 +845,13 @@ def read_disk_file(path : str) -> DiskRead
             IoError { kind, path = p } -> fail io_err(IoError { kind, path = p })
           .Content { bytes = raw.into_vec() }
 
-def load_file_pair_diff(session : DiffSession, summary : FileSummary, old_path, new_path : str, context : u64) -> LoadedFileDiff
+def load_file_pair_diff(
+  session : DiffSession,
+  summary : FileSummary,
+  old_path, new_path : str,
+  context : u64,
+  opts : DiffOpts,
+) -> LoadedFileDiff
   needs Fs
   fails SourceError =
   let old_abs = resolve_local_path(session.repo_root, old_path)
@@ -525,9 +862,9 @@ def load_file_pair_diff(session : DiffSession, summary : FileSummary, old_path, 
   let new_bytes = case read_disk_file(new_abs)? of
     .Notice { message } -> return LoadedFileDiff.notice(summary.path, message)
     .Content { bytes }  -> bytes
-  build_file_diff(summary.path, old_bytes.view_of(), new_bytes.view_of(), context)
+  build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
 
-def load_working_tree_file_diff(session : DiffSession, summary : FileSummary, context : u64) -> LoadedFileDiff
+def load_working_tree_file_diff(session : DiffSession, summary : FileSummary, context : u64, opts : DiffOpts) -> LoadedFileDiff
   needs Fs
   fails SourceError =
   if summary.path.len() > 0 and summary.path.byte(summary.path.len() - 1) == '/' then
@@ -545,30 +882,37 @@ def load_working_tree_file_diff(session : DiffSession, summary : FileSummary, co
       case read_disk_file(abs)? of
         .Notice { message } -> return LoadedFileDiff.notice(summary.path, message)
         .Content { bytes }  -> bytes
-  build_file_diff(summary.path, old_bytes.view_of(), new_bytes.view_of(), context)
+  build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
 
-def load_object_pair_diff(session : DiffSession, summary : FileSummary, context : u64) -> LoadedFileDiff
+def load_object_pair_diff(session : DiffSession, summary : FileSummary, context : u64, opts : DiffOpts) -> LoadedFileDiff
   needs Fs
   fails SourceError =
   let repo = open_repo(session.repo_root)?
   let store = open_store(repo)?
   let old_bytes = read_object_bytes(mut store, summary.old_oid, summary.old_mode)?
   let new_bytes = read_object_bytes(mut store, summary.new_oid, summary.new_mode)?
-  build_file_diff(summary.path, old_bytes.view_of(), new_bytes.view_of(), context)
+  build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
 
---- Lazily fetches old/new bytes for `session.files[file_idx]` and builds its `LoadedFileDiff`.
-pub def load_file_diff(session : DiffSession, file_idx, context : u64) -> LoadedFileDiff
+--- Lazily fetches old/new bytes for `session.files[file_idx]` and builds its `LoadedFileDiff`
+--- with configurable whitespace and algorithm `opts`.
+pub def load_file_diff_with(session : DiffSession, file_idx, context : u64, opts : DiffOpts) -> LoadedFileDiff
   needs Fs
   fails SourceError =
   if file_idx >= session.files.len() then
     fail SourceError.Io { message = "file index ${file_idx} out of range (files: ${session.files.len()})" }
   let summary = session.files[file_idx]
   case session.target of
-    .FilePair { old_path, new_path } -> load_file_pair_diff(session, summary, old_path, new_path, context)?
-    .WorkingTree -> load_working_tree_file_diff(session, summary, context)?
-    .Staged -> load_object_pair_diff(session, summary, context)?
-    .Commit { .. } -> load_object_pair_diff(session, summary, context)?
-    .Range { .. } -> load_object_pair_diff(session, summary, context)?
-    .MergeBase { .. } -> load_object_pair_diff(session, summary, context)?
+    .FilePair { old_path, new_path } -> load_file_pair_diff(session, summary, old_path, new_path, context, opts)?
+    .WorkingTree -> load_working_tree_file_diff(session, summary, context, opts)?
+    .Staged -> load_object_pair_diff(session, summary, context, opts)?
+    .Commit { .. } -> load_object_pair_diff(session, summary, context, opts)?
+    .Range { .. } -> load_object_pair_diff(session, summary, context, opts)?
+    .MergeBase { .. } -> load_object_pair_diff(session, summary, context, opts)?
     .PatchFile { .. } -> LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed")
     .PatchStdin -> LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed")
+
+--- Lazily fetches old/new bytes for `session.files[file_idx]` using default `DiffOpts`.
+pub def load_file_diff(session : DiffSession, file_idx, context : u64) -> LoadedFileDiff
+  needs Fs
+  fails SourceError =
+  load_file_diff_with(session, file_idx, context, DiffOpts {})?

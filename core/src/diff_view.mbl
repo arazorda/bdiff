@@ -1,10 +1,15 @@
 --- Pure diff-to-row builder converting raw byte slices into display-ready `LoadedFileDiff`s,
---- with intraline word-diff spans, side-by-side split rows, and interactive context expansion.
+--- with intraline word-diff spans, side-by-side split rows, configurable diff options,
+--- and interactive context expansion.
 module pdiff_core.diff_view
 
-import diff (Edit, EditOp, context_gap, diff_lines, is_binary, stats)
+import diff (Algorithm, Edit, EditOp, Options as DiffLibOptions, Space, compare, context_gap, is_binary, stats)
 import pdiff_core.intraline (apply_intraline, build_split_rows)
-import pdiff_core.model (ContextGap, DiffRow, EditKind, HunkAnchor, LineEdit, LoadedFileDiff, SplitRow)
+
+import pdiff_core.model (
+  AlgoMode, ContextGap, DiffOpts, DiffRow, EditKind, HunkAnchor, LineEdit, LoadedFileDiff, SpaceMode, SplitRow,
+)
+
 import std.bytes (find_byte)
 import std.text (from_utf8_lossy)
 
@@ -192,18 +197,32 @@ def materialize_from_gaps(
   let split_rows = build_split_rows(rows, mut hunks)
   (rows, hunks, split_rows)
 
+def to_diff_options(opts : DiffOpts) -> DiffLibOptions =
+  let space : Space = case opts.space of
+    SpaceMode.Exact     -> Space.Exact
+    SpaceMode.IgnoreAll -> Space.All
+  let algorithm : Algorithm = case opts.algo of
+    AlgoMode.Standard -> Algorithm.Standard
+    AlgoMode.Minimal  -> Algorithm.Minimal
+  DiffLibOptions { space, algorithm }
+
 --- Computes line-level diff rows, intraline word spans, split rows, hunk anchors, and expandable
---- context gaps. Leaves `spans` empty on every row so syntax highlighting runs independently.
-pub def build_file_diff(path : str, old_bytes, new_bytes : [u8], context : u64) -> LoadedFileDiff =
+--- context gaps using configurable whitespace and algorithm `opts`.
+pub def build_file_diff_with(
+  path : str,
+  old_bytes, new_bytes : [u8],
+  context : u64,
+  opts : DiffOpts,
+) -> LoadedFileDiff =
   if is_binary(old_bytes) or is_binary(new_bytes) then
     return LoadedFileDiff.binary(path)
-  let edits = diff_lines(old_bytes, new_bytes)
-  let st = stats(edits.view_of())
+  let cmp = compare(old_bytes, new_bytes, to_diff_options(opts), context)
+  let st = stats(cmp.edits.view_of())
   if st.added == 0 and st.deleted == 0 then
     return LoadedFileDiff.notice(path, "No text differences")
   let old_lines = split_display_lines(old_bytes)
   let new_lines = split_display_lines(new_bytes)
-  let raw_edits = convert_edits(edits)
+  let raw_edits = convert_edits(cmp.edits)
   let gaps = initial_gaps(raw_edits, context)
   let (rows, hunks, split_rows) = materialize_from_gaps(old_lines, new_lines, raw_edits, mut gaps)
   LoadedFileDiff {
@@ -219,6 +238,10 @@ pub def build_file_diff(path : str, old_bytes, new_bytes : [u8], context : u64) 
     gaps,
     raw_edits,
   }
+
+--- Computes line-level diff rows with default `DiffOpts` (`Exact` whitespace, `Standard` algorithm).
+pub def build_file_diff(path : str, old_bytes, new_bytes : [u8], context : u64) -> LoadedFileDiff =
+  build_file_diff_with(path, old_bytes, new_bytes, context, DiffOpts {})
 
 --- Reveals up to `step` hidden lines from `loaded.gaps[gap_idx]` and rebuilds `rows`, `hunks`,
 --- `split_rows`, and intraline spans. Returns `true` if any lines were expanded.
