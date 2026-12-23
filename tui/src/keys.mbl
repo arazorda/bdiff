@@ -1,8 +1,7 @@
 --- Keyboard, mouse, and resize event mapping with modal priority and 2-key chord support for `pdiff_tui`.
 module pdiff_tui.keys
 
-import pdiff_core.model (OverlayMode)
-import pdiff_core.state (Action, FocusPane)
+import pdiff_core.state (Action, FocusPane, Overlay)
 
 import terminal (
   Event,
@@ -26,17 +25,21 @@ import terminal (
   MOUSE_SCROLL_UP,
 )
 
---- Tiny 2-key prefix chord buffer (`]c`, `[c`, `]f`, `[f`, `gg`).
+--- Active 2-key prefix chord state (`]c`, `[c`, `]f`, `[f`, `]v`, `gg`).
+pub data ChordPrefix = None | RightBracket | LeftBracket | G deriving Copy, Eq, Show
+
+--- Tiny 2-key prefix chord buffer.
 pub record KeyBuffer
-  pub pending : u32 = 0
+  pub pending : ChordPrefix = .None
   deriving Copy, Eq, Show
 
 --- Human-readable hint for an active prefix chord, or `""` when idle.
 pub def KeyBuffer.hint(buf : KeyBuffer) -> str =
-  if buf.pending == 93 then "]…"
-  else if buf.pending == 91 then "[…"
-  else if buf.pending == 103 then "g…"
-  else ""
+  case buf.pending of
+    .None -> ""
+    .RightBracket -> "]…"
+    .LeftBracket -> "[…"
+    .G -> "g…"
 
 --- Computes diff viewport row count from total terminal rows (reserving header, sticky hunk bar, and footer).
 pub def diff_viewport_rows(term_rows : u64) -> u64 =
@@ -47,153 +50,142 @@ pub def map_event(
   mut buf : KeyBuffer,
   ev : Event,
   focus : FocusPane,
-  overlay : OverlayMode,
+  overlay : Overlay,
   has_search : bool,
 ) -> Option Action =
   case ev of
-    .Resize { cols, rows, width = _, height = _, inband = _ } ->
+    .Resize { cols, rows, .. } ->
       if cols > 0 and rows > 0 then
         .Some(.SetViewport { rows = diff_viewport_rows(rows.to_u64()), cols = cols.to_u64() })
       else .None
-    .Key { code, mods, kind, key = _, us_key = _ } ->
-      if overlay != .None then
-        buf.pending = 0
-        map_overlay_key(code, mods, kind)
+    .Key { code, mods, kind, .. } ->
+      if kind == KEY_RELEASE then return .None
+      if not (overlay is .None) then
+        buf.pending = .None
+        map_overlay_key(code, mods)
       else
-        map_normal_key(mut buf, code, mods, kind, focus, has_search)
-    .Mouse { kind, button = _, col = _, row = _, mods = _, sub_x = _, sub_y = _ } ->
-      if overlay != .None then .None
+        map_normal_key(mut buf, code, mods, focus, has_search)
+    .Mouse { kind, .. } ->
+      if not (overlay is .None) then .None
       else if kind == MOUSE_SCROLL_UP then .Some(.ScrollBy { delta = -3 })
       else if kind == MOUSE_SCROLL_DOWN then .Some(.ScrollBy { delta = 3 })
       else .None
     _ -> .None
 
 def is_printable_scalar(code : u32) -> bool =
-  if code < 32 or code == 127 then false
-  else if code >= 0x80 and code < 0xa0 then false
-  else if code >= 0xd800 and code <= 0xf8ff then false
-  else code <= 0x10ffff
+  code >= 32 and code != 127 and not (code >= 0x80 and code < 0xa0)
+    and not (code >= 0xd800 and code <= 0xf8ff) and code <= 0x10ffff
 
-def map_overlay_key(code : u32, mods : u8, kind : u8) -> Option Action =
-  if kind == KEY_RELEASE then return .None
-  let ctrl = (mods & MOD_CTRL) != 0
-  let alt = (mods & MOD_ALT) != 0
-  let super_mod = (mods & MOD_SUPER) != 0
-  let plain = not ctrl and not alt and not super_mod
-  -- Ctrl+C closes the active modal cleanly.
-  if (ctrl and not alt and not super_mod and (code == 99 or code == 67 or code == 3))
-    or (code == 3 and not alt and not super_mod) then
-    return .Some(.CloseOverlay)
-  if code == KEY_ESCAPE then return .Some(.CloseOverlay)
-  if code == KEY_ENTER and plain then return .Some(.OverlayConfirm)
-  if code == KEY_BACKSPACE and plain then return .Some(.OverlayBackspace)
-  if code == KEY_UP and plain then return .Some(.OverlayUp)
-  if code == KEY_DOWN and plain then return .Some(.OverlayDown)
-  if ctrl and not alt and not super_mod then
-    if code == 107 or code == 75 or code == 112 or code == 80 or code == 11 or code == 16 then
-      return .Some(.OverlayUp)
-    if code == 106 or code == 74 or code == 110 or code == 78 or code == 10 or code == 14 then
-      return .Some(.OverlayDown)
-    return .None
-  if plain and is_printable_scalar(code) then
-    return .Some(.OverlayChar { ch = code })
-  .None
+def is_ctrl_only(mods : u8) -> bool =
+  (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == MOD_CTRL
+
+def is_plain(mods : u8) -> bool =
+  (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0
+
+def is_ctrl_c(code : u32, mods : u8) -> bool =
+  (is_ctrl_only(mods) and (code == 99 or code == 67 or code == 3))
+    or (code == 3 and (mods & (MOD_ALT | MOD_SUPER)) == 0)
+
+def map_overlay_key(code : u32, mods : u8) -> Option Action =
+  if is_ctrl_c(code, mods) or code == KEY_ESCAPE then return .Some(.CloseOverlay)
+  if is_ctrl_only(mods) then
+    return case code of
+      107 | 75 | 112 | 80 | 11 | 16 -> .Some(.OverlayUp)
+      106 | 74 | 110 | 78 | 10 | 14 -> .Some(.OverlayDown)
+      _ -> .None
+  if not is_plain(mods) then return .None
+  case code of
+    c if c == KEY_ENTER -> .Some(.OverlayConfirm)
+    c if c == KEY_BACKSPACE -> .Some(.OverlayBackspace)
+    c if c == KEY_UP -> .Some(.OverlayUp)
+    c if c == KEY_DOWN -> .Some(.OverlayDown)
+    _ -> if is_printable_scalar(code) then .Some(.OverlayChar { ch = code }) else .None
 
 def map_normal_key(
   mut buf : KeyBuffer,
   code : u32,
   mods : u8,
-  kind : u8,
   focus : FocusPane,
   has_search : bool,
 ) -> Option Action =
-  if kind == KEY_RELEASE then return .None
-  let ctrl = (mods & MOD_CTRL) != 0
-  let alt = (mods & MOD_ALT) != 0
-  let super_mod = (mods & MOD_SUPER) != 0
-  let plain = not ctrl and not alt and not super_mod
-  -- Complete or cancel an active prefix chord first.
-  if buf.pending != 0 then
+  let plain = is_plain(mods)
+  if buf.pending != .None then
     let prev = buf.pending
-    buf.pending = 0
+    buf.pending = .None
     if code == KEY_ESCAPE then return .None
-    if plain then
-      if prev == 93 then
-        if code == 99 then return .Some(.NextHunk)
-        if code == 102 then return .Some(.NextFile)
-        if code == 118 then return .Some(.NextUnviewedFile)
-      else if prev == 91 then
-        if code == 99 then return .Some(.PrevHunk)
-        if code == 102 then return .Some(.PrevFile)
-      else if prev == 103 then
-        if code == 103 then return .Some(.JumpTop)
-  -- Ctrl shortcuts.
-  if (ctrl and not alt and not super_mod and (code == 99 or code == 67 or code == 3))
-    or (code == 3 and not alt and not super_mod) then
-    return .Some(.Quit)
-  if ctrl and not alt and not super_mod then
-    if code == 112 or code == 80 or code == 16 then return .Some(.OpenFilePicker)
-    if code == 100 or code == 68 or code == 4 then return .Some(.PageDown)
-    if code == 117 or code == 85 or code == 21 then return .Some(.PageUp)
-    return .None
+    if plain and code < 128 then
+      let ch = code.to_u8()
+      case (prev, ch) of
+        (.RightBracket, 'c') -> return .Some(.NextHunk)
+        (.RightBracket, 'f') -> return .Some(.NextFile)
+        (.RightBracket, 'v') -> return .Some(.NextUnviewedFile)
+        (.LeftBracket, 'c') -> return .Some(.PrevHunk)
+        (.LeftBracket, 'f') -> return .Some(.PrevFile)
+        (.G, 'g') -> return .Some(.JumpTop)
+        _ -> ()
+  if is_ctrl_c(code, mods) then return .Some(.Quit)
+  if is_ctrl_only(mods) then
+    return case code of
+      112 | 80 | 16 -> .Some(.OpenFilePicker)
+      100 | 68 | 4 -> .Some(.PageDown)
+      117 | 85 | 21 -> .Some(.PageUp)
+      _ -> .None
   if not plain then return .None
-  -- Escape clears active search highlights in normal mode.
-  if code == KEY_ESCAPE then
-    return if has_search then .Some(.ClearSearch) else .None
-  -- Start a 2-key prefix chord.
-  if code == 93 or code == 91 or code == 103 then
-    buf.pending = code
-    return .None
-  -- Overlays, search, and copy shortcuts.
-  if code == 102 then return .Some(.OpenFilePicker)
-  if code == 32 or code == 58 then return .Some(.OpenCommandPalette)
-  if code == 47 then return .Some(.OpenSearch)
-  if code == 121 then return .Some(.CopyFilePath)
-  if code == 89 then return .Some(.CopyCurrentHunk)
-  -- Review workflow: viewed, inline notes, hunk staging, and conflict resolution.
-  if code == 118 then return .Some(.ToggleViewed)
-  if code == 99 then return .Some(.OpenNoteEditor)
-  if code == 77 then return .Some(.ExportNotesMarkdown)
-  if code == 97 then return .Some(.StageCurrentHunk)
-  if code == 120 then return .Some(.UnstageCurrentHunk)
-  if code == 49 then return .Some(.ResolveActiveConflict { choice = .Ours })
-  if code == 50 then return .Some(.ResolveActiveConflict { choice = .Theirs })
-  if code == 51 then return .Some(.ResolveActiveConflict { choice = .Both })
-  -- Single-key navigation and commands.
-  if code == 106 or code == KEY_DOWN then
-    case focus of
-      .Sidebar -> .Some(.SidebarDown)
-      .Diff    -> .Some(.ScrollBy { delta = 1 })
-  else if code == 107 or code == KEY_UP then
-    case focus of
-      .Sidebar -> .Some(.SidebarUp)
-      .Diff    -> .Some(.ScrollBy { delta = -1 })
-  else if code == KEY_ENTER then
-    case focus of
-      .Sidebar -> .Some(.SidebarOpen)
-      .Diff    -> .None
-  else if code == 104 or code == KEY_LEFT then .Some(.ScrollX { delta = -4 })
-  else if code == 108 or code == KEY_RIGHT then .Some(.ScrollX { delta = 4 })
-  else if code == 48 then .Some(.ScrollXReset)
-  else if code == 115 then .Some(.ToggleViewMode)
-  else if code == 119 then .Some(.ToggleWrap)
-  else if code == 87 then .Some(.ToggleIgnoreWhitespace)
-  else if code == 65 then .Some(.ToggleDiffAlgorithm)
-  else if code == 116 then .Some(.CycleTheme)
-  else if code == 101 then .Some(.ExpandNearestGap)
-  else if code == 69 then .Some(.ExpandAllGaps)
-  else if code == 100 or code == KEY_PAGE_DOWN then .Some(.PageDown)
-  else if code == 117 or code == KEY_PAGE_UP then .Some(.PageUp)
-  else if code == KEY_HOME then .Some(.JumpTop)
-  else if code == 71 or code == KEY_END then .Some(.JumpBottom)
-  else if code == 110 then
-    if has_search then .Some(.NextMatch) else .Some(.NextHunk)
-  else if code == 78 then
-    if has_search then .Some(.PrevMatch) else .Some(.PrevHunk)
-  else if code == 125 then .Some(.NextFile)
-  else if code == 123 then .Some(.PrevFile)
-  else if code == KEY_TAB then .Some(.ToggleFocus)
-  else if code == 98 then .Some(.ToggleSidebar)
-  else if code == 114 then .Some(.Reload)
-  else if code == 113 then .Some(.Quit)
-  else .None
+  if code == KEY_ESCAPE then return if has_search then .Some(.ClearSearch) else .None
+  if code == KEY_DOWN then return if focus == .Sidebar then .Some(.SidebarDown) else .Some(.ScrollBy { delta = 1 })
+  if code == KEY_UP then return if focus == .Sidebar then .Some(.SidebarUp) else .Some(.ScrollBy { delta = -1 })
+  if code == KEY_ENTER then return if focus == .Sidebar then .Some(.SidebarOpen) else .None
+  if code == KEY_LEFT then return .Some(.ScrollX { delta = -4 })
+  if code == KEY_RIGHT then return .Some(.ScrollX { delta = 4 })
+  if code == KEY_PAGE_DOWN then return .Some(.PageDown)
+  if code == KEY_PAGE_UP then return .Some(.PageUp)
+  if code == KEY_HOME then return .Some(.JumpTop)
+  if code == KEY_END then return .Some(.JumpBottom)
+  if code == KEY_TAB then return .Some(.ToggleFocus)
+  if code >= 128 then return .None
+  case code.to_u8() of
+    ']' ->
+      buf.pending = .RightBracket
+      .None
+    '[' ->
+      buf.pending = .LeftBracket
+      .None
+    'g' ->
+      buf.pending = .G
+      .None
+    'j'       -> if focus == .Sidebar then .Some(.SidebarDown) else .Some(.ScrollBy { delta = 1 })
+    'k'       -> if focus == .Sidebar then .Some(.SidebarUp) else .Some(.ScrollBy { delta = -1 })
+    'h'       -> .Some(.ScrollX { delta = -4 })
+    'l'       -> .Some(.ScrollX { delta = 4 })
+    '0'       -> .Some(.ScrollXReset)
+    'd'       -> .Some(.PageDown)
+    'u'       -> .Some(.PageUp)
+    'G'       -> .Some(.JumpBottom)
+    'n'       -> if has_search then .Some(.NextMatch) else .Some(.NextHunk)
+    'N'       -> if has_search then .Some(.PrevMatch) else .Some(.PrevHunk)
+    '}'       -> .Some(.NextFile)
+    '{'       -> .Some(.PrevFile)
+    'f'       -> .Some(.OpenFilePicker)
+    ' ' | ':' -> .Some(.OpenCommandPalette)
+    '/'       -> .Some(.OpenSearch)
+    'y'       -> .Some(.CopyFilePath)
+    'Y'       -> .Some(.CopyCurrentHunk)
+    'v'       -> .Some(.ToggleViewed)
+    'c'       -> .Some(.OpenNoteEditor)
+    'M'       -> .Some(.ExportNotesMarkdown)
+    'a'       -> .Some(.StageCurrentHunk)
+    'x'       -> .Some(.UnstageCurrentHunk)
+    '1'       -> .Some(.ResolveActiveConflict { choice = .Ours })
+    '2'       -> .Some(.ResolveActiveConflict { choice = .Theirs })
+    '3'       -> .Some(.ResolveActiveConflict { choice = .Both })
+    's'       -> .Some(.ToggleViewMode)
+    'w'       -> .Some(.ToggleWrap)
+    'W'       -> .Some(.ToggleIgnoreWhitespace)
+    'A'       -> .Some(.ToggleDiffAlgorithm)
+    't'       -> .Some(.CycleTheme)
+    'e'       -> .Some(.ExpandNearestGap)
+    'E'       -> .Some(.ExpandAllGaps)
+    'b'       -> .Some(.ToggleSidebar)
+    'r'       -> .Some(.Reload)
+    'q'       -> .Some(.Quit)
+    _         -> .None
