@@ -1,0 +1,102 @@
+--- Pure case-insensitive in-diff search supporting both unified and split view navigation.
+module pdiff_core.search
+
+import pdiff_core.model (DiffRowKind, LoadedFileDiff, SearchMatch, SearchSide)
+import std.text (ascii_lower)
+
+def is_searchable_kind(kind : DiffRowKind) -> bool =
+  case kind of
+    .Context | .Added | .Deleted -> true
+    .HunkHeader | .Notice        -> false
+
+def matches_at(text : str, pos : u64, q_lower : Vec u8) -> bool =
+  let qlen = q_lower.len()
+  for k in 0u64..qlen
+    if ascii_lower(text.byte(pos + k)) != q_lower[k] then return false
+  true
+
+--- Case-insensitive ASCII substring search across `.Context`, `.Added`, and `.Deleted` rows
+--- of `loaded`. Records exact byte ranges `[start, end)` plus both unified `row_idx` and
+--- corresponding `split_row_idx` + `SearchSide` (`Left`/`Right`/`Unified`).
+pub def search_diff(loaded : LoadedFileDiff, query : str) -> Vec SearchMatch =
+  let qlen = query.len()
+  let rn = loaded.rows.len()
+  if qlen == 0 or rn == 0 then return []
+  let q_lower : Vec u8 = Vec.with_capacity @u8(qlen)
+  for i in 0u64..qlen
+    q_lower.push(ascii_lower(query.byte(i)))
+  let row_split : Vec u64 = Vec.filled @u64(rn, 0u64)
+  let row_side : Vec SearchSide = Vec.filled @SearchSide(rn, SearchSide.Unified)
+  if loaded.split_rows.is_empty() then
+    for i in 0u64..rn
+      row_split[i] = i
+  else
+    for sidx in 0u64..loaded.split_rows.len()
+      case loaded.split_rows[sidx] of
+        .Full { row_idx } ->
+          if row_idx < rn then
+            row_split[row_idx] = sidx
+            row_side[row_idx] = .Unified
+        .Pair { left, right } ->
+          case (left, right) of
+            (.Some(li), .Some(ri)) ->
+              if li == ri then
+                if li < rn then
+                  row_split[li] = sidx
+                  row_side[li] = .Unified
+              else
+                if li < rn then
+                  row_split[li] = sidx
+                  row_side[li] = .Left
+                if ri < rn then
+                  row_split[ri] = sidx
+                  row_side[ri] = .Right
+            (.Some(li), .None) ->
+              if li < rn then
+                row_split[li] = sidx
+                row_side[li] = .Left
+            (.None, .Some(ri)) ->
+              if ri < rn then
+                row_split[ri] = sidx
+                row_side[ri] = .Right
+            (.None, .None) -> ()
+  let out : Vec SearchMatch = []
+  for ridx in 0u64..rn
+    let row = loaded.rows[ridx]
+    if not is_searchable_kind(row.kind) then continue
+    let tlen = row.text.len()
+    if tlen < qlen then continue
+    let pos : u64 = 0
+    let limit = tlen - qlen
+    while pos <= limit
+      if matches_at(row.text, pos, q_lower) then
+        out.push(SearchMatch {
+          row_idx = ridx,
+          split_row_idx = row_split[ridx],
+          side = row_side[ridx],
+          start = pos,
+          end = pos + qlen,
+        })
+        pos += qlen
+      else
+        pos += 1
+  out
+
+--- Returns indices into `matches` (sorted by `row_idx`) that fall on `row_idx`.
+pub def row_matches(matches : Vec SearchMatch, row_idx : u64) -> Vec u64 =
+  let n = matches.len()
+  if n == 0 then return []
+  let lo : u64 = 0
+  let hi = n
+  while lo < hi
+    let mid = lo + (hi - lo) / 2
+    if matches[mid].row_idx < row_idx then
+      lo = mid + 1
+    else
+      hi = mid
+  let out : Vec u64 = []
+  let i = lo
+  while i < n and matches[i].row_idx == row_idx
+    out.push(i)
+    i += 1
+  out
