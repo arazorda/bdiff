@@ -24,6 +24,9 @@ pub enum Action {
     SidebarUp
     SidebarDown
     SidebarOpen
+    ToggleTreeNode { node_idx: u64 }
+    CollapseAllDirs
+    ExpandAllDirs
     ToggleSidebar
     ToggleFocus
     ToggleViewMode
@@ -35,16 +38,33 @@ pub enum Action {
     ExpandGap { gap_idx: u64 }
     ExpandNearestGap
     ExpandAllGaps
+    OpenFilePicker
+    OpenCommandPalette
+    OpenSearch
+    CloseOverlay
+    ClearSearch
+    OverlayChar { ch: u32 }
+    OverlayBackspace
+    OverlayUp
+    OverlayDown
+    OverlayConfirm
+    NextMatch
+    PrevMatch
+    RunCommand { id: pdiff_core.model.CommandId }
+    CopyFilePath
+    CopyCurrentHunk
+    CopyCurrentLine
     SetViewport { rows: u64, cols: u64 }
     Reload
     Quit
 }
 
 /// Side effects requested by `update` for the shell/runtime to perform.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Effect {
     None
     LoadFile { idx: u64 }
+    CopyText { text: str, label: str }
     Reload
     Quit
 }
@@ -53,8 +73,10 @@ pub enum Effect {
 pub struct AppState {
     pub session: pdiff_core.model.DiffSession
     pub theme: pdiff_core.highlight.Theme
+    pub tree: pdiff_core.tree.FileTree
     pub selected_file: u64 = 0
     pub sidebar_cursor: u64 = 0
+    pub tree_cursor: u64 = 0
     pub sidebar_open: bool = true
     pub focus: FocusPane = .Diff
     pub view_mode: pdiff_core.model.ViewMode = .Unified
@@ -65,7 +87,20 @@ pub struct AppState {
     pub viewport_rows: u64 = 24
     pub viewport_cols: u64 = 80
     pub status_msg: str = ""
+    pub overlay: pdiff_core.model.OverlayMode = .None
+    pub overlay_query: str = ""
+    pub overlay_cursor: u64 = 0
+    pub picker_hits: Vec<pdiff_core.model.FuzzyHit> = []
+    pub commands: Vec<pdiff_core.model.CommandSpec> = []
+    pub search_query: str = ""
+    pub search_matches: Vec<pdiff_core.model.SearchMatch> = []
+    pub active_match: Option<u64> = .None
     priv cache: Vec<Option<pdiff_core.model.LoadedFileDiff>> = []
+}
+
+/// Built-in command palette catalog.
+pub fn default_commands() -> Vec<pdiff_core.model.CommandSpec> {
+    [pdiff_core.model.CommandSpec { id: .ToggleSplit, title: "Toggle split / unified view", shortcut: "s", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleWrap, title: "Toggle line wrap", shortcut: "w", category: "View" }, pdiff_core.model.CommandSpec { id: .ToggleSidebar, title: "Toggle file sidebar", shortcut: "b", category: "View" }, pdiff_core.model.CommandSpec { id: .ExpandAllContext, title: "Expand all hidden context", shortcut: "E", category: "Diff" }, pdiff_core.model.CommandSpec { id: .CollapseAllDirs, title: "Collapse all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .ExpandAllDirs, title: "Expand all folders", shortcut: "", category: "Tree" }, pdiff_core.model.CommandSpec { id: .CopyFilePath, title: "Copy active file path", shortcut: "y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentHunk, title: "Copy current hunk patch", shortcut: "Y", category: "Copy" }, pdiff_core.model.CommandSpec { id: .CopyCurrentLine, title: "Copy current line text", shortcut: "", category: "Copy" }, pdiff_core.model.CommandSpec { id: .ReloadDiff, title: "Reload diff", shortcut: "r", category: "Diff" }, pdiff_core.model.CommandSpec { id: .NextHunk, title: "Jump to next hunk", shortcut: "]c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevHunk, title: "Jump to previous hunk", shortcut: "[c", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .NextFile, title: "Next changed file", shortcut: "]f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .PrevFile, title: "Previous changed file", shortcut: "[f", category: "Navigate" }, pdiff_core.model.CommandSpec { id: .Quit, title: "Quit pdiff", shortcut: "q", category: "App" }]
 }
 
 /// Constructs initial `AppState` for `session` using `Theme.pierre_dark()`.
@@ -75,8 +110,11 @@ pub fn AppState.new(move session: pdiff_core.model.DiffSession) -> AppState {
 
 /// Constructs initial `AppState` for `session` with a custom `theme`.
 pub fn AppState.with_theme(move session: pdiff_core.model.DiffSession, move theme: pdiff_core.highlight.Theme) -> AppState {
+    let tree = pdiff_core.tree.FileTree.build(session.files)
+    let init_cursor = tree.reveal_file(0) ?? 0
     let cache = empty_cache(session.files.len())
-    AppState { session, theme, cache }
+    let commands = default_commands()
+    AppState { session, theme, tree, sidebar_cursor: init_cursor, tree_cursor: init_cursor, commands, cache }
 }
 
 /// Replaces `s.session` (e.g. after `Effect.Reload`), preserving UI layout and trying to keep
@@ -85,23 +123,33 @@ pub fn apply_session(mut s: AppState, move session: pdiff_core.model.DiffSession
     let prev_path = current_path(s)
     let next_idx = find_path_index(session.files, prev_path)
     s.cache = empty_cache(session.files.len())
+    s.tree = pdiff_core.tree.FileTree.build(session.files)
     s.session = move session
     s.active_diff = .None
     s.scroll_y = 0
     s.scroll_x = 0
     s.status_msg = ""
+    s.overlay = .None
+    s.overlay_query = ""
+    s.overlay_cursor = 0
+    s.picker_hits = []
+    s.search_matches = []
+    s.active_match = .None
     if s.session.files.is_empty() {
         s.selected_file = 0
+        s.tree_cursor = 0
         s.sidebar_cursor = 0;
         .None
     } else {
         s.selected_file = next_idx
-        s.sidebar_cursor = next_idx;
+        let cur = s.tree.reveal_file(next_idx) ?? 0
+        s.tree_cursor = cur
+        s.sidebar_cursor = cur;
         .LoadFile { idx: next_idx }
     }
 }
 
-/// Highlights `loaded`, caches it at `idx`, syncs summary counts, and installs it if selected.
+/// Highlights `loaded`, caches it at `idx`, syncs summary & tree stats, and installs it if selected.
 pub fn apply_loaded_diff(mut s: AppState, idx: u64, move loaded: pdiff_core.model.LoadedFileDiff) {
     pdiff_core.highlight.highlight_file_diff(mut loaded, s.theme)
     if idx < s.session.files.len() {
@@ -109,12 +157,16 @@ pub fn apply_loaded_diff(mut s: AppState, idx: u64, move loaded: pdiff_core.mode
         s.session.files[idx].deleted = loaded.deleted
         s.session.files[idx].is_binary = loaded.is_binary
     }
+    s.tree.update_file_stats(idx, loaded.added, loaded.deleted)
     ensure_cache_slot(mut s.cache, idx)
     s.cache[idx] = .Some(loaded.clone())
     if idx == s.selected_file {
         s.active_diff = .Some(move loaded)
         s.status_msg = ""
         clamp_scroll_in_bounds(mut s)
+        if !s.search_query.is_empty() {
+            refresh_search(mut s, false)
+        }
     }
 }
 
@@ -158,18 +210,41 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
         }
         .SelectFile { idx } => select_file_at(mut s, idx),
         .SidebarUp => {
-            if s.sidebar_cursor > 0 { s.sidebar_cursor -= 1 };
+            if s.tree_cursor > 0 {
+                s.tree_cursor -= 1
+                s.sidebar_cursor = s.tree_cursor
+            };
             .None
         }
         .SidebarDown => {
-            let n = s.session.files.len()
-            if n > 0 && s.sidebar_cursor + 1 < n { s.sidebar_cursor += 1 };
+            let n = s.tree.visible_len()
+            if n > 0 && s.tree_cursor + 1 < n {
+                s.tree_cursor += 1
+                s.sidebar_cursor = s.tree_cursor
+            };
             .None
         }
-        .SidebarOpen => {
-            let eff = select_file_at(mut s, s.sidebar_cursor)
-            s.focus = .Diff
-            eff
+        .SidebarOpen => sidebar_open(mut s),
+        .ToggleTreeNode { node_idx } => {
+            let _ = s.tree.toggle_dir(node_idx)
+            clamp_tree_cursor(mut s);
+            .None
+        }
+        .CollapseAllDirs => {
+            s.tree.set_all_collapsed(true)
+            clamp_tree_cursor(mut s);
+            .None
+        }
+        .ExpandAllDirs => {
+            s.tree.set_all_collapsed(false)
+            match s.tree.reveal_file(s.selected_file) {
+                .Some(row) => {
+                    s.tree_cursor = row
+                    s.sidebar_cursor = row
+                }
+                .None => clamp_tree_cursor(mut s),
+            };
+            .None
         }
         .ToggleSidebar => {
             s.sidebar_open = !s.sidebar_open
@@ -234,6 +309,81 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
             expand_all_active_gaps(mut s);
             .None
         }
+        .OpenFilePicker => {
+            s.overlay = .FilePicker
+            s.overlay_query = ""
+            s.overlay_cursor = 0
+            s.picker_hits = pdiff_core.tree.fuzzy_filter_files(s.session.files, "");
+            .None
+        }
+        .OpenCommandPalette => {
+            s.overlay = .CommandPalette
+            s.overlay_query = ""
+            s.overlay_cursor = 0
+            s.picker_hits = pdiff_core.tree.fuzzy_filter_commands(s.commands, "");
+            .None
+        }
+        .OpenSearch => {
+            s.overlay = .Search
+            s.overlay_query = s.search_query.clone()
+            s.overlay_cursor = 0
+            s.picker_hits = [];
+            .None
+        }
+        .CloseOverlay => {
+            if s.overlay == .Search {
+                s.overlay = .None
+                s.overlay_query = ""
+                s.search_query = ""
+                s.search_matches = []
+                s.active_match = .None
+            } else {
+                s.overlay = .None
+                s.overlay_query = ""
+                s.overlay_cursor = 0
+                s.picker_hits = []
+            };
+            .None
+        }
+        .ClearSearch => {
+            s.search_query = ""
+            s.search_matches = []
+            s.active_match = .None
+            if s.overlay == .Search {
+                s.overlay = .None
+                s.overlay_query = ""
+            };
+            .None
+        }
+        .OverlayChar { ch } => {
+            overlay_type_char(mut s, ch);
+            .None
+        }
+        .OverlayBackspace => {
+            overlay_backspace(mut s);
+            .None
+        }
+        .OverlayUp => {
+            overlay_move(mut s, false);
+            .None
+        }
+        .OverlayDown => {
+            overlay_move(mut s, true);
+            .None
+        }
+        .OverlayConfirm => overlay_confirm(mut s),
+        .NextMatch => {
+            jump_match(mut s, true);
+            .None
+        }
+        .PrevMatch => {
+            jump_match(mut s, false);
+            .None
+        }
+        .RunCommand { id } => run_command(mut s, id),
+        .CopyFilePath => copy_file_path(mut s),
+        .CopyCurrentHunk => copy_current_hunk(mut s),
+        .CopyCurrentLine => copy_current_line(mut s),
         .SetViewport { rows, cols } => {
             s.viewport_rows = if rows > 0 { rows } else { 1 }
             s.viewport_cols = if cols > 0 { cols } else { 1 }
@@ -329,6 +479,13 @@ priv fn hunk_row_idx(h: pdiff_core.model.HunkAnchor, mode: pdiff_core.model.View
     }
 }
 
+priv fn match_display_row(m: pdiff_core.model.SearchMatch, mode: pdiff_core.model.ViewMode) -> u64 {
+    match mode {
+        .Unified => m.row_idx,
+        .Split => m.split_row_idx,
+    }
+}
+
 priv fn empty_cache(n: u64) -> Vec<Option<pdiff_core.model.LoadedFileDiff>> {
     let out: Vec<Option<pdiff_core.model.LoadedFileDiff>> = Vec.with_capacity<Option<pdiff_core.model.LoadedFileDiff>>(n)
     let i: u64 = 0
@@ -344,6 +501,34 @@ priv fn ensure_cache_slot(mut cache: Vec<Option<pdiff_core.model.LoadedFileDiff>
         cache.reserve(idx + 1 - cache.len())
         while cache.len() <= idx {
             cache.push(.None)
+        }
+    }
+}
+
+priv fn clamp_tree_cursor(mut s: AppState) {
+    let n = s.tree.visible_len()
+    if n == 0 { s.tree_cursor = 0 } else if s.tree_cursor >= n { s.tree_cursor = n - 1 }
+    s.sidebar_cursor = s.tree_cursor
+}
+
+priv fn sidebar_open(mut s: AppState) -> Effect {
+    match s.tree.visible_node(s.tree_cursor) {
+        .None => .None,
+        .Some(node_idx) => {
+            if s.tree.is_dir[node_idx] {
+                let _ = s.tree.toggle_dir(node_idx)
+                clamp_tree_cursor(mut s);
+                .None
+            } else {
+                match s.tree.file_idx[node_idx] {
+                    .Some(fidx) => {
+                        let eff = select_file_at(mut s, fidx)
+                        s.focus = .Diff
+                        eff
+                    }
+                    .None => .None,
+                }
+            }
         }
     }
 }
@@ -644,6 +829,9 @@ priv fn expand_active_gap(mut s: AppState, gap_idx: u64) {
                     .None => (),
                 }
                 clamp_scroll_in_bounds(mut s)
+                if !s.search_query.is_empty() {
+                    refresh_search(mut s, false)
+                }
             }
         }
     }
@@ -668,14 +856,25 @@ priv fn expand_all_active_gaps(mut s: AppState) {
                 s.cache[s.selected_file] = .Some(loaded.clone())
             }
             s.active_diff = .Some(move loaded)
-            if changed { clamp_scroll_in_bounds(mut s) }
+            if changed {
+                clamp_scroll_in_bounds(mut s)
+                if !s.search_query.is_empty() {
+                    refresh_search(mut s, false)
+                }
+            }
         }
     }
 }
 
 priv fn select_file_at(mut s: AppState, idx: u64) -> Effect {
     if idx >= s.session.files.len() { return .None }
-    s.sidebar_cursor = idx
+    match s.tree.reveal_file(idx) {
+        .Some(row) => {
+            s.tree_cursor = row
+            s.sidebar_cursor = row
+        }
+        .None => (),
+    }
     if idx == s.selected_file && (s.active_diff is .Some(_)) { return .None }
     s.selected_file = idx
     s.scroll_y = 0
@@ -684,16 +883,347 @@ priv fn select_file_at(mut s: AppState, idx: u64) -> Effect {
     if idx < s.cache.len() {
         match s.cache[idx] {
             .Some(cached) => {
-                s.active_diff = .Some(cached.clone());
+                s.active_diff = .Some(cached.clone())
+                if !s.search_query.is_empty() {
+                    refresh_search(mut s, false)
+                } else {
+                    s.search_matches = []
+                    s.active_match = .None
+                };
                 .None
             }
             .None => {
-                s.active_diff = .None;
+                s.active_diff = .None
+                s.search_matches = []
+                s.active_match = .None;
                 .LoadFile { idx }
             }
         }
     } else {
-        s.active_diff = .None;
+        s.active_diff = .None
+        s.search_matches = []
+        s.active_match = .None;
         .LoadFile { idx }
+    }
+}
+
+priv fn append_unicode_char(s: str, ch: u32) -> str {
+    if ch < 32u32 || ch == 127u32 || ch > 0x10ffffu32 { return s.clone() }
+    if ch >= 0xd800u32 && ch <= 0xdfffu32 { return s.clone() }
+    let r#buf = std.bytes.Bytes.with_capacity(s.len() + 4)
+    r#buf.push_str(s)
+    if ch < 0x80u32 {
+        r#buf.push_byte(ch.to_u8())
+    } else if ch < 0x800u32 {
+        r#buf.push_byte((0xc0u32 | (ch >> 6)).to_u8())
+        r#buf.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
+    } else if ch < 0x10000u32 {
+        r#buf.push_byte((0xe0u32 | (ch >> 12)).to_u8())
+        r#buf.push_byte((0x80u32 | ((ch >> 6) & 0x3fu32)).to_u8())
+        r#buf.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
+    } else {
+        r#buf.push_byte((0xf0u32 | (ch >> 18)).to_u8())
+        r#buf.push_byte((0x80u32 | ((ch >> 12) & 0x3fu32)).to_u8())
+        r#buf.push_byte((0x80u32 | ((ch >> 6) & 0x3fu32)).to_u8())
+        r#buf.push_byte((0x80u32 | (ch & 0x3fu32)).to_u8())
+    }
+    std.text.from_utf8_lossy(r#buf.view_of())
+}
+
+priv fn pop_unicode_char(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return "" }
+    let i = n - 1
+    while i > 0 && (s.byte(i) & 0xc0u8) == 0x80u8 {
+        i -= 1
+    }
+    s[0..i].clone()
+}
+
+priv fn refresh_overlay(mut s: AppState) {
+    match s.overlay {
+        .None => (),
+        .FilePicker => {
+            s.picker_hits = pdiff_core.tree.fuzzy_filter_files(s.session.files, s.overlay_query)
+            s.overlay_cursor = 0
+        }
+        .CommandPalette => {
+            s.picker_hits = pdiff_core.tree.fuzzy_filter_commands(s.commands, s.overlay_query)
+            s.overlay_cursor = 0
+        }
+        .Search => {
+            s.search_query = s.overlay_query.clone()
+            refresh_search(mut s, true)
+        }
+    }
+}
+
+priv fn refresh_search(mut s: AppState, jump_to_first: bool) {
+    if s.search_query.is_empty() {
+        s.search_matches = []
+        s.active_match = .None
+        return
+    }
+    match s.active_diff {
+        .None => {
+            s.search_matches = []
+            s.active_match = .None
+        }
+        .Some(d) => {
+            s.search_matches = pdiff_core.search.search_diff(d, s.search_query)
+            if s.search_matches.is_empty() {
+                s.active_match = .None
+            } else {
+                s.active_match = .Some(0)
+                if jump_to_first {
+                    s.scroll_y = match_display_row(s.search_matches[0], s.view_mode)
+                    clamp_scroll_in_bounds(mut s)
+                }
+            }
+        }
+    }
+}
+
+priv fn overlay_type_char(mut s: AppState, ch: u32) {
+    if s.overlay == .None { return }
+    let next_q = append_unicode_char(s.overlay_query, ch)
+    if next_q != s.overlay_query {
+        s.overlay_query = next_q
+        refresh_overlay(mut s)
+    }
+}
+
+priv fn overlay_backspace(mut s: AppState) {
+    if s.overlay == .None || s.overlay_query.is_empty() { return }
+    s.overlay_query = pop_unicode_char(s.overlay_query)
+    refresh_overlay(mut s)
+}
+
+priv fn overlay_move(mut s: AppState, down: bool) {
+    match s.overlay {
+        .None => (),
+        .Search => jump_match(mut s, down),
+        .FilePicker | .CommandPalette => {
+            let n = s.picker_hits.len()
+            if n == 0 {
+                s.overlay_cursor = 0
+            } else if down {
+                if s.overlay_cursor + 1 < n { s.overlay_cursor += 1 }
+            } else if s.overlay_cursor > 0 {
+                s.overlay_cursor -= 1
+            }
+        }
+    }
+}
+
+priv fn overlay_confirm(mut s: AppState) -> Effect {
+    match s.overlay {
+        .None => .None,
+        .Search => {
+            s.overlay = .None
+            s.overlay_query = "";
+            .None
+        }
+        .FilePicker => {
+            let picked: Option<u64> = {
+                if s.overlay_cursor < s.picker_hits.len() { .Some(s.picker_hits[s.overlay_cursor].idx) } else { .None }
+            }
+            s.overlay = .None
+            s.overlay_query = ""
+            s.overlay_cursor = 0
+            s.picker_hits = []
+            match picked {
+                .Some(fidx) => {
+                    s.focus = .Diff
+                    select_file_at(mut s, fidx)
+                }
+                .None => .None,
+            }
+        }
+        .CommandPalette => {
+            let picked: Option<pdiff_core.model.CommandId> = {
+                if s.overlay_cursor < s.picker_hits.len() {
+                    let cidx = s.picker_hits[s.overlay_cursor].idx
+                    if cidx < s.commands.len() { .Some(s.commands[cidx].id) } else { .None }
+                } else { .None }
+            }
+            s.overlay = .None
+            s.overlay_query = ""
+            s.overlay_cursor = 0
+            s.picker_hits = []
+            match picked {
+                .Some(cid) => run_command(mut s, cid),
+                .None => .None,
+            }
+        }
+    }
+}
+
+priv fn jump_match(mut s: AppState, forward: bool) {
+    let n = s.search_matches.len()
+    if n == 0 {
+        s.active_match = .None
+        return
+    }
+    let next_idx: u64 = {
+        match s.active_match {
+            .None => if forward { 0 } else { n - 1 },
+            .Some(cur) => {
+                if forward {
+                    if cur + 1 < n { cur + 1 } else { 0 }
+                } else if cur > 0 { cur - 1 } else { n - 1 }
+            }
+        }
+    }
+    s.active_match = .Some(next_idx)
+    s.scroll_y = match_display_row(s.search_matches[next_idx], s.view_mode)
+    clamp_scroll_in_bounds(mut s)
+}
+
+priv fn run_command(mut s: AppState, id: pdiff_core.model.CommandId) -> Effect {
+    match id {
+        .ToggleSplit => update(mut s, .ToggleViewMode),
+        .ToggleWrap => update(mut s, .ToggleWrap),
+        .ToggleSidebar => update(mut s, .ToggleSidebar),
+        .ExpandAllContext => update(mut s, .ExpandAllGaps),
+        .CollapseAllDirs => update(mut s, .CollapseAllDirs),
+        .ExpandAllDirs => update(mut s, .ExpandAllDirs),
+        .CopyFilePath => copy_file_path(mut s),
+        .CopyCurrentHunk => copy_current_hunk(mut s),
+        .CopyCurrentLine => copy_current_line(mut s),
+        .ReloadDiff => .Reload,
+        .NextHunk => update(mut s, .NextHunk),
+        .PrevHunk => update(mut s, .PrevHunk),
+        .NextFile => update(mut s, .NextFile),
+        .PrevFile => update(mut s, .PrevFile),
+        .Quit => .Quit,
+    }
+}
+
+priv fn copy_file_path(mut s: AppState) -> Effect {
+    match current_path(s) {
+        .Some(path) => {
+            s.status_msg = "Copied path: ${path}";
+            .CopyText { text: path, label: "path" }
+        }
+        .None => {
+            s.status_msg = "No active file";
+            .None
+        }
+    }
+}
+
+priv fn current_unified_row(s: AppState, d: pdiff_core.model.LoadedFileDiff) -> Option<u64> {
+    match s.view_mode {
+        .Unified => {
+            if s.scroll_y < d.rows.len() { .Some(s.scroll_y) } else { .None }
+        }
+        .Split => {
+            if d.split_rows.is_empty() {
+                if s.scroll_y < d.rows.len() { .Some(s.scroll_y) } else { .None }
+            } else if s.scroll_y < d.split_rows.len() {
+                match d.split_rows[s.scroll_y] {
+                    .Full { row_idx } => {
+                        if row_idx < d.rows.len() { .Some(row_idx) } else { .None }
+                    }
+                    .Pair { left, right } => {
+                        match right {
+                            .Some(ri) => if ri < d.rows.len() { .Some(ri) } else { .None },
+                            .None => {
+                                match left {
+                                    .Some(li) => if li < d.rows.len() { .Some(li) } else { .None },
+                                    .None => .None,
+                                }
+                            }
+                        }
+                    }
+                }
+            } else { .None }
+        }
+    }
+}
+
+priv fn copy_current_line(mut s: AppState) -> Effect {
+    let text_opt: Option<str> = {
+        match s.active_diff {
+            .None => .None,
+            .Some(d) => {
+                match current_unified_row(s, d) {
+                    .Some(ridx) => .Some(d.rows[ridx].text.clone()),
+                    .None => .None,
+                }
+            }
+        }
+    }
+    match move text_opt {
+        .Some(text) => {
+            s.status_msg = "Copied line";
+            .CopyText { text, label: "line" }
+        }
+        .None => {
+            s.status_msg = "No line to copy";
+            .None
+        }
+    }
+}
+
+priv fn copy_current_hunk(mut s: AppState) -> Effect {
+    let hunk_idx_opt = current_hunk_index(s)
+    let result: Option<(str, u64, u64)> = {
+        match s.active_diff {
+            .None => .None,
+            .Some(d) => {
+                match hunk_idx_opt {
+                    .None => .None,
+                    .Some(hidx) => {
+                        if hidx >= d.hunks.len() { .None } else {
+                            let start_row = d.hunks[hidx].row_idx
+                            let end_row = if hidx + 1 < d.hunks.len() { d.hunks[hidx + 1].row_idx } else { d.rows.len() }
+                            let r#buf = std.bytes.Bytes.new()
+                            let r = start_row
+                            while r < end_row {
+                                let row = d.rows[r]
+                                match row.kind {
+                                    .HunkHeader => {
+                                        if r == start_row {
+                                            r#buf.push_str(row.text)
+                                            r#buf.push_byte('\n')
+                                        }
+                                    }
+                                    .Context => {
+                                        r#buf.push_byte(' ')
+                                        r#buf.push_str(row.text)
+                                        r#buf.push_byte('\n')
+                                    }
+                                    .Added => {
+                                        r#buf.push_byte('+')
+                                        r#buf.push_str(row.text)
+                                        r#buf.push_byte('\n')
+                                    }
+                                    .Deleted => {
+                                        r#buf.push_byte('-')
+                                        r#buf.push_str(row.text)
+                                        r#buf.push_byte('\n')
+                                    }
+                                    .Notice => (),
+                                }
+                                r += 1
+                            };
+                            .Some((std.text.from_utf8_lossy(r#buf.view_of()), hidx + 1, d.hunks.len()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match move result {
+        .Some((text, num, total)) => {
+            s.status_msg = "Copied hunk ${num}/${total}";
+            .CopyText { text, label: "hunk" }
+        }
+        .None => {
+            s.status_msg = "No active hunk";
+            .None
+        }
     }
 }

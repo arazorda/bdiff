@@ -6,12 +6,13 @@ import pdiff_core.diff_view (build_file_diff)
 import pdiff_core.highlight (Theme, detect_lang, highlight_file_diff, merge_intraline_spans, status_color)
 
 import pdiff_core.model (
-  DiffRow, DiffSession, FileSummary, HunkAnchor, IntralineSpan, LoadedFileDiff, SplitRow, ViewMode,
+  DiffRow, DiffSession, FileSummary, HunkAnchor, IntralineSpan, LoadedFileDiff, OverlayMode,
+  SplitRow, ViewMode,
 )
 
 import pdiff_core.state (
-  AppState, active_hunk_header, apply_loaded_diff, apply_session, current_hunk_index,
-  hunk_count, is_file_cached, max_scroll, selected_summary, total_rows, update,
+  AppState, Effect, active_hunk_header, apply_loaded_diff, apply_session, current_hunk_index,
+  default_commands, hunk_count, is_file_cached, max_scroll, selected_summary, total_rows, update,
 )
 
 def span_fg_for(row : DiffRow, needle : str) -> Option u32 =
@@ -98,6 +99,10 @@ def make_split_diff(path : str) -> LoadedFileDiff =
     split_rows,
     hunks,
   }
+
+def type_ascii(mut s : AppState, text : str) =
+  for i in 0u64..text.len()
+    let _ = update(mut s, .OverlayChar { ch = text.byte(i).to_u32() })
 
 test "detect_lang maps common extensions and filenames" =
   assert detect_lang("core/src/model.mbl") == Lang.Blood
@@ -231,6 +236,10 @@ test "highlight_file_diff merges intraline word_bg while preserving syntax fg" =
   assert plain_merged[0].start == 0 and plain_merged[0].end == 2 and plain_merged[0].style.bg == 0
   assert plain_merged[1].start == 2 and plain_merged[1].end == 5 and plain_merged[1].style.bg == theme.add_word_bg and plain_merged[1].style.fg == theme.plain
   assert plain_merged[2].start == 5 and plain_merged[2].end == 8 and plain_merged[2].style.bg == 0
+  -- Verify v0.03 theme colors are distinct and opaque
+  assert theme.search_match_bg != 0 and theme.search_active_bg != theme.search_match_bg
+  assert theme.search_active_fg != theme.search_active_bg
+  assert theme.tree_dir_fg != 0 and theme.overlay_bg != 0 and theme.overlay_border != 0
 
 test "state scrolling, paging, viewport clamping, and jump top/bottom" =
   let s = AppState.new(sample_session())
@@ -413,7 +422,6 @@ test "state file switching uses cache on revisit and requests LoadFile on miss" 
   -- Switching to uncached file 1 returns LoadFile and resets scroll
   assert update(mut s, .NextFile) == .LoadFile { idx = 1 }
   assert s.selected_file == 1
-  assert s.sidebar_cursor == 1
   assert s.scroll_y == 0
   assert s.active_diff is .None
 
@@ -435,27 +443,43 @@ test "state file switching uses cache on revisit and requests LoadFile on miss" 
   assert update(mut s, .NextFile) == .None
   assert s.selected_file == 2
 
-test "state sidebar focus, cursor, toggle, reload, and quit" =
+test "state tree sidebar navigation, dir collapse/expand, reveal, reload, and quit" =
   let s = AppState.new(sample_session())
+  -- Tree visible order: [0: dir "src", 1: "lib.ts" (idx 1), 2: "main.rs" (idx 0), 3: "README.md" (idx 2)]
+  assert s.tree.visible_len() == 4
+  assert s.tree_cursor == 2
   assert s.sidebar_open
   assert s.focus == .Diff
 
   assert update(mut s, .ToggleFocus) == .None
   assert s.focus == .Sidebar
 
-  assert update(mut s, .SidebarDown) == .None
-  assert s.sidebar_cursor == 1
-  assert update(mut s, .SidebarDown) == .None
-  assert s.sidebar_cursor == 2
-  assert update(mut s, .SidebarDown) == .None
-  assert s.sidebar_cursor == 2
+  -- Move up to dir "src" (row 0) and press SidebarOpen -> collapses dir, stays in Sidebar
   assert update(mut s, .SidebarUp) == .None
-  assert s.sidebar_cursor == 1
+  assert s.tree_cursor == 1
+  assert update(mut s, .SidebarUp) == .None
+  assert s.tree_cursor == 0
+  assert update(mut s, .SidebarOpen) == .None
+  assert s.tree.visible_len() == 2
+  assert s.focus == .Sidebar
 
-  -- Opening file from sidebar switches focus back to Diff and requests load
-  assert update(mut s, .SidebarOpen) == .LoadFile { idx = 1 }
-  assert s.selected_file == 1
+  -- SelectFile on hidden file 1 reveals "src" and moves cursor onto "lib.ts"
+  assert update(mut s, .SelectFile { idx = 1 }) == .LoadFile { idx = 1 }
+  assert s.tree.visible_len() == 4
+  assert s.tree_cursor == 1
+
+  -- SidebarDown moves to "main.rs" (row 2), SidebarOpen loads file 0 and focuses Diff
+  assert update(mut s, .SidebarDown) == .None
+  assert s.tree_cursor == 2
+  assert update(mut s, .SidebarOpen) == .LoadFile { idx = 0 }
+  assert s.selected_file == 0
   assert s.focus == .Diff
+
+  -- CollapseAllDirs and ExpandAllDirs work cleanly
+  assert update(mut s, .CollapseAllDirs) == .None
+  assert s.tree.visible_len() == 2
+  assert update(mut s, .ExpandAllDirs) == .None
+  assert s.tree.visible_len() == 4
 
   -- Closing sidebar while focused on Sidebar returns focus to Diff
   assert update(mut s, .ToggleFocus) == .None
@@ -475,7 +499,7 @@ test "state sidebar focus, cursor, toggle, reload, and quit" =
     target = .WorkingTree,
     files = [
       FileSummary { path = "README.md", status = .Modified },
-      FileSummary { path = "src/lib.ts", status = .Added },
+      FileSummary { path = "src/main.rs", status = .Modified },
     ],
   }
   assert apply_session(mut s, move refreshed) == .LoadFile { idx = 1 }
@@ -530,3 +554,116 @@ test "state ExpandGap, ExpandNearestGap, and ExpandAllGaps rebuild and re-highli
         hidden += g.hidden_lines()
       assert hidden == 0
     .None -> assert false
+
+test "state fuzzy file picker and command palette filter, navigate, and execute" =
+  let s = AppState.new(sample_session())
+  assert default_commands().len() == 15
+
+  -- OpenFilePicker lists all 3 files initially; typing "lib" filters to src/lib.ts (idx 1)
+  assert update(mut s, .OpenFilePicker) == .None
+  assert s.overlay == OverlayMode.FilePicker
+  assert s.picker_hits.len() == 3
+  type_ascii(mut s, "lib")
+  assert s.overlay_query == "lib"
+  assert s.picker_hits.len() >= 1
+  assert s.picker_hits[0].idx == 1
+
+  -- Backspace widens results again, re-type "b", confirm switches to file 1 and closes overlay
+  assert update(mut s, .OverlayBackspace) == .None
+  assert s.overlay_query == "li"
+  type_ascii(mut s, "b")
+  assert update(mut s, .OverlayConfirm) == .LoadFile { idx = 1 }
+  assert s.overlay == OverlayMode.None
+  assert s.selected_file == 1
+  assert s.focus == .Diff
+
+  -- OpenCommandPalette filters commands and executes ToggleSplit on Enter
+  assert update(mut s, .OpenCommandPalette) == .None
+  assert s.overlay == OverlayMode.CommandPalette
+  assert s.picker_hits.len() == 15
+  type_ascii(mut s, "split")
+  assert s.picker_hits.len() >= 1
+  assert update(mut s, .OverlayConfirm) == .None
+  assert s.overlay == OverlayMode.None
+  assert s.view_mode == ViewMode.Split
+
+  -- CloseOverlay dismisses palette without running anything
+  assert update(mut s, .OpenCommandPalette) == .None
+  assert update(mut s, .OverlayDown) == .None
+  assert s.overlay_cursor == 1
+  assert update(mut s, .OverlayUp) == .None
+  assert s.overlay_cursor == 0
+  assert update(mut s, .CloseOverlay) == .None
+  assert s.overlay == OverlayMode.None
+
+test "state live search and match jumping work across unified and split views" =
+  let s = AppState.new(sample_session())
+  apply_loaded_diff(mut s, 0, make_split_diff("src/main.rs"))
+
+  -- Open search and type "let": matches all 8 code rows in unified & split views
+  assert update(mut s, .OpenSearch) == .None
+  assert s.overlay == OverlayMode.Search
+  type_ascii(mut s, "NEW_")
+  assert s.search_query == "NEW_"
+  assert s.search_matches.len() == 2
+  assert s.active_match == .Some(0)
+  -- First match is unified row 4 ("let new_v = 11;")
+  assert s.scroll_y == 4
+
+  -- Confirm closes search bar while preserving active highlights
+  assert update(mut s, .OverlayConfirm) == .None
+  assert s.overlay == OverlayMode.None
+  assert s.search_query == "NEW_"
+  assert s.search_matches.len() == 2
+
+  -- NextMatch / PrevMatch cycle with wrap-around in Unified mode
+  assert update(mut s, .NextMatch) == .None
+  assert s.active_match == .Some(1)
+  assert s.scroll_y == 5
+  assert update(mut s, .NextMatch) == .None
+  assert s.active_match == .Some(0)
+  assert s.scroll_y == 4
+  assert update(mut s, .PrevMatch) == .None
+  assert s.active_match == .Some(1)
+  assert s.scroll_y == 5
+
+  -- In Split mode, NextMatch jumps to split_row_idx (row 4 -> split row 2, row 5 -> split row 3)
+  assert update(mut s, .SetViewMode { mode = .Split }) == .None
+  assert update(mut s, .NextMatch) == .None
+  assert s.active_match == .Some(0)
+  assert s.scroll_y == 2
+  assert update(mut s, .NextMatch) == .None
+  assert s.active_match == .Some(1)
+  assert s.scroll_y == 3
+
+  -- ClearSearch clears query, matches, and active_match
+  assert update(mut s, .ClearSearch) == .None
+  assert s.search_query == ""
+  assert s.search_matches.is_empty()
+  assert s.active_match is .None
+
+test "state copy effects produce path, current line, and unified hunk patch" =
+  let s = AppState.new(sample_session())
+  assert update(mut s, .SetViewport { rows = 5, cols = 80 }) == .None
+  apply_loaded_diff(mut s, 0, make_split_diff("src/main.rs"))
+
+  -- CopyFilePath
+  assert update(mut s, .CopyFilePath) == Effect.CopyText { text = "src/main.rs", label = "path" }
+  assert s.status_msg == "Copied path: src/main.rs"
+
+  -- CopyCurrentLine on unified row 1 ("let a = 1;")
+  assert update(mut s, .ScrollBy { delta = 1 }) == .None
+  assert update(mut s, .CopyCurrentLine) == Effect.CopyText { text = "let a = 1;", label = "line" }
+
+  -- CopyCurrentHunk emits formatted unified patch for hunk 0
+  let hunk_eff = update(mut s, .CopyCurrentHunk)
+  case move hunk_eff of
+    .CopyText { text, label } ->
+      assert label == "hunk"
+      assert text.starts_with("@@ -1,4 +1,4 @@\n let a = 1;\n-let old_v = 10;\n")
+      assert text.contains("+let new_w = 21;\n")
+      assert not text.contains("@@ -30,3 +30,3 @@")
+    _ -> assert false
+
+  -- RunCommand dispatches CopyFilePath as well
+  assert update(mut s, .RunCommand { id = .CopyFilePath }) == Effect.CopyText { text = "src/main.rs", label = "path" }

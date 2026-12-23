@@ -52,6 +52,12 @@ priv fn make_split_diff(path: str) -> pdiff_core.model.LoadedFileDiff {
     pdiff_core.model.LoadedFileDiff { path: path.clone(), added: 3, deleted: 3, rows, split_rows, hunks }
 }
 
+priv fn type_ascii(mut s: pdiff_core.state.AppState, text: str) {
+    for i in 0u64..text.len() {
+        let _ = pdiff_core.state.update(mut s, .OverlayChar { ch: text.byte(i).to_u32() })
+    }
+}
+
 test "detect_lang maps common extensions and filenames" {
     assert pdiff_core.highlight.detect_lang("core/src/model.mbl") == syntax.Lang.Blood
     assert pdiff_core.highlight.detect_lang("pkg/syntax/syntax.blood") == syntax.Lang.Blood
@@ -137,6 +143,9 @@ test "highlight_file_diff merges intraline word_bg while preserving syntax fg" {
     assert plain_merged[0].start == 0 && plain_merged[0].end == 2 && plain_merged[0].style.bg == 0
     assert plain_merged[1].start == 2 && plain_merged[1].end == 5 && plain_merged[1].style.bg == theme.add_word_bg && plain_merged[1].style.fg == theme.plain
     assert plain_merged[2].start == 5 && plain_merged[2].end == 8 && plain_merged[2].style.bg == 0
+    assert theme.search_match_bg != 0 && theme.search_active_bg != theme.search_match_bg
+    assert theme.search_active_fg != theme.search_active_bg
+    assert theme.tree_dir_fg != 0 && theme.overlay_bg != 0 && theme.overlay_border != 0
 }
 
 test "state scrolling, paging, viewport clamping, and jump top/bottom" {
@@ -287,7 +296,6 @@ test "state file switching uses cache on revisit and requests LoadFile on miss" 
     assert s.scroll_y == 3
     assert (pdiff_core.state.update(mut s, .NextFile) == .LoadFile { idx: 1 })
     assert s.selected_file == 1
-    assert s.sidebar_cursor == 1
     assert s.scroll_y == 0
     assert s.active_diff is .None
     pdiff_core.state.apply_loaded_diff(mut s, 1, make_multi_hunk_diff("src/lib.ts", 6))
@@ -304,23 +312,33 @@ test "state file switching uses cache on revisit and requests LoadFile on miss" 
     assert s.selected_file == 2
 }
 
-test "state sidebar focus, cursor, toggle, reload, and quit" {
+test "state tree sidebar navigation, dir collapse/expand, reveal, reload, and quit" {
     let s = pdiff_core.state.AppState.new(sample_session())
+    assert s.tree.visible_len() == 4
+    assert s.tree_cursor == 2
     assert s.sidebar_open
     assert s.focus == .Diff
     assert pdiff_core.state.update(mut s, .ToggleFocus) == .None
     assert s.focus == .Sidebar
-    assert pdiff_core.state.update(mut s, .SidebarDown) == .None
-    assert s.sidebar_cursor == 1
-    assert pdiff_core.state.update(mut s, .SidebarDown) == .None
-    assert s.sidebar_cursor == 2
-    assert pdiff_core.state.update(mut s, .SidebarDown) == .None
-    assert s.sidebar_cursor == 2
     assert pdiff_core.state.update(mut s, .SidebarUp) == .None
-    assert s.sidebar_cursor == 1
-    assert (pdiff_core.state.update(mut s, .SidebarOpen) == .LoadFile { idx: 1 })
-    assert s.selected_file == 1
+    assert s.tree_cursor == 1
+    assert pdiff_core.state.update(mut s, .SidebarUp) == .None
+    assert s.tree_cursor == 0
+    assert pdiff_core.state.update(mut s, .SidebarOpen) == .None
+    assert s.tree.visible_len() == 2
+    assert s.focus == .Sidebar
+    assert (pdiff_core.state.update(mut s, .SelectFile { idx: 1 }) == .LoadFile { idx: 1 })
+    assert s.tree.visible_len() == 4
+    assert s.tree_cursor == 1
+    assert pdiff_core.state.update(mut s, .SidebarDown) == .None
+    assert s.tree_cursor == 2
+    assert (pdiff_core.state.update(mut s, .SidebarOpen) == .LoadFile { idx: 0 })
+    assert s.selected_file == 0
     assert s.focus == .Diff
+    assert pdiff_core.state.update(mut s, .CollapseAllDirs) == .None
+    assert s.tree.visible_len() == 2
+    assert pdiff_core.state.update(mut s, .ExpandAllDirs) == .None
+    assert s.tree.visible_len() == 4
     assert pdiff_core.state.update(mut s, .ToggleFocus) == .None
     assert s.focus == .Sidebar
     assert pdiff_core.state.update(mut s, .ToggleSidebar) == .None
@@ -328,7 +346,7 @@ test "state sidebar focus, cursor, toggle, reload, and quit" {
     assert s.focus == .Diff
     assert pdiff_core.state.update(mut s, .Reload) == .Reload
     assert pdiff_core.state.update(mut s, .Quit) == .Quit
-    let refreshed = pdiff_core.model.DiffSession { title: "Working tree", repo_root: "/repo", target: .WorkingTree, files: [pdiff_core.model.FileSummary { path: "README.md", status: .Modified }, pdiff_core.model.FileSummary { path: "src/lib.ts", status: .Added }] }
+    let refreshed = pdiff_core.model.DiffSession { title: "Working tree", repo_root: "/repo", target: .WorkingTree, files: [pdiff_core.model.FileSummary { path: "README.md", status: .Modified }, pdiff_core.model.FileSummary { path: "src/main.rs", status: .Modified }] }
     assert (pdiff_core.state.apply_session(mut s, move refreshed) == .LoadFile { idx: 1 })
     assert s.selected_file == 1
     assert !pdiff_core.state.is_file_cached(s, 1)
@@ -380,4 +398,95 @@ test "state ExpandGap, ExpandNearestGap, and ExpandAllGaps rebuild and re-highli
         }
         .None => { assert false }
     }
+}
+
+test "state fuzzy file picker and command palette filter, navigate, and execute" {
+    let s = pdiff_core.state.AppState.new(sample_session())
+    assert pdiff_core.state.default_commands().len() == 15
+    assert pdiff_core.state.update(mut s, .OpenFilePicker) == .None
+    assert s.overlay == pdiff_core.model.OverlayMode.FilePicker
+    assert s.picker_hits.len() == 3
+    type_ascii(mut s, "lib")
+    assert s.overlay_query == "lib"
+    assert s.picker_hits.len() >= 1
+    assert s.picker_hits[0].idx == 1
+    assert pdiff_core.state.update(mut s, .OverlayBackspace) == .None
+    assert s.overlay_query == "li"
+    type_ascii(mut s, "b")
+    assert (pdiff_core.state.update(mut s, .OverlayConfirm) == .LoadFile { idx: 1 })
+    assert s.overlay == pdiff_core.model.OverlayMode.None
+    assert s.selected_file == 1
+    assert s.focus == .Diff
+    assert pdiff_core.state.update(mut s, .OpenCommandPalette) == .None
+    assert s.overlay == pdiff_core.model.OverlayMode.CommandPalette
+    assert s.picker_hits.len() == 15
+    type_ascii(mut s, "split")
+    assert s.picker_hits.len() >= 1
+    assert pdiff_core.state.update(mut s, .OverlayConfirm) == .None
+    assert s.overlay == pdiff_core.model.OverlayMode.None
+    assert s.view_mode == pdiff_core.model.ViewMode.Split
+    assert pdiff_core.state.update(mut s, .OpenCommandPalette) == .None
+    assert pdiff_core.state.update(mut s, .OverlayDown) == .None
+    assert s.overlay_cursor == 1
+    assert pdiff_core.state.update(mut s, .OverlayUp) == .None
+    assert s.overlay_cursor == 0
+    assert pdiff_core.state.update(mut s, .CloseOverlay) == .None
+    assert s.overlay == pdiff_core.model.OverlayMode.None
+}
+
+test "state live search and match jumping work across unified and split views" {
+    let s = pdiff_core.state.AppState.new(sample_session())
+    pdiff_core.state.apply_loaded_diff(mut s, 0, make_split_diff("src/main.rs"))
+    assert pdiff_core.state.update(mut s, .OpenSearch) == .None
+    assert s.overlay == pdiff_core.model.OverlayMode.Search
+    type_ascii(mut s, "NEW_")
+    assert s.search_query == "NEW_"
+    assert s.search_matches.len() == 2
+    assert s.active_match == .Some(0)
+    assert s.scroll_y == 4
+    assert pdiff_core.state.update(mut s, .OverlayConfirm) == .None
+    assert s.overlay == pdiff_core.model.OverlayMode.None
+    assert s.search_query == "NEW_"
+    assert s.search_matches.len() == 2
+    assert pdiff_core.state.update(mut s, .NextMatch) == .None
+    assert s.active_match == .Some(1)
+    assert s.scroll_y == 5
+    assert pdiff_core.state.update(mut s, .NextMatch) == .None
+    assert s.active_match == .Some(0)
+    assert s.scroll_y == 4
+    assert pdiff_core.state.update(mut s, .PrevMatch) == .None
+    assert s.active_match == .Some(1)
+    assert s.scroll_y == 5
+    assert (pdiff_core.state.update(mut s, .SetViewMode { mode: .Split }) == .None)
+    assert pdiff_core.state.update(mut s, .NextMatch) == .None
+    assert s.active_match == .Some(0)
+    assert s.scroll_y == 2
+    assert pdiff_core.state.update(mut s, .NextMatch) == .None
+    assert s.active_match == .Some(1)
+    assert s.scroll_y == 3
+    assert pdiff_core.state.update(mut s, .ClearSearch) == .None
+    assert s.search_query == ""
+    assert s.search_matches.is_empty()
+    assert s.active_match is .None
+}
+
+test "state copy effects produce path, current line, and unified hunk patch" {
+    let s = pdiff_core.state.AppState.new(sample_session())
+    assert (pdiff_core.state.update(mut s, .SetViewport { rows: 5, cols: 80 }) == .None)
+    pdiff_core.state.apply_loaded_diff(mut s, 0, make_split_diff("src/main.rs"))
+    assert (pdiff_core.state.update(mut s, .CopyFilePath) == pdiff_core.state.Effect.CopyText { text: "src/main.rs", label: "path" })
+    assert s.status_msg == "Copied path: src/main.rs"
+    assert (pdiff_core.state.update(mut s, .ScrollBy { delta: 1 }) == .None)
+    assert (pdiff_core.state.update(mut s, .CopyCurrentLine) == pdiff_core.state.Effect.CopyText { text: "let a = 1;", label: "line" })
+    let hunk_eff = pdiff_core.state.update(mut s, .CopyCurrentHunk)
+    match move hunk_eff {
+        .CopyText { text, label } => {
+            assert label == "hunk"
+            assert text.starts_with("@@ -1,4 +1,4 @@\n let a = 1;\n-let old_v = 10;\n")
+            assert text.contains("+let new_w = 21;\n")
+            assert !text.contains("@@ -30,3 +30,3 @@")
+        }
+        _ => { assert false }
+    }
+    assert (pdiff_core.state.update(mut s, .RunCommand { id: .CopyFilePath }) == pdiff_core.state.Effect.CopyText { text: "src/main.rs", label: "path" })
 }

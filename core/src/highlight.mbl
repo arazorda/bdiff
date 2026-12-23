@@ -17,6 +17,9 @@ pub record Theme
   pub selection_bg : u32
   pub header_bg : u32
   pub sticky_bg : u32
+  pub tree_dir_fg : u32
+  pub overlay_bg : u32
+  pub overlay_border : u32
   -- Diff chrome & badges
   pub add_bg : u32
   pub add_word_bg : u32
@@ -29,6 +32,9 @@ pub record Theme
   pub hunk_fg : u32
   pub expand_fg : u32
   pub notice_fg : u32
+  pub search_match_bg : u32
+  pub search_active_bg : u32
+  pub search_active_fg : u32
   pub status_added : u32
   pub status_modified : u32
   pub status_deleted : u32
@@ -66,6 +72,9 @@ pub def Theme.pierre_dark() -> Theme =
     selection_bg = 0x1f2d42ff,
     header_bg = 0x161b24ff,
     sticky_bg = 0x19202dff,
+    tree_dir_fg = 0x8bb9feff,
+    overlay_bg = 0x161c26ff,
+    overlay_border = 0x58a6ffff,
     add_bg = 0x12261eff,
     add_word_bg = 0x1f5236ff,
     add_gutter_fg = 0x3fb950ff,
@@ -77,6 +86,9 @@ pub def Theme.pierre_dark() -> Theme =
     hunk_fg = 0x79c0ffff,
     expand_fg = 0x6cb6ffff,
     notice_fg = 0x8b949eff,
+    search_match_bg = 0x3d3014ff,
+    search_active_bg = 0xe3b341ff,
+    search_active_fg = 0x0d1117ff,
     status_added = 0x3fb950ff,
     status_modified = 0xd29922ff,
     status_deleted = 0xf85149ff,

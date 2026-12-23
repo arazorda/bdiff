@@ -14,6 +14,9 @@ pub struct Theme {
     pub selection_bg: u32
     pub header_bg: u32
     pub sticky_bg: u32
+    pub tree_dir_fg: u32
+    pub overlay_bg: u32
+    pub overlay_border: u32
     pub add_bg: u32
     pub add_word_bg: u32
     pub add_gutter_fg: u32
@@ -25,6 +28,9 @@ pub struct Theme {
     pub hunk_fg: u32
     pub expand_fg: u32
     pub notice_fg: u32
+    pub search_match_bg: u32
+    pub search_active_bg: u32
+    pub search_active_fg: u32
     pub status_added: u32
     pub status_modified: u32
     pub status_deleted: u32
@@ -50,7 +56,7 @@ pub struct Theme {
 
 /// Default Pierre-inspired crisp dark theme.
 pub fn Theme.pierre_dark() -> Theme {
-    Theme { bg: 0x0d1117ff, surface: 0x131820ff, surface_alt: 0x1a202bff, border: 0x262e3dff, fg: 0xe6edf3ff, fg_muted: 0x7d8590ff, accent: 0x58a6ffff, selection_bg: 0x1f2d42ff, header_bg: 0x161b24ff, sticky_bg: 0x19202dff, add_bg: 0x12261eff, add_word_bg: 0x1f5236ff, add_gutter_fg: 0x3fb950ff, del_bg: 0x2a161aff, del_word_bg: 0x5a232bff, del_gutter_fg: 0xf85149ff, filler_bg: 0x11151dff, hunk_bg: 0x151e2eff, hunk_fg: 0x79c0ffff, expand_fg: 0x6cb6ffff, notice_fg: 0x8b949eff, status_added: 0x3fb950ff, status_modified: 0xd29922ff, status_deleted: 0xf85149ff, status_untracked: 0x79c0ffff, status_conflict: 0xf0883eff, keyword: 0xff7b72ff, string_lit: 0xa5d6ffff, comment: 0x768390ff, number: 0x79c0ffff, ty: 0xffa657ff, func: 0xd2a8ffff, property: 0x7ee787ff, parameter: 0xffa657ff, variable: 0xe6edf3ff, constant: 0x79c0ffff, operator: 0xff7b72ff, punctuation: 0x9da7b3ff, addition: 0x56d364ff, deletion: 0xff7b72ff, info: 0x79c0ffff, plain: 0xe6edf3ff }
+    Theme { bg: 0x0d1117ff, surface: 0x131820ff, surface_alt: 0x1a202bff, border: 0x262e3dff, fg: 0xe6edf3ff, fg_muted: 0x7d8590ff, accent: 0x58a6ffff, selection_bg: 0x1f2d42ff, header_bg: 0x161b24ff, sticky_bg: 0x19202dff, tree_dir_fg: 0x8bb9feff, overlay_bg: 0x161c26ff, overlay_border: 0x58a6ffff, add_bg: 0x12261eff, add_word_bg: 0x1f5236ff, add_gutter_fg: 0x3fb950ff, del_bg: 0x2a161aff, del_word_bg: 0x5a232bff, del_gutter_fg: 0xf85149ff, filler_bg: 0x11151dff, hunk_bg: 0x151e2eff, hunk_fg: 0x79c0ffff, expand_fg: 0x6cb6ffff, notice_fg: 0x8b949eff, search_match_bg: 0x3d3014ff, search_active_bg: 0xe3b341ff, search_active_fg: 0x0d1117ff, status_added: 0x3fb950ff, status_modified: 0xd29922ff, status_deleted: 0xf85149ff, status_untracked: 0x79c0ffff, status_conflict: 0xf0883eff, keyword: 0xff7b72ff, string_lit: 0xa5d6ffff, comment: 0x768390ff, number: 0x79c0ffff, ty: 0xffa657ff, func: 0xd2a8ffff, property: 0x7ee787ff, parameter: 0xffa657ff, variable: 0xe6edf3ff, constant: 0x79c0ffff, operator: 0xff7b72ff, punctuation: 0x9da7b3ff, addition: 0x56d364ff, deletion: 0xff7b72ff, info: 0x79c0ffff, plain: 0xe6edf3ff }
 }
 
 /// Maps a file status badge to its theme color.
