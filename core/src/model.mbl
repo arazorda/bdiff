@@ -200,6 +200,7 @@ pub record HunkAnchor
 --- Materialized diff rows, split-view layout, hunk anchors, and expandable context gaps for one file.
 pub record LoadedFileDiff
   pub path       : str
+  pub lang_name  : str = ""
   pub is_binary  : bool = false
   pub added      : u64 = 0
   pub deleted    : u64 = 0
@@ -273,6 +274,11 @@ pub data CommandId
   | ToggleSidebar
   | ToggleIgnoreWhitespace
   | ToggleDiffAlgorithm
+  | CycleTheme
+  | ThemePierreDark
+  | ThemePierreLight
+  | ThemeGithubDark
+  | ThemeCatppuccinMocha
   | ExpandAllContext
   | CollapseAllDirs
   | ExpandAllDirs
@@ -391,3 +397,12 @@ test "v0.04 patch, rename, merge-base, and diff option model types" =
   assert p.session.target == .PatchStdin and p.session.file_count() == 1
   assert DiffTarget.MergeBase { from = "main", to = "HEAD" } != DiffTarget.PatchFile { path = "a.patch" }
   assert CommandId.ToggleIgnoreWhitespace != CommandId.ToggleDiffAlgorithm
+
+test "v0.05 theme command ids and loaded diff lang_name" =
+  let d = LoadedFileDiff { path = "src/model.mbl", lang_name = "blood-ml" }
+  assert d.lang_name == "blood-ml"
+  let n = LoadedFileDiff.notice("a.txt", "No text differences")
+  assert n.lang_name == ""
+  assert CommandId.CycleTheme != CommandId.ThemePierreDark
+  assert CommandId.ThemePierreLight != CommandId.ThemeGithubDark
+  assert CommandId.ThemeGithubDark != CommandId.ThemeCatppuccinMocha

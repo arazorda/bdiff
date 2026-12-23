@@ -1,9 +1,11 @@
-# pdiff (v0.04)
+# pdiff (v0.05)
 
 A fast, Pierre-inspired terminal diff viewer written in [blood-ml](https://github.com/anomalyco/blood) with a strict `core` + `tui` architecture so a future native GPU `gui/` frontend over `pkg/ui` can share 100% of `core`.
 
 ## Features
 
+- **30 pure-Blood stateful syntax languages** — first-class `blood-ml` (`.mbl`) and `blood`, plus Rust, TypeScript/JS, Python, Shell, JSON, C, C++, Go, Zig, Java, Kotlin, Swift, C#, Ruby, Lua, Haskell, YAML, TOML, Markdown, HTML/XML, CSS/SCSS, SQL, Dockerfile, Makefile, Nix, Protobuf, Diff, and plain text, with filename and `#!` shebang detection
+- **Curated themes & VS Code JSONC theme loader** — 4 built-in themes (`pierre-dark`, `pierre-light`, `github-dark`, `catppuccin-mocha`), auto light/dark terminal ground detection, live `t` theme cycling, `PDIFF_THEME`, `--theme <name|path.json>`, and `--list-themes` (supporting VS Code/TextMate JSONC themes with `//`/`/* */` comments, trailing commas, and alpha-blended `#RRGGBBAA` diff colors)
 - **Multi-file Git patch & pipe mode** (`pdiff changes.patch`, `git diff | pdiff`, `pdiff -`) with intraline word-diff and side-by-side split view
 - **Rename & copy detection** over `pkg/git` (exact OID + line similarity, showing `R`/`C` badges and `old_path → path (N%)`)
 - **Live filesystem watch mode** (`--watch` / `-W`) via `pkg/watch` + `terminal.WakeChannel` for automatic reload as files change
@@ -11,13 +13,13 @@ A fast, Pierre-inspired terminal diff viewer written in [blood-ml](https://githu
 - **Whitespace & diff algorithm toggles** (`W` / `--ignore-space` / `-b`, `A` / `--minimal`)
 - **Compacted SoA file tree** (`@pierre/trees`-style Struct-of-Arrays tree with single-child folder compaction, collapsible directories, and aggregated `+N -M` counts)
 - **Fuzzy file jumper** (`Ctrl+P` / `f`) powered by `pkg/fuzzy` for instant switching across large diffs
-- **Command palette** (`Space` / `:`) with fuzzy command search and shortcut hints
+- **Command palette** (`Space` / `:`) with fuzzy command search, theme switching, and shortcut hints
 - **In-diff live search** (`/`) with match highlighting in unified & split views, `n`/`N` jumping, and `Esc` clear
 - **Clipboard copy & terminal links** (`y` file path, `Y` current hunk via OSC 52, plus optional OSC 8 links)
 - **Unified & side-by-side split views** (`s` or `--split` / `--unified`), with automatic narrow-terminal fallback below 80 columns
 - **Syntax + intraline word-diff highlights** preserving token colors under word-level change emphasis
 - **Interactive context expansion** (`e` / click to reveal 20 hidden lines, `E` to expand all hidden context)
-- **Sticky active hunk header** showing current file path, rename origin, `@@` hunk context, search match count, and active mode badges
+- **Sticky active hunk header** showing current file path, rename origin, detected language & theme badges, `@@` hunk context, search match count, and active mode badges
 - **Horizontal scroll & soft wrap** (`h`/`l`/`0` to pan horizontally, `w` or `--wrap` for variable-height soft wrapping)
 - **Virtualized rendering** via `tui.VList` + lazy per-file Git diff loading for instant startup on large diffs
 - **Terminal-hazard sanitization** stripping untrusted CSI/OSC/BiDi escape sequences before rendering
@@ -46,6 +48,11 @@ pdiff changes.patch
 git diff | pdiff
 git show HEAD | pdiff -
 
+# Themes (or set PDIFF_THEME=<name|path.json>)
+pdiff --list-themes
+pdiff --theme pierre-light    # -T pierre-light | github-dark | catppuccin-mocha | auto
+pdiff --theme ./my-vscode-theme.json
+
 # Layout, watch & diff options (combinable with any target)
 pdiff --split                 # Start in side-by-side split view (-s)
 pdiff --unified               # Start in unified view (-u, default)
@@ -62,6 +69,7 @@ pdiff --minimal               # Use minimal diff algorithm
 | `Ctrl+P` / `f` | Open fuzzy file picker |
 | `Space` / `:` | Open command palette |
 | `/` | Search within active diff (`n`/`N` next/prev match, `Esc` clear) |
+| `t` | Cycle built-in theme (`pierre-dark` → `pierre-light` → `github-dark` → `catppuccin-mocha`) |
 | `y` / `Y` | Copy active file path / current hunk via OSC 52 |
 | `W` | Toggle ignore whitespace (`Exact` / `IgnoreAll`) |
 | `A` | Toggle diff algorithm (`Standard` / `Minimal`) |
@@ -91,22 +99,24 @@ pdiff/
 │   ├── package.blood      # Depends only on git, diff, syntax, fuzzy, color (zero UI/TUI/watch deps)
 │   └── src/
 │       ├── model.mbl      # Shared domain types (DiffTarget, FileSummary, DiffOpts, ParsedPatch, ...)
+│       ├── lex.mbl        # 30-language stateful pure-Blood syntax lexers & shebang detection
+│       ├── theme.mbl      # 4 curated themes & VS Code / TextMate JSONC theme loader
 │       ├── patch.mbl      # Multi-file Git & unified patch parser
 │       ├── tree.mbl       # Compacted SoA file tree with directory stats & collapse state
 │       ├── search.mbl     # Fuzzy file/command ranking & case-insensitive in-diff search
 │       ├── intraline.mbl  # Word-level intraline diff & split-view row pairing
 │       ├── diff_view.mbl  # Unified/split diff builder, diff options & context gap expansion
 │       ├── source.mbl     # Git (incl. A...B merge-base & rename detection) & file-pair loaders
-│       ├── highlight.mbl  # Syntax + intraline span styling & Pierre dark theme
-│       ├── state.mbl      # Pure interactive UI state machine, overlays & clipboard effects
+│       ├── highlight.mbl  # Syntax + intraline span styling over 30 languages
+│       ├── state.mbl      # Pure interactive UI state machine, overlays, themes & clipboard effects
 │       └── generated/     # Generated `.blood` output (committed so plain `blood` builds)
 └── tui/                   # `pdiff_tui` — terminal frontend over `pkg/tui`, `pkg/terminal` & `pkg/watch`
     ├── package.blood      # Entry `pdiff_tui.main`
     └── src/
         ├── watcher.mbl    # Background `pkg/watch` live reloader over `terminal.WakeChannel`
         ├── keys.mbl       # Modal input & 2-key chord mapping
-        ├── draw.mbl       # Compacted tree, virtualized diff, floating modals & search highlights
-        ├── main.mbl       # CLI arg parsing, patch/pipe mode, OSC 52 copy & TUI startup
+        ├── draw.mbl       # Compacted tree, virtualized diff, floating modals, themes & badges
+        ├── main.mbl       # CLI arg parsing, theme loading, patch/pipe mode, OSC 52 & TUI startup
         └── tui_tests.mbl  # Headless TUI & CLI test suite
 ```
 

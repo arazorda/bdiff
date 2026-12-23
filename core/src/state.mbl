@@ -983,6 +983,11 @@ def run_command(mut s : AppState, id : CommandId) -> Effect =
     .ToggleSidebar -> update(mut s, .ToggleSidebar)
     .ToggleIgnoreWhitespace -> update(mut s, .ToggleIgnoreWhitespace)
     .ToggleDiffAlgorithm -> update(mut s, .ToggleDiffAlgorithm)
+    .CycleTheme -> .None
+    .ThemePierreDark -> .None
+    .ThemePierreLight -> .None
+    .ThemeGithubDark -> .None
+    .ThemeCatppuccinMocha -> .None
     .ExpandAllContext -> update(mut s, .ExpandAllGaps)
     .CollapseAllDirs -> update(mut s, .CollapseAllDirs)
     .ExpandAllDirs -> update(mut s, .ExpandAllDirs)
