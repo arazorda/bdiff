@@ -1,9 +1,37 @@
-# Build artifacts and Blood cache
+# Blood cache & build directories
 .blood/
+target/
+
+# Compiled binaries & native/debug artifacts
 /pdiff
+/pdiff.exe
+*.exe
+*.dll
+*.dylib
+*.so
+*.a
 *.o
+*.obj
+*.lib
+*.exp
+*.pdb
 *.dSYM/
 
-# Keep src/generated/ tracked so plain `blood` can build without `blood-ml`.
-# Editor / OS clutter
+# Span maps, profiling & temporary files
+*.map
+*.profraw
+*.profdata
+*.tmp
+*.bak
+
+# Editor & OS clutter
 .DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Note: `*/src/generated/*.blood` and `package.lock` stay tracked so plain `blood`
+# can build the workspace without `blood-ml`.
