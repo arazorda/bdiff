@@ -1,9 +1,10 @@
-# pdiff (v0.0.7)
+# pdiff (v0.0.8)
 
-A fast, Pierre-inspired terminal diff viewer written in [blood-ml](https://github.com/anomalyco/blood) with a strict `core` + `tui` architecture so a future native GPU `gui/` frontend over `pkg/ui` can share 100% of `core`.
+A fast, Pierre-inspired terminal & native GPU diff viewer written in [blood-ml](https://github.com/anomalyco/blood) with a strict `core` + `tui` + `gui` architecture so the terminal frontend (`pkg/tui`) and native GPU desktop window (`pkg/ui`) share 100% of `pdiff_core`.
 
 ## Features
 
+- **Native GPU desktop window (`v0.0.8`, `pdiff-gui`)** — hardware-accelerated Metal/Vulkan/D3D12 window over Blood's `pkg/ui` + `pkg/ui.app`, reusing 100% of `pdiff_core` untouched (compacted file tree, unified & split diff views, syntax/intraline/search highlighting, clickable gap expanders, review notes, 3-way conflict resolution, and floating overlays)
 - **Scale & monorepo hardening (`v0.0.7`)**:
   - **O(viewport) virtualized sidebar & diff rendering** — both the compacted file tree and diff viewport render strictly visible rows for instant navigation across 1,000-file / 10,000-line diffs
   - **Transparent `git` CLI fallback** — automatically falls back to `git diff` on unsupported repository extensions (`reftable`, `multi-pack-index`, split-index, sparse-checkout), or force it anytime with `--git-cli`
@@ -69,8 +70,10 @@ pdiff --completions zsh       # Print shell completions (zsh | bash | fish)
 With `blood-ml` (translates `.mbl` sources before building):
 
 ```sh
-blood-ml check && blood build --release pdiff_tui.main -o pdiff
-install -m 755 ./pdiff ~/.local/bin/pdiff
+blood-ml check
+blood build --release pdiff_tui.main -o pdiff
+blood build --release pdiff_gui.main -o pdiff-gui
+install -m 755 ./pdiff ./pdiff-gui ~/.local/bin/
 ```
 
 With plain `blood` (uses the committed `src/generated/*.blood` files):
@@ -78,6 +81,7 @@ With plain `blood` (uses the committed `src/generated/*.blood` files):
 ```sh
 blood pkg fetch
 blood build --release pdiff_tui.main -o pdiff
+blood build --release pdiff_gui.main -o pdiff-gui
 blood test
 ```
 
@@ -128,26 +132,26 @@ Measured on an Apple M4 Pro using the `--release` native ARM64 binary (`2.8 MB`)
 
 ### `pdiff_core` Lexing Throughput vs. Pierre `Highlights`
 
-Median of 15 warm iterations reusing `out : Vec syntax.Span` across synthetic repeated code fixtures matching Pierre's published Apple M4 Pro KiB sizes:
+Median of 15 warm iterations reusing `out : Vec syntax.Span` across synthetic repeated code fixtures matching Pierre's published Apple M4 Pro KiB sizes (pure safe `blood-ml`, 0 `unsafe`, 0 C, SIMD byte scanning + ASCII class LUT):
 
-| Language | Fixture Size | Median | `pdiff_core` Throughput | Pierre `Highlights` (M4 Pro) |
+| Language | Fixture Size | `pdiff_core` Median (Peak) | Pierre `Highlights` (M4 Pro) | `pdiff` vs Pierre |
 |---|---:|---:|---:|---:|
-| **CSS** | 379 KiB | 0.82 ms | **450.5 MiB/s** | ~297 MiB/s |
-| **HTML** | 474 KiB | 0.80 ms | **576.5 MiB/s** | ~615 MiB/s |
-| **JSON** | 292 KiB | 1.19 ms | **240.4 MiB/s** | ~928 MiB/s |
-| **Rust** | 300 KiB | 2.22 ms | **131.7 MiB/s** | — |
-| **TypeScript** | 517 KiB | 6.10 ms | **82.8 MiB/s** | ~320 MiB/s |
-| **Blood-ML** | 300 KiB | 3.69 ms | **79.4 MiB/s** | — |
+| **JSON** | 292 KiB | **1,805.9 MiB/s** (1,842.4) | ~928 MiB/s | **1.95× faster** |
+| **HTML** | 474 KiB | **1,744.7 MiB/s** (1,790.9) | ~615 MiB/s | **2.84× faster** |
+| **CSS** | 379 KiB | **1,009.5 MiB/s** (1,041.5) | ~297 MiB/s | **3.40× faster** |
+| **TypeScript** | 517 KiB | **782.3 MiB/s** (894.3) | ~320 MiB/s | **2.44× faster** |
+| **Blood-ML** | 300 KiB | **759.9 MiB/s** (846.1) | — | — |
+| **Rust** | 300 KiB | **702.7 MiB/s** (753.1) | — | — |
 
 *Methodology note: fixtures are repeated synthetic code snippets sized to match Pierre's published benchmarks. `pdiff_core` runs natively on ARM64 and emits compact `Vec syntax.Span` byte ranges directly for terminal/GPU rendering, whereas Pierre's `Highlights` runs in Bun/WASM and emits HTML strings.*
 
 ### Diff Pipeline & SoA File Tree
 
-- **Full diff pipeline** (`build_file_diff_with`: Myers/Histogram + intraline word-diff + split rows) on 500 KiB TypeScript (6,017 lines, 5% changed): **1.53 ms** (**319.2 MiB/s**)
+- **Full diff pipeline** (`build_file_diff_with`: Myers/Histogram + intraline word-diff + split rows) on 500 KiB TypeScript (6,017 lines, 5% changed): **1.56 ms** (**313.1 MiB/s**)
 - **SoA `FileTree.build`** (path split + dir-first sort + stat rollup + folder compaction + flat `visible`):
-  - **1,000 files:** **0.178 ms** (6.30M nodes/sec)
-  - **10,000 files:** **1.94 ms** (5.80M nodes/sec)
-  - **100,000 files:** **31.73 ms** (3.54M nodes/sec)
+  - **1,000 files:** **0.170 ms** (6.59M nodes/sec)
+  - **10,000 files:** **1.84 ms** (6.09M nodes/sec)
+  - **100,000 files:** **36.3 ms** (3.09M nodes/sec)
 
 ## Keybindings
 
@@ -184,7 +188,7 @@ Median of 15 warm iterations reusing `out : Vec syntax.Span` across synthetic re
 
 ```text
 pdiff/
-├── workspace.blood        # Workspace members ("core", "tui") and transitive grants
+├── workspace.blood        # Workspace members ("core", "tui", "gui") and transitive grants
 ├── package.lock           # Pinned Blood package dependencies
 ├── core/                  # `pdiff_core` — renderer-agnostic diff engine, git, highlighting & state
 │   ├── package.blood      # Depends only on git, diff, syntax, fuzzy, color (zero UI/TUI/watch/Process deps)
@@ -209,6 +213,13 @@ pdiff/
         ├── draw.mbl       # Virtualized sidebar & diff, inline notes, conflicts & floating modals
         ├── main.mbl       # CLI arg parsing, theme loading, patch/pipe mode, OSC 52 & TUI startup
         └── tui_tests.mbl  # Headless TUI, scale & CLI test suite
+└── gui/                   # `pdiff_gui` — native GPU desktop window over `pkg/ui` & `pkg/ui.app`
+    ├── package.blood      # Entry `pdiff_gui.main` (shares 100% of `pdiff_core` untouched)
+    └── src/
+        ├── keys.mbl       # `UiMsg`, `rgba_to_ui` color bridge & modal-safe key shortcuts
+        ├── draw.mbl       # Virtualized unified/split GPU diff canvas, sidebar & overlays
+        ├── main.mbl       # CLI arg parsing, `ui.app.run` window loop & effect runner
+        └── gui_tests.mbl  # Headless `ui.Scene` + `FakeShell` test suite
 ```
 
 ## License
