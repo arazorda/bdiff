@@ -167,6 +167,8 @@ def map_normal_key(
   else if code == 48 then .Some(.ScrollXReset)
   else if code == 115 then .Some(.ToggleViewMode)
   else if code == 119 then .Some(.ToggleWrap)
+  else if code == 87 then .Some(.ToggleIgnoreWhitespace)
+  else if code == 65 then .Some(.ToggleDiffAlgorithm)
   else if code == 101 then .Some(.ExpandNearestGap)
   else if code == 69 then .Some(.ExpandAllGaps)
   else if code == 100 or code == KEY_PAGE_DOWN then .Some(.PageDown)

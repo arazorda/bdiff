@@ -4,11 +4,12 @@ namespace pdiff_tui.draw
 /// Minimum diff pane width (in cells) required to render side-by-side split view.
 pub const SPLIT_MIN_COLS: u64 = 80
 
-/// Message emitted by interactive TUI widgets (sidebar tree, gap expanders, modal pickers).
+/// Message emitted by interactive TUI widgets (sidebar tree, gap expanders, modal pickers, watcher).
 @derive(Copy, Eq, Show)
 pub enum UiMsg {
     Act { action: pdiff_core.state.Action }
     PickOverlay { action: pdiff_core.state.Action }
+    WatchChanged
 }
 
 /// Converts packed `0xRRGGBBAA` (`0` = inherit/unset) to `tui.Color`.
@@ -71,7 +72,7 @@ priv fn draw_header(s: pdiff_core.state.AppState, th: pdiff_core.highlight.Theme
     v.row_keyed("header", width: .Fill, height: .fixed(1), background: header_bg, padding: tui.Insets.x(1), gap: 1) { mut v =>
         v.rich(tui.TextOptions { foreground: fg, background: header_bg }, { mut v =>
             v.span("pdiff", tui.Style { foreground: accent, bold: true })
-            v.span(" v0.03", tui.Style { foreground: muted })
+            v.span(" v0.04", tui.Style { foreground: muted })
         })
         if term_cols >= 60 && s.session.title.len() > 0 {
             let safe_title = sanitize_single_line(s.session.title)
@@ -211,13 +212,28 @@ priv fn draw_sticky_bar(s: pdiff_core.state.AppState, th: pdiff_core.highlight.T
     let accent = rgba_to_tui(th.accent)
     let hunk_fg = rgba_to_tui(th.hunk_fg)
     let warn = rgba_to_tui(th.status_modified)
+    let add_fg = rgba_to_tui(th.status_added)
     let match_fg = rgba_to_tui(th.search_active_bg)
     v.row_keyed("sticky_hunk", width: .Fill, height: .fixed(1), background: sticky_bg, padding: tui.Insets.x(1), gap: 1) { mut v =>
         v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: muted, background: sticky_bg }, { mut v =>
             match pdiff_core.state.selected_summary(s) {
                 .Some(summary) => {
                     let safe_path = sanitize_single_line(summary.path)
-                    v.span(safe_path, tui.Style { foreground: fg, bold: true })
+                    match summary.old_path {
+                        .Some(old_p) => {
+                            let safe_old = sanitize_single_line(old_p)
+                            let st_fg = rgba_to_tui(pdiff_core.highlight.status_color(summary.status, th))
+                            v.span(safe_old, tui.Style { foreground: muted })
+                            v.span(" → ", tui.Style { foreground: st_fg, bold: true })
+                            v.span(safe_path, tui.Style { foreground: fg, bold: true })
+                            if summary.similarity > 0 {
+                                v.span(" (${summary.similarity}%)", tui.Style { foreground: st_fg })
+                            }
+                        }
+                        .None => {
+                            v.span(safe_path, tui.Style { foreground: fg, bold: true })
+                        }
+                    }
                 }
                 .None => {
                     v.span("No file selected", tui.Style { foreground: muted, italic: true })
@@ -233,6 +249,18 @@ priv fn draw_sticky_bar(s: pdiff_core.state.AppState, th: pdiff_core.highlight.T
             }
         })
         v.rich(tui.TextOptions { foreground: muted, background: sticky_bg }, { mut v =>
+            if s.is_patch_mode {
+                v.span("[patch] ", tui.Style { foreground: accent })
+            }
+            if s.watching {
+                v.span("[watch] ", tui.Style { foreground: add_fg, bold: true })
+            }
+            if s.diff_opts.space == .IgnoreAll {
+                v.span("[ignore-ws] ", tui.Style { foreground: warn })
+            }
+            if s.diff_opts.algo == .Minimal {
+                v.span("[minimal] ", tui.Style { foreground: accent })
+            }
             if !s.search_query.is_empty() {
                 let total_m = s.search_matches.len()
                 if total_m == 0 {
@@ -360,13 +388,17 @@ priv fn draw_file_picker(s: pdiff_core.state.AppState, th: pdiff_core.highlight.
                     let rfg = if is_cur { fg } else { muted }
                     let badge_fg = rgba_to_tui(pdiff_core.highlight.status_color(f.status, th))
                     let safe_path = sanitize_single_line(f.path)
+                    let display_path = match f.old_path {
+                        .Some(op) => "${sanitize_single_line(op)} → ${safe_path}",
+                        .None => safe_path,
+                    }
                     v.indexed(i, { mut v =>
                         v.row_keyed("pick_file", width: .Fill, height: .fixed(1), background: rbg, hover_background: sel_bg, gap: 1) { mut v =>
                             v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: rfg, background: rbg }, { mut v =>
                                 let mark = if is_cur { "▸ " } else { "  " }
                                 v.span(mark, tui.Style { foreground: accent, bold: is_cur })
                                 v.span("${f.status.badge()} ", tui.Style { foreground: badge_fg, bold: true })
-                                v.span(ui.tokens.fit(safe_path, path_cols, .Left), tui.Style { foreground: rfg, bold: is_cur })
+                                v.span(ui.tokens.fit(display_path, path_cols, .Left), tui.Style { foreground: rfg, bold: is_cur })
                             })
                             if f.added > 0 || f.deleted > 0 {
                                 v.rich(tui.TextOptions { foreground: muted, background: rbg }, { mut v =>

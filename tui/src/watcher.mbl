@@ -1,0 +1,64 @@
+--- Background filesystem watcher feeding live reload wakes into `tui.run`.
+module pdiff_tui.watcher
+
+import pdiff_tui.draw (UiMsg)
+import std.os (Libc)
+import std.sync (Atomic, Channel, Ordering)
+import std.sys (Clock, Fs, IoError)
+import terminal (TermWakeSys, Waker)
+import watch (Config, Event, Overflow, Watch)
+
+--- Builds the watcher configuration for a repository root.
+pub def watch_config() -> Config =
+  let cfg = Config.opencode()
+  cfg.ignore.push(".blood")
+  cfg
+
+--- Filters out noisy internal build/vcs paths that should not trigger reloads.
+pub def should_reload_batch(events : Vec Event, overflows : Vec Overflow) -> bool =
+  if not overflows.is_empty() then return true
+  for ev in events
+    if not is_ignored_noise(ev.path) then return true
+  false
+
+def is_ignored_noise(path : str) -> bool =
+  path.contains("/.blood/")
+    or path.ends_with("/.blood")
+    or path.contains("/.git/objects/")
+    or path.contains("/.git/logs/")
+    or path.ends_with(".lock")
+
+--- Runs the blocking filesystem watcher loop until `stop` becomes true.
+--- Sends `UiMsg.WatchChanged` on `sink` and wakes the UI thread via `waker`.
+pub def run_watcher_loop(
+  repo_root : str,
+  stop : Atomic bool,
+  rx_ch : Channel UiMsg,
+  waker : Waker,
+)
+  needs Fs, Clock, Libc, TermWakeSys =
+  let opened : Option Watch =
+    try .Some(Watch.open(watch_config())?)
+    catch
+      IoError { .. } -> .None
+  case move opened of
+    .None -> ()
+    .Some(w) ->
+      defer Watch.close(move w)
+      if w.attach(repo_root) is .None then return
+      let batch : Vec Event = []
+      let over : Vec Overflow = []
+      while not stop.load(Ordering.Acquire)
+        batch.clear()
+        over.clear()
+        let ok = try
+          let _ = w.next_batch(mut batch, 150)?
+          true
+        catch
+          IoError { .. } -> false
+        if not ok then break
+        let _ = w.take_overflow(mut over)
+        if stop.load(Ordering.Acquire) then break
+        if should_reload_batch(batch, over) then
+          let _ = rx_ch.try_send(.WatchChanged)
+          let _ = waker.wake()

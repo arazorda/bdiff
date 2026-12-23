@@ -79,7 +79,7 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" {
     let focus_issues = tui.audit_focus(app.rt)
     assert focus_issues.is_empty()
     let screen = app.text()
-    assert screen.contains("pdiff v0.03")
+    assert screen.contains("pdiff v0.04")
     assert screen.contains("src/greet.mbl")
     assert screen.contains("+3")
     assert screen.contains("-1")
@@ -476,10 +476,11 @@ test "large 10000-row diff renders only visible window via VList" {
     assert !app.contains("line_0 = value")
 }
 
-test "cli argument parser handles v0.03 flags and all target forms" {
-    assert pdiff_tui.VERSION == "0.0.3"
+test "cli argument parser handles v0.04 flags, patch/pipe, and merge-base targets" {
+    assert pdiff_tui.VERSION == "0.0.4"
     let def_opts = pdiff_tui.CliOptions {}
     let split_wrap = pdiff_tui.CliOptions { view_mode: .Split, wrap_lines: true }
+    let watch_ws_min = pdiff_tui.CliOptions { view_mode: .Unified, wrap_lines: false, watch: true, diff_opts: pdiff_core.model.DiffOpts { space: pdiff_core.model.SpaceMode.IgnoreAll, algo: pdiff_core.model.AlgoMode.Minimal } }
     assert (pdiff_tui.parse_args([]) == .Run { target: .WorkingTree, options: def_opts })
     assert pdiff_tui.parse_args(["--help"]) == .Help
     assert pdiff_tui.parse_args(["-h"]) == .Help
@@ -489,13 +490,56 @@ test "cli argument parser handles v0.03 flags and all target forms" {
     assert (pdiff_tui.parse_args(["--cached"]) == .Run { target: .Staged, options: def_opts })
     assert (pdiff_tui.parse_args(["--split", "--wrap", "--staged"]) == .Run { target: .Staged, options: split_wrap })
     assert (pdiff_tui.parse_args(["-s", "-w", "HEAD~3..HEAD"]) == .Run { target: .Range { from: "HEAD~3", to: "HEAD" }, options: split_wrap })
+    assert (pdiff_tui.parse_args(["main...feature"]) == .Run { target: .MergeBase { from: "main", to: "feature" }, options: def_opts })
     assert (pdiff_tui.parse_args(["--split", "--unified", "HEAD~1"]) == .Run { target: .Commit { rev: "HEAD~1" }, options: def_opts })
+    assert (pdiff_tui.parse_args(["-"]) == .Run { target: .PatchStdin, options: def_opts })
+    assert (pdiff_tui.parse_args(["changes.patch"]) == .Run { target: .PatchFile { path: "changes.patch" }, options: def_opts })
+    assert (pdiff_tui.parse_args(["--watch", "--ignore-space", "--minimal"]) == .Run { target: .WorkingTree, options: watch_ws_min })
+    assert (pdiff_tui.parse_args(["-W", "-b", "--minimal", "a.diff"]) == .Run { target: .PatchFile { path: "a.diff" }, options: watch_ws_min })
     assert (pdiff_tui.parse_args(["old.mbl", "new.mbl", "--split"]) == .Run { target: .FilePair { old_path: "old.mbl", new_path: "new.mbl" }, options: pdiff_tui.CliOptions { view_mode: .Split, wrap_lines: false } })
     assert pdiff_tui.parse_args(["--bogus"]) is .BadArgs
     match pdiff_tui.parse_args(["--staged", "foo"]) {
         .BadArgs { message } => { assert message.contains("unexpected argument after --staged: foo") }
         _ => { assert false }
     }
+}
+
+test "patch mode, rename display, and W/A diff option toggles render cleanly" {
+    let raw_patch = """
+    diff --git a/src/old_name.mbl b/src/new_name.mbl
+    similarity index 92%
+    rename from src/old_name.mbl
+    rename to src/new_name.mbl
+    --- a/src/old_name.mbl
+    +++ b/src/new_name.mbl
+    @@ -1,2 +1,2 @@
+    -let a = 1
+    +let a = 2
+     let b = 3
+    """
+    let parsed = pdiff_core.patch.parse_patch("demo.patch", raw_patch)
+    let s = pdiff_core.state.AppState.from_patch(move parsed.session, move parsed.diffs)
+    let vl = tui.VList.new(32)
+    let kb = pdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(120u16, 18u16)
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert tui.audit_focus(app.rt).is_empty()
+    assert app.contains("[patch]")
+    assert app.contains("src/old_name.mbl → src/new_name.mbl (92%)")
+    assert app.contains("R ")
+    let repo_s = sample_state()
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(87, 0), .Diff, .None, false) == .Some(.ToggleIgnoreWhitespace)
+    assert pdiff_tui.keys.map_event(mut kb, key_ev(65, 0), .Diff, .None, false) == .Some(.ToggleDiffAlgorithm)
+    let _ = pdiff_core.state.update(mut repo_s, .SetWatching { on: true })
+    let _ = pdiff_core.state.update(mut repo_s, .ToggleIgnoreWhitespace)
+    let _ = pdiff_core.state.update(mut repo_s, .ToggleDiffAlgorithm)
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut repo_s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("[watch]")
+    assert app.contains("[ignore-ws]")
+    assert app.contains("[minimal]")
 }
 
 test "chord cancel clears pending buffer and asymmetric gutter aligns wide line numbers" {

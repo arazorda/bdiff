@@ -4,15 +4,19 @@ module pdiff_tui.tui_tests
 import pdiff_core.diff_view (build_file_diff)
 
 import pdiff_core.model (
+  AlgoMode,
+  DiffOpts,
   DiffRow,
   DiffSession,
   FileSummary,
   HunkAnchor,
   LoadedFileDiff,
   OverlayMode,
+  SpaceMode,
   ViewMode,
 )
 
+import pdiff_core.patch (parse_patch)
 import pdiff_core.state (AppState, Effect, apply_loaded_diff, update)
 import pdiff_tui (CliOptions, VERSION, parse_args)
 
@@ -163,7 +167,7 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" =
   let focus_issues = audit_focus(app.rt)
   assert focus_issues.is_empty()
   let screen = app.text()
-  assert screen.contains("pdiff v0.03")
+  assert screen.contains("pdiff v0.04")
   assert screen.contains("src/greet.mbl")
   assert screen.contains("+3")
   assert screen.contains("-1")
@@ -602,10 +606,16 @@ test "large 10000-row diff renders only visible window via VList" =
   assert app.contains("line_5000 = value")
   assert not app.contains("line_0 = value")
 
-test "cli argument parser handles v0.03 flags and all target forms" =
-  assert VERSION == "0.0.3"
+test "cli argument parser handles v0.04 flags, patch/pipe, and merge-base targets" =
+  assert VERSION == "0.0.4"
   let def_opts = CliOptions {}
   let split_wrap = CliOptions { view_mode = .Split, wrap_lines = true }
+  let watch_ws_min = CliOptions {
+    view_mode = .Unified,
+    wrap_lines = false,
+    watch = true,
+    diff_opts = DiffOpts { space = SpaceMode.IgnoreAll, algo = AlgoMode.Minimal },
+  }
   assert parse_args([]) == .Run { target = .WorkingTree, options = def_opts }
   assert parse_args(["--help"]) == .Help
   assert parse_args(["-h"]) == .Help
@@ -615,7 +625,12 @@ test "cli argument parser handles v0.03 flags and all target forms" =
   assert parse_args(["--cached"]) == .Run { target = .Staged, options = def_opts }
   assert parse_args(["--split", "--wrap", "--staged"]) == .Run { target = .Staged, options = split_wrap }
   assert parse_args(["-s", "-w", "HEAD~3..HEAD"]) == .Run { target = .Range { from = "HEAD~3", to = "HEAD" }, options = split_wrap }
+  assert parse_args(["main...feature"]) == .Run { target = .MergeBase { from = "main", to = "feature" }, options = def_opts }
   assert parse_args(["--split", "--unified", "HEAD~1"]) == .Run { target = .Commit { rev = "HEAD~1" }, options = def_opts }
+  assert parse_args(["-"]) == .Run { target = .PatchStdin, options = def_opts }
+  assert parse_args(["changes.patch"]) == .Run { target = .PatchFile { path = "changes.patch" }, options = def_opts }
+  assert parse_args(["--watch", "--ignore-space", "--minimal"]) == .Run { target = .WorkingTree, options = watch_ws_min }
+  assert parse_args(["-W", "-b", "--minimal", "a.diff"]) == .Run { target = .PatchFile { path = "a.diff" }, options = watch_ws_min }
   assert parse_args(["old.mbl", "new.mbl", "--split"]) == .Run {
     target = .FilePair { old_path = "old.mbl", new_path = "new.mbl" },
     options = CliOptions { view_mode = .Split, wrap_lines = false },
@@ -624,6 +639,45 @@ test "cli argument parser handles v0.03 flags and all target forms" =
   case parse_args(["--staged", "foo"]) of
     .BadArgs { message } -> assert message.contains("unexpected argument after --staged: foo")
     _ -> assert false
+
+test "patch mode, rename display, and W/A diff option toggles render cleanly" =
+  let raw_patch = """
+    diff --git a/src/old_name.mbl b/src/new_name.mbl
+    similarity index 92%
+    rename from src/old_name.mbl
+    rename to src/new_name.mbl
+    --- a/src/old_name.mbl
+    +++ b/src/new_name.mbl
+    @@ -1,2 +1,2 @@
+    -let a = 1
+    +let a = 2
+     let b = 3
+    """
+  let parsed = parse_patch("demo.patch", raw_patch)
+  let s = AppState.from_patch(move parsed.session, move parsed.diffs)
+  let vl = VList.new(32)
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(120u16, 18u16)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert audit_focus(app.rt).is_empty()
+  assert app.contains("[patch]")
+  assert app.contains("src/old_name.mbl → src/new_name.mbl (92%)")
+  assert app.contains("R ")
+
+  -- Verify `W` and `A` key mappings and badges on a normal (non-patch) repo session.
+  let repo_s = sample_state()
+  assert map_event(mut kb, key_ev(87, 0), .Diff, .None, false) == .Some(.ToggleIgnoreWhitespace)
+  assert map_event(mut kb, key_ev(65, 0), .Diff, .None, false) == .Some(.ToggleDiffAlgorithm)
+  let _ = update(mut repo_s, .SetWatching { on = true })
+  let _ = update(mut repo_s, .ToggleIgnoreWhitespace)
+  let _ = update(mut repo_s, .ToggleDiffAlgorithm)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut repo_s, mut vl, kb, mut v)
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert app.contains("[watch]")
+  assert app.contains("[ignore-ws]")
+  assert app.contains("[minimal]")
 
 test "chord cancel clears pending buffer and asymmetric gutter aligns wide line numbers" =
   let kb = KeyBuffer {}

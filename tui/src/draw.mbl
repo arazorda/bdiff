@@ -36,10 +36,11 @@ import ui.tokens (WidthMethod, cluster_width_with, fit, wrap_break_with)
 --- Minimum diff pane width (in cells) required to render side-by-side split view.
 pub const SPLIT_MIN_COLS : u64 = 80
 
---- Message emitted by interactive TUI widgets (sidebar tree, gap expanders, modal pickers).
+--- Message emitted by interactive TUI widgets (sidebar tree, gap expanders, modal pickers, watcher).
 pub data UiMsg
   = Act { action : Action }
   | PickOverlay { action : Action }
+  | WatchChanged
   deriving Copy, Eq, Show
 
 --- Converts packed `0xRRGGBBAA` (`0` = inherit/unset) to `tui.Color`.
@@ -101,7 +102,7 @@ def draw_header(s : AppState, th : Theme, term_cols : u64, mut v : View UiMsg) =
   ) \(mut v) ->
     v.rich(TextOptions { foreground = fg, background = header_bg }) \(mut v) ->
       v.span("pdiff", Style { foreground = accent, bold = true })
-      v.span(" v0.03", Style { foreground = muted })
+      v.span(" v0.04", Style { foreground = muted })
     if term_cols >= 60 and s.session.title.len() > 0 then
       let safe_title = sanitize_single_line(s.session.title)
       let shown_title = fit(safe_title, 24, .Right)
@@ -234,6 +235,7 @@ def draw_sticky_bar(s : AppState, th : Theme, narrow_fallback : bool, mut v : Vi
   let accent = rgba_to_tui(th.accent)
   let hunk_fg = rgba_to_tui(th.hunk_fg)
   let warn = rgba_to_tui(th.status_modified)
+  let add_fg = rgba_to_tui(th.status_added)
   let match_fg = rgba_to_tui(th.search_active_bg)
   v.row_keyed(
     "sticky_hunk",
@@ -247,7 +249,17 @@ def draw_sticky_bar(s : AppState, th : Theme, narrow_fallback : bool, mut v : Vi
       case selected_summary(s) of
         .Some(summary) ->
           let safe_path = sanitize_single_line(summary.path)
-          v.span(safe_path, Style { foreground = fg, bold = true })
+          case summary.old_path of
+            .Some(old_p) ->
+              let safe_old = sanitize_single_line(old_p)
+              let st_fg = rgba_to_tui(status_color(summary.status, th))
+              v.span(safe_old, Style { foreground = muted })
+              v.span(" → ", Style { foreground = st_fg, bold = true })
+              v.span(safe_path, Style { foreground = fg, bold = true })
+              if summary.similarity > 0 then
+                v.span(" (${summary.similarity}%)", Style { foreground = st_fg })
+            .None ->
+              v.span(safe_path, Style { foreground = fg, bold = true })
         .None ->
           v.span("No file selected", Style { foreground = muted, italic = true })
       case active_hunk_header(s) of
@@ -257,6 +269,14 @@ def draw_sticky_bar(s : AppState, th : Theme, narrow_fallback : bool, mut v : Vi
           v.span(safe_hdr, Style { foreground = hunk_fg })
         .None -> ()
     v.rich(TextOptions { foreground = muted, background = sticky_bg }) \(mut v) ->
+      if s.is_patch_mode then
+        v.span("[patch] ", Style { foreground = accent })
+      if s.watching then
+        v.span("[watch] ", Style { foreground = add_fg, bold = true })
+      if s.diff_opts.space == .IgnoreAll then
+        v.span("[ignore-ws] ", Style { foreground = warn })
+      if s.diff_opts.algo == .Minimal then
+        v.span("[minimal] ", Style { foreground = accent })
       if not s.search_query.is_empty() then
         let total_m = s.search_matches.len()
         if total_m == 0 then
@@ -378,6 +398,9 @@ def draw_file_picker(s : AppState, th : Theme, term_cols, term_rows : u64, mut v
           let rfg = if is_cur then fg else muted
           let badge_fg = rgba_to_tui(status_color(f.status, th))
           let safe_path = sanitize_single_line(f.path)
+          let display_path = case f.old_path of
+            .Some(op) -> "${sanitize_single_line(op)} → ${safe_path}"
+            .None     -> safe_path
           v.indexed(i) \(mut v) ->
             v.row_keyed(
               "pick_file",
@@ -391,7 +414,7 @@ def draw_file_picker(s : AppState, th : Theme, term_cols, term_rows : u64, mut v
                 let mark = if is_cur then "▸ " else "  "
                 v.span(mark, Style { foreground = accent, bold = is_cur })
                 v.span("${f.status.badge()} ", Style { foreground = badge_fg, bold = true })
-                v.span(fit(safe_path, path_cols, .Left), Style { foreground = rfg, bold = is_cur })
+                v.span(fit(display_path, path_cols, .Left), Style { foreground = rfg, bold = is_cur })
               if f.added > 0 or f.deleted > 0 then
                 v.rich(TextOptions { foreground = muted, background = rbg }) \(mut v) ->
                   if f.added > 0 then v.span("+${f.added}", Style { foreground = add_fg })
