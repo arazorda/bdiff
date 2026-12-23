@@ -1,13 +1,18 @@
-# pdiff (v0.02)
+# pdiff (v0.03)
 
 A fast, Pierre-inspired terminal diff viewer written in [blood-ml](https://github.com/anomalyco/blood) with a strict `core` + `tui` architecture so a future native GPU `gui/` frontend over `pkg/ui` can share 100% of `core`.
 
 ## Features
 
+- **Compacted SoA file tree** (`@pierre/trees`-style Struct-of-Arrays tree with single-child folder compaction, collapsible directories, and aggregated `+N -M` counts)
+- **Fuzzy file jumper** (`Ctrl+P` / `f`) powered by `pkg/fuzzy` for instant switching across large diffs
+- **Command palette** (`Space` / `:`) with fuzzy command search and shortcut hints
+- **In-diff live search** (`/`) with match highlighting in unified & split views, `n`/`N` jumping, and `Esc` clear
+- **Clipboard copy & terminal links** (`y` file path, `Y` current hunk via OSC 52, plus optional OSC 8 links)
 - **Unified & side-by-side split views** (`s` or `--split` / `--unified`), with automatic narrow-terminal fallback below 80 columns
 - **Syntax + intraline word-diff highlights** preserving token colors under word-level change emphasis
 - **Interactive context expansion** (`e` / click to reveal 20 hidden lines, `E` to expand all hidden context)
-- **Sticky active hunk header** showing current file path, `@@` hunk context, and view/wrap/scroll badges
+- **Sticky active hunk header** showing current file path, `@@` hunk context, search match count, and view/wrap/scroll badges
 - **Horizontal scroll & soft wrap** (`h`/`l`/`0` to pan horizontally, `w` or `--wrap` for variable-height soft wrapping)
 - **Virtualized rendering** via `tui.VList` + lazy per-file Git diff loading for instant startup on large diffs
 - **Terminal-hazard sanitization** stripping untrusted CSI/OSC/BiDi escape sequences before rendering
@@ -40,7 +45,12 @@ pdiff --wrap                  # Wrap long lines (-w)
 
 | Key | Action |
 |---|---|
-| `j` / `k`, `Down` / `Up` | Scroll diff (or move sidebar cursor when focused) |
+| `Ctrl+P` / `f` | Open fuzzy file picker |
+| `Space` / `:` | Open command palette |
+| `/` | Search within active diff (`n`/`N` next/prev match, `Esc` clear) |
+| `y` / `Y` | Copy active file path / current hunk via OSC 52 |
+| `j` / `k`, `Down` / `Up` | Scroll diff (or move file-tree cursor when sidebar focused) |
+| `Enter` | Open file or toggle directory in sidebar |
 | `d` / `u`, `Ctrl+d` / `Ctrl+u`, `PgDn` / `PgUp` | Half-page / page down & up |
 | `gg` / `Home`, `G` / `End` | Jump to top / bottom |
 | `h` / `l`, `Left` / `Right`, `0` | Scroll horizontally left / right / reset column |
@@ -48,10 +58,10 @@ pdiff --wrap                  # Wrap long lines (-w)
 | `w` | Toggle soft line wrap |
 | `e` / click gap row | Expand nearest / clicked hidden context gap (+20 lines) |
 | `E` | Expand all hidden context gaps in active file |
-| `]c` / `[c`, `n` / `N` | Next / previous hunk |
+| `]c` / `[c` (and `n` / `N` without search) | Next / previous hunk |
 | `]f` / `[f`, `}` / `{` | Next / previous file |
 | `Tab` | Switch focus between sidebar and diff pane |
-| `b` | Toggle file sidebar |
+| `b` | Toggle file tree sidebar |
 | `r` | Reload diff |
 | `q` / `Ctrl+c` | Quit |
 
@@ -64,19 +74,21 @@ pdiff/
 ├── core/                  # `pdiff_core` — renderer-agnostic diff engine, git, highlighting & state
 │   ├── package.blood      # Depends only on git, diff, syntax, fuzzy, color (zero UI/TUI deps)
 │   └── src/
-│       ├── model.mbl      # Shared domain types (ViewMode, SplitRow, ContextGap, DiffRow, ...)
+│       ├── model.mbl      # Shared domain types (ViewMode, SplitRow, ContextGap, SearchMatch, ...)
+│       ├── tree.mbl       # Compacted SoA file tree with directory stats & collapse state
+│       ├── search.mbl     # Fuzzy file/command ranking & case-insensitive in-diff search
 │       ├── intraline.mbl  # Word-level intraline diff & split-view row pairing
 │       ├── diff_view.mbl  # Unified/split diff builder & interactive context gap expansion
 │       ├── source.mbl     # Git & file-pair session loaders
 │       ├── highlight.mbl  # Syntax + intraline span styling & Pierre dark theme
-│       ├── state.mbl      # Pure interactive UI state machine
+│       ├── state.mbl      # Pure interactive UI state machine, overlays & clipboard effects
 │       └── generated/     # Generated `.blood` output (committed so plain `blood` builds)
 └── tui/                   # `pdiff_tui` — terminal frontend over `pkg/tui` & `pkg/terminal`
     ├── package.blood      # Entry `pdiff_tui.main`
     └── src/
-        ├── keys.mbl       # Input & 2-key chord mapping
-        ├── draw.mbl       # Virtualized unified/split/wrapped renderer & sticky hunk bar
-        ├── main.mbl       # CLI arg parsing & TUI startup
+        ├── keys.mbl       # Modal input & 2-key chord mapping
+        ├── draw.mbl       # Compacted tree, virtualized diff, floating modals & search highlights
+        ├── main.mbl       # CLI arg parsing, OSC 52 copy & TUI startup
         └── tui_tests.mbl  # Headless TUI & CLI test suite
 ```
 

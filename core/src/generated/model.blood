@@ -286,6 +286,69 @@ pub fn DiffSession.total_deleted(s: DiffSession) -> u64 {
     s.files.fold(0, { acc, f => acc + f.deleted })
 }
 
+/// Scored fuzzy search match referencing an index in a candidate list.
+@derive(Copy, Eq, Show)
+pub struct FuzzyHit {
+    pub idx: u64
+    pub score: i64
+}
+
+/// Which side of a diff row a search match resides on.
+@derive(Copy, Eq, Show)
+pub enum SearchSide {
+    Unified
+    Left
+    Right
+}
+
+/// One in-diff search match with byte range `[start, end)` inside `DiffRow.text`.
+@derive(Copy, Eq, Show)
+pub struct SearchMatch {
+    pub row_idx: u64
+    pub split_row_idx: u64
+    pub side: SearchSide
+    pub start: u64
+    pub end: u64
+}
+
+/// Active floating modal or inline search overlay.
+@derive(Copy, Eq, Show)
+pub enum OverlayMode {
+    None
+    FilePicker
+    CommandPalette
+    Search
+}
+
+/// Executable command identifiers surfaced in the command palette.
+@derive(Copy, Eq, Show)
+pub enum CommandId {
+    ToggleSplit
+    ToggleWrap
+    ToggleSidebar
+    ExpandAllContext
+    CollapseAllDirs
+    ExpandAllDirs
+    CopyFilePath
+    CopyCurrentHunk
+    CopyCurrentLine
+    ReloadDiff
+    NextHunk
+    PrevHunk
+    NextFile
+    PrevFile
+    Quit
+}
+
+/// Display metadata for one command palette entry.
+@derive(Eq, Show)
+pub struct CommandSpec {
+    pub id: CommandId
+    pub title: str
+    pub shortcut: str
+    pub category: str
+}
+
 test "rgba round-trips channels" {
     let c = rgba(0x12, 0x34, 0x56, 0xff)
     assert c == 0x123456ff
@@ -324,4 +387,15 @@ test "v0.02 split, gap, and intraline helpers" {
     let edit = LineEdit { kind: .Equal, a_start: 0, a_len: 3, b_start: 0, b_len: 3 }
     assert edit.kind == .Equal
     assert ViewMode.Unified != ViewMode.Split
+}
+
+test "v0.03 overlay, search, and command model types" {
+    let hit = FuzzyHit { idx: 2, score: 42 }
+    assert hit.idx == 2 && hit.score == 42
+    let m = SearchMatch { row_idx: 5, split_row_idx: 3, side: .Right, start: 4, end: 9 }
+    assert m.side == .Right && m.end - m.start == 5
+    assert OverlayMode.None != OverlayMode.FilePicker
+    assert OverlayMode.CommandPalette != OverlayMode.Search
+    let cmd = CommandSpec { id: .ToggleSplit, title: "Toggle split view", shortcut: "s", category: "View" }
+    assert cmd.id == .ToggleSplit && cmd.shortcut == "s"
 }
