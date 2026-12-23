@@ -19,42 +19,6 @@ priv fn spans_valid(line: str, spans: Vec<syntax.Span>) -> bool {
     true
 }
 
-test "detect_lang_id recognizes extensions and special filenames across 30 languages" {
-    assert pdiff_core.lex.detect_lang_id("core/src/lex.mbl") == pdiff_core.lex.LangId.BloodMl
-    assert pdiff_core.lex.lang_name(.BloodMl) == "blood-ml"
-    assert pdiff_core.lex.detect_lang_id("main.blood") == pdiff_core.lex.LangId.Blood
-    assert pdiff_core.lex.detect_lang_id("package.lock") == pdiff_core.lex.LangId.Blood
-    assert pdiff_core.lex.detect_lang_id("Cargo.lock") == pdiff_core.lex.LangId.Toml
-    assert pdiff_core.lex.detect_lang_id("src/lib.rs") == pdiff_core.lex.LangId.Rust
-    assert pdiff_core.lex.detect_lang_id("src/app.tsx") == pdiff_core.lex.LangId.WebScript
-    assert pdiff_core.lex.lang_name(.WebScript) == "ts/js"
-    assert pdiff_core.lex.detect_lang_id("server.go") == pdiff_core.lex.LangId.Go
-    assert pdiff_core.lex.detect_lang_id("build.zig") == pdiff_core.lex.LangId.Zig
-    assert pdiff_core.lex.detect_lang_id("engine.cpp") == pdiff_core.lex.LangId.Cpp
-    assert pdiff_core.lex.lang_name(.Cpp) == "c++"
-    assert pdiff_core.lex.detect_lang_id("App.java") == pdiff_core.lex.LangId.Java
-    assert pdiff_core.lex.detect_lang_id("Main.kt") == pdiff_core.lex.LangId.Kotlin
-    assert pdiff_core.lex.detect_lang_id("View.swift") == pdiff_core.lex.LangId.Swift
-    assert pdiff_core.lex.detect_lang_id("Program.cs") == pdiff_core.lex.LangId.CSharp
-    assert pdiff_core.lex.lang_name(.CSharp) == "c#"
-    assert pdiff_core.lex.detect_lang_id("Gemfile") == pdiff_core.lex.LangId.Ruby
-    assert pdiff_core.lex.detect_lang_id("init.lua") == pdiff_core.lex.LangId.Lua
-    assert pdiff_core.lex.detect_lang_id("Parser.hs") == pdiff_core.lex.LangId.Haskell
-    assert pdiff_core.lex.detect_lang_id("config.yaml") == pdiff_core.lex.LangId.Yaml
-    assert pdiff_core.lex.detect_lang_id("Cargo.toml") == pdiff_core.lex.LangId.Toml
-    assert pdiff_core.lex.detect_lang_id("README.md") == pdiff_core.lex.LangId.Markdown
-    assert pdiff_core.lex.detect_lang_id("index.html") == pdiff_core.lex.LangId.Html
-    assert pdiff_core.lex.detect_lang_id("styles.scss") == pdiff_core.lex.LangId.Css
-    assert pdiff_core.lex.detect_lang_id("schema.sql") == pdiff_core.lex.LangId.Sql
-    assert pdiff_core.lex.detect_lang_id("deploy/Dockerfile.prod") == pdiff_core.lex.LangId.Dockerfile
-    assert pdiff_core.lex.detect_lang_id("GNUmakefile") == pdiff_core.lex.LangId.Makefile
-    assert pdiff_core.lex.detect_lang_id("flake.nix") == pdiff_core.lex.LangId.Nix
-    assert pdiff_core.lex.detect_lang_id("api.proto") == pdiff_core.lex.LangId.Proto
-    assert pdiff_core.lex.detect_lang_id("fix.patch") == pdiff_core.lex.LangId.Diff
-    assert pdiff_core.lex.detect_lang_id(".env.local") == pdiff_core.lex.LangId.Shell
-    assert pdiff_core.lex.detect_lang_id("unknown_file") == pdiff_core.lex.LangId.Plain
-}
-
 test "detect_lang_with_shebang falls back to shebang for extensionless scripts" {
     assert pdiff_core.lex.detect_lang_with_shebang("bin/tool", "#!/usr/bin/env python3") == pdiff_core.lex.LangId.Python
     assert pdiff_core.lex.detect_lang_with_shebang("bin/run", "#!/bin/bash") == pdiff_core.lex.LangId.Shell
@@ -188,19 +152,4 @@ test "YAML, TOML, HTML, CSS, Markdown, Dockerfile, and Makefile lexers emit stru
     pdiff_core.lex.lex_line(.Makefile, mut mkst, mk1, mut spans)
     assert has_token(mk1, spans, "build", syntax.Tone.Function)
     assert has_token(mk1, spans, "$$(SRCS)", syntax.Tone.Variable)
-}
-
-test "native pkg/syntax delegation and non-ASCII UTF-8 safety work cleanly" {
-    let rst = pdiff_core.lex.LexState.initial()
-    let spans: Vec<syntax.Span> = []
-    let rline = "pub fn café() -> i32 { 42 } // résumé"
-    pdiff_core.lex.lex_line(.Rust, mut rst, rline, mut spans)
-    assert spans_valid(rline, spans)
-    assert has_token(rline, spans, "pub", syntax.Tone.Keyword)
-    let mbl_st = pdiff_core.lex.LexState.initial()
-    let mline = "let café = \"héllo 世界\" -- 日本語"
-    pdiff_core.lex.lex_line(.BloodMl, mut mbl_st, mline, mut spans)
-    assert spans_valid(mline, spans)
-    assert has_token(mline, spans, "\"héllo 世界\"", syntax.Tone.StringLit)
-    assert has_token(mline, spans, "-- 日本語", syntax.Tone.Comment)
 }

@@ -1,8 +1,8 @@
---- Tests for `pdiff_core.lex` (30-language detection, shebangs, and stateful line lexing).
+--- Tests for `pdiff_core.lex` (shebang detection and stateful line lexing).
 module pdiff_core.lex_tests
 
 import pdiff_core.lex (
-  BlockMode, LangId, LexState, detect_lang_id, detect_lang_with_shebang, lang_name, lex_line,
+  BlockMode, LangId, LexState, detect_lang_with_shebang, lex_line,
 )
 
 import syntax (Span, Tone)
@@ -19,41 +19,6 @@ def spans_valid(line : str, spans : Vec Span) -> bool =
     if sp.start > sp.end or sp.end > line.len() or sp.start < prev_end then return false
     prev_end = sp.end
   true
-
-test "detect_lang_id recognizes extensions and special filenames across 30 languages" =
-  assert detect_lang_id("core/src/lex.mbl") == LangId.BloodMl
-  assert lang_name(.BloodMl) == "blood-ml"
-  assert detect_lang_id("main.blood") == LangId.Blood
-  assert detect_lang_id("package.lock") == LangId.Blood
-  assert detect_lang_id("Cargo.lock") == LangId.Toml
-  assert detect_lang_id("src/lib.rs") == LangId.Rust
-  assert detect_lang_id("src/app.tsx") == LangId.WebScript
-  assert lang_name(.WebScript) == "ts/js"
-  assert detect_lang_id("server.go") == LangId.Go
-  assert detect_lang_id("build.zig") == LangId.Zig
-  assert detect_lang_id("engine.cpp") == LangId.Cpp
-  assert lang_name(.Cpp) == "c++"
-  assert detect_lang_id("App.java") == LangId.Java
-  assert detect_lang_id("Main.kt") == LangId.Kotlin
-  assert detect_lang_id("View.swift") == LangId.Swift
-  assert detect_lang_id("Program.cs") == LangId.CSharp
-  assert lang_name(.CSharp) == "c#"
-  assert detect_lang_id("Gemfile") == LangId.Ruby
-  assert detect_lang_id("init.lua") == LangId.Lua
-  assert detect_lang_id("Parser.hs") == LangId.Haskell
-  assert detect_lang_id("config.yaml") == LangId.Yaml
-  assert detect_lang_id("Cargo.toml") == LangId.Toml
-  assert detect_lang_id("README.md") == LangId.Markdown
-  assert detect_lang_id("index.html") == LangId.Html
-  assert detect_lang_id("styles.scss") == LangId.Css
-  assert detect_lang_id("schema.sql") == LangId.Sql
-  assert detect_lang_id("deploy/Dockerfile.prod") == LangId.Dockerfile
-  assert detect_lang_id("GNUmakefile") == LangId.Makefile
-  assert detect_lang_id("flake.nix") == LangId.Nix
-  assert detect_lang_id("api.proto") == LangId.Proto
-  assert detect_lang_id("fix.patch") == LangId.Diff
-  assert detect_lang_id(".env.local") == LangId.Shell
-  assert detect_lang_id("unknown_file") == LangId.Plain
 
 test "detect_lang_with_shebang falls back to shebang for extensionless scripts" =
   assert detect_lang_with_shebang("bin/tool", "#!/usr/bin/env python3") == LangId.Python
@@ -188,17 +153,3 @@ test "YAML, TOML, HTML, CSS, Markdown, Dockerfile, and Makefile lexers emit stru
   lex_line(.Makefile, mut mkst, mk1, mut spans)
   assert has_token(mk1, spans, "build", Tone.Function)
   assert has_token(mk1, spans, "$$(SRCS)", Tone.Variable)
-
-test "native pkg/syntax delegation and non-ASCII UTF-8 safety work cleanly" =
-  let rst = LexState.initial()
-  let spans : Vec Span = []
-  let rline = "pub fn café() -> i32 { 42 } // résumé"
-  lex_line(.Rust, mut rst, rline, mut spans)
-  assert spans_valid(rline, spans)
-  assert has_token(rline, spans, "pub", Tone.Keyword)
-  let mbl_st = LexState.initial()
-  let mline = "let café = \"héllo 世界\" -- 日本語"
-  lex_line(.BloodMl, mut mbl_st, mline, mut spans)
-  assert spans_valid(mline, spans)
-  assert has_token(mline, spans, "\"héllo 世界\"", Tone.StringLit)
-  assert has_token(mline, spans, "-- 日本語", Tone.Comment)

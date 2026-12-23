@@ -109,18 +109,30 @@ pub fn lang_name(lang: LangId) -> str {
     }
 }
 
-priv fn base_start(path: str) -> u64 {
-    let i = path.len()
-    while i > 0 {
-        i -= 1
-        let b = path.byte(i)
-        if b == '/' || b == '\\' { return i + 1 }
+priv fn in_words(s: str, lo: u64, hi: u64, table: str, ci: bool) -> bool {
+    let wlen = hi - lo
+    let tlen = table.len()
+    if wlen == 0 || wlen > 18 || tlen == 0 { return false }
+    if !ci {
+        let b0 = s.byte(lo)
+        let i: u64 = 0
+        while i + wlen <= tlen {
+            let hit = std.bytes.find_byte(table, i, tlen, b0)
+            if hit + wlen > tlen { return false }
+            let start_ok = hit == 0 || table.byte(hit - 1) == ' '
+            let end_ok = hit + wlen == tlen || table.byte(hit + wlen) == ' '
+            if start_ok && end_ok && std.bytes.eq(s[lo..hi], table[hit..(hit + wlen)]) { return true }
+            i = hit + 1
+        }
+        return false
     }
-    0
-}
-
-priv fn ieq(s: str, lo: u64, hi: u64, lit: str) -> bool {
-    std.bytes.eq_ignore_ascii_case(s, lo, hi, lit)
+    let i: u64 = 0
+    while i < tlen {
+        let sp = std.bytes.find_byte(table, i, tlen, ' ')
+        if sp - i == wlen && std.bytes.eq_ignore_ascii_case(s, lo, hi, table[i..sp]) { return true }
+        i = sp + 1
+    }
+    false
 }
 
 priv fn starts_ieq(s: str, lo: u64, hi: u64, prefix: str) -> bool {
@@ -128,84 +140,49 @@ priv fn starts_ieq(s: str, lo: u64, hi: u64, prefix: str) -> bool {
     hi - lo >= plen && std.bytes.eq_ignore_ascii_case(s, lo, lo + plen, prefix)
 }
 
-/// Detects `LangId` from a file path's basename or extension.
-pub fn detect_lang_id(path: str) -> LangId {
-    let n = path.len()
-    if n == 0 { return .Plain }
-    let b0 = base_start(path)
-    let bn = n - b0
-    if bn == 0 { return .Plain }
-    if ieq(path, b0, n, "Dockerfile") || starts_ieq(path, b0, n, "Dockerfile.") || ieq(path, b0, n, "Containerfile") || starts_ieq(path, b0, n, "Containerfile.") {
-        return .Dockerfile
-    }
-    if ieq(path, b0, n, "Makefile") || ieq(path, b0, n, "GNUmakefile") || ieq(path, b0, n, "BSDmakefile") || ieq(path, b0, n, "Justfile") || ieq(path, b0, n, "CMakeLists.txt") {
-        return .Makefile
-    }
-    if ieq(path, b0, n, "Cargo.lock") || ieq(path, b0, n, "poetry.lock") || ieq(path, b0, n, "uv.lock") {
-        return .Toml
-    }
-    if ieq(path, b0, n, "package.lock") {
-        return .Blood
-    }
-    if ieq(path, b0, n, "Rakefile") || ieq(path, b0, n, "Gemfile") || ieq(path, b0, n, "Brewfile") || ieq(path, b0, n, "Vagrantfile") || ieq(path, b0, n, "Podfile") {
-        return .Ruby
-    }
-    if ieq(path, b0, n, ".bashrc") || ieq(path, b0, n, ".zshrc") || ieq(path, b0, n, ".profile") || ieq(path, b0, n, ".bash_profile") || ieq(path, b0, n, ".zprofile") || ieq(path, b0, n, ".zshenv") || ieq(path, b0, n, ".gitignore") || ieq(path, b0, n, ".gitattributes") || ieq(path, b0, n, ".dockerignore") || ieq(path, b0, n, ".env") || starts_ieq(path, b0, n, ".env.") {
-        return .Shell
-    }
-    let dot: Option<u64> = .None
-    let i = n
-    while i > b0 {
-        i -= 1
-        if path.byte(i) == '.' {
-            dot = .Some(i)
-            break
-        }
-    }
-    let e0 = match dot {
-        .Some(d) => if d > b0 && d + 1 < n { d + 1 } else { return .Plain },
-        .None => return .Plain,
-    }
-    if ieq(path, e0, n, "mbl") { .BloodMl } else if ieq(path, e0, n, "blood") { .Blood } else if ieq(path, e0, n, "rs") { .Rust } else if ieq(path, e0, n, "ts") || ieq(path, e0, n, "tsx") || ieq(path, e0, n, "js") || ieq(path, e0, n, "jsx") || ieq(path, e0, n, "mjs") || ieq(path, e0, n, "cjs") || ieq(path, e0, n, "mts") || ieq(path, e0, n, "cts") {
-        .WebScript
-    } else if ieq(path, e0, n, "py") || ieq(path, e0, n, "pyi") || ieq(path, e0, n, "pyw") || ieq(path, e0, n, "bzl") || ieq(path, e0, n, "star") {
-        .Python
-    } else if ieq(path, e0, n, "sh") || ieq(path, e0, n, "bash") || ieq(path, e0, n, "zsh") || ieq(path, e0, n, "fish") || ieq(path, e0, n, "ksh") || ieq(path, e0, n, "env") || ieq(path, e0, n, "conf") {
-        .Shell
-    } else if ieq(path, e0, n, "json") || ieq(path, e0, n, "jsonc") || ieq(path, e0, n, "jsonl") {
-        .Json
-    } else if ieq(path, e0, n, "c") || ieq(path, e0, n, "h") { .C } else if ieq(path, e0, n, "cc") || ieq(path, e0, n, "cpp") || ieq(path, e0, n, "cxx") || ieq(path, e0, n, "hpp") || ieq(path, e0, n, "hh") || ieq(path, e0, n, "hxx") || ieq(path, e0, n, "ipp") || ieq(path, e0, n, "inl") {
-        .Cpp
-    } else if ieq(path, e0, n, "go") { .Go } else if ieq(path, e0, n, "zig") || ieq(path, e0, n, "zon") { .Zig } else if ieq(path, e0, n, "java") { .Java } else if ieq(path, e0, n, "kt") || ieq(path, e0, n, "kts") { .Kotlin } else if ieq(path, e0, n, "swift") { .Swift } else if ieq(path, e0, n, "cs") || ieq(path, e0, n, "csx") { .CSharp } else if ieq(path, e0, n, "rb") || ieq(path, e0, n, "gemspec") || ieq(path, e0, n, "rake") {
-        .Ruby
-    } else if ieq(path, e0, n, "lua") || ieq(path, e0, n, "luau") { .Lua } else if ieq(path, e0, n, "hs") || ieq(path, e0, n, "lhs") || ieq(path, e0, n, "purs") {
-        .Haskell
-    } else if ieq(path, e0, n, "yml") || ieq(path, e0, n, "yaml") { .Yaml } else if ieq(path, e0, n, "toml") { .Toml } else if ieq(path, e0, n, "md") || ieq(path, e0, n, "markdown") || ieq(path, e0, n, "mdx") {
-        .Markdown
-    } else if ieq(path, e0, n, "html") || ieq(path, e0, n, "htm") || ieq(path, e0, n, "xml") || ieq(path, e0, n, "svg") || ieq(path, e0, n, "xhtml") || ieq(path, e0, n, "plist") {
-        .Html
-    } else if ieq(path, e0, n, "css") || ieq(path, e0, n, "scss") || ieq(path, e0, n, "sass") || ieq(path, e0, n, "less") {
-        .Css
-    } else if ieq(path, e0, n, "sql") { .Sql } else if ieq(path, e0, n, "dockerfile") { .Dockerfile } else if ieq(path, e0, n, "mk") || ieq(path, e0, n, "mak") || ieq(path, e0, n, "cmake") {
-        .Makefile
-    } else if ieq(path, e0, n, "nix") { .Nix } else if ieq(path, e0, n, "proto") { .Proto } else if ieq(path, e0, n, "diff") || ieq(path, e0, n, "patch") { .Diff } else { .Plain }
-}
-
-priv fn classify_shebang_prog(s: str, lo: u64, hi: u64) -> LangId {
-    let b0 = lo
+priv fn base_start(path: str, lo: u64, hi: u64) -> u64 {
     let i = hi
     while i > lo {
         i -= 1
-        if s.byte(i) == '/' {
-            b0 = i + 1
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { return i + 1 }
+    }
+    lo
+}
+
+/// Detects `LangId` from a file path's basename or extension.
+pub fn detect_lang_id(path: str) -> LangId {
+    let n = path.len()
+    let b0 = base_start(path, 0, n)
+    if b0 >= n { return .Plain }
+    if starts_ieq(path, b0, n, "Dockerfile.") || starts_ieq(path, b0, n, "Containerfile.") || in_words(path, b0, n, "Dockerfile Containerfile", true) {
+        return .Dockerfile
+    }
+    if in_words(path, b0, n, "Makefile GNUmakefile BSDmakefile Justfile CMakeLists.txt", true) {
+        return .Makefile
+    }
+    if in_words(path, b0, n, "Cargo.lock poetry.lock uv.lock", true) { return .Toml }
+    if std.bytes.eq_ignore_ascii_case(path, b0, n, "package.lock") { return .Blood }
+    if in_words(path, b0, n, "Rakefile Gemfile Brewfile Vagrantfile Podfile", true) { return .Ruby }
+    if starts_ieq(path, b0, n, ".env.") || in_words(path, b0, n, ".bashrc .zshrc .profile .bash_profile .zprofile .zshenv .gitignore .gitattributes .dockerignore .env", true) {
+        return .Shell
+    }
+    let i = n
+    let e0: u64 = 0
+    while i > b0 {
+        i -= 1
+        if path.byte(i) == '.' {
+            if i > b0 && i + 1 < n { e0 = i + 1 }
             break
         }
     }
-    if starts_ieq(s, b0, hi, "python") { .Python } else if ieq(s, b0, hi, "sh") || ieq(s, b0, hi, "bash") || ieq(s, b0, hi, "zsh") || ieq(s, b0, hi, "dash") || ieq(s, b0, hi, "ash") || ieq(s, b0, hi, "ksh") || ieq(s, b0, hi, "fish") || ieq(s, b0, hi, "perl") {
-        .Shell
-    } else if ieq(s, b0, hi, "node") || ieq(s, b0, hi, "nodejs") || ieq(s, b0, hi, "deno") || ieq(s, b0, hi, "bun") || ieq(s, b0, hi, "tsx") || ieq(s, b0, hi, "ts-node") {
-        .WebScript
-    } else if ieq(s, b0, hi, "ruby") { .Ruby } else if starts_ieq(s, b0, hi, "lua") { .Lua } else if ieq(s, b0, hi, "runhaskell") || ieq(s, b0, hi, "runghc") { .Haskell } else if ieq(s, b0, hi, "make") || ieq(s, b0, hi, "gmake") { .Makefile } else { .Plain }
+    if e0 == 0 { return .Plain }
+    if in_words(path, e0, n, "mbl", true) { .BloodMl } else if in_words(path, e0, n, "blood", true) { .Blood } else if in_words(path, e0, n, "rs", true) { .Rust } else if in_words(path, e0, n, "ts tsx js jsx mjs cjs mts cts", true) { .WebScript } else if in_words(path, e0, n, "py pyi pyw bzl star", true) { .Python } else if in_words(path, e0, n, "sh bash zsh fish ksh env conf", true) { .Shell } else if in_words(path, e0, n, "json jsonc jsonl", true) { .Json } else if in_words(path, e0, n, "c h", true) { .C } else if in_words(path, e0, n, "cc cpp cxx hpp hh hxx ipp inl", true) { .Cpp } else if in_words(path, e0, n, "go", true) { .Go } else if in_words(path, e0, n, "zig zon", true) { .Zig } else if in_words(path, e0, n, "java", true) { .Java } else if in_words(path, e0, n, "kt kts", true) { .Kotlin } else if in_words(path, e0, n, "swift", true) { .Swift } else if in_words(path, e0, n, "cs csx", true) { .CSharp } else if in_words(path, e0, n, "rb gemspec rake", true) { .Ruby } else if in_words(path, e0, n, "lua luau", true) { .Lua } else if in_words(path, e0, n, "hs lhs purs", true) { .Haskell } else if in_words(path, e0, n, "yml yaml", true) { .Yaml } else if in_words(path, e0, n, "toml", true) { .Toml } else if in_words(path, e0, n, "md markdown mdx", true) { .Markdown } else if in_words(path, e0, n, "html htm xml svg xhtml plist", true) { .Html } else if in_words(path, e0, n, "css scss sass less", true) { .Css } else if in_words(path, e0, n, "sql", true) { .Sql } else if in_words(path, e0, n, "dockerfile", true) { .Dockerfile } else if in_words(path, e0, n, "mk mak cmake", true) { .Makefile } else if in_words(path, e0, n, "nix", true) { .Nix } else if in_words(path, e0, n, "proto", true) { .Proto } else if in_words(path, e0, n, "diff patch", true) { .Diff } else { .Plain }
+}
+
+priv fn classify_shebang_prog(s: str, lo: u64, hi: u64) -> LangId {
+    let b0 = base_start(s, lo, hi)
+    if starts_ieq(s, b0, hi, "python") { .Python } else if in_words(s, b0, hi, "sh bash zsh dash ash ksh fish perl", true) { .Shell } else if in_words(s, b0, hi, "node nodejs deno bun tsx ts-node", true) { .WebScript } else if std.bytes.eq_ignore_ascii_case(s, b0, hi, "ruby") { .Ruby } else if starts_ieq(s, b0, hi, "lua") { .Lua } else if in_words(s, b0, hi, "runhaskell runghc", true) { .Haskell } else if in_words(s, b0, hi, "make gmake", true) { .Makefile } else { .Plain }
 }
 
 /// Detects `LangId` from `path`, falling back to inspecting a `#!...` shebang on `first_line`.
@@ -224,16 +201,7 @@ pub fn detect_lang_with_shebang(path: str, first_line: str) -> LangId {
         i += 1
     }
     let t1 = i
-    let base0 = t0
-    let k = t1
-    while k > t0 {
-        k -= 1
-        if first_line.byte(k) == '/' {
-            base0 = k + 1
-            break
-        }
-    }
-    if ieq(first_line, base0, t1, "env") {
+    if std.bytes.eq_ignore_ascii_case(first_line, base_start(first_line, t0, t1), t1, "env") {
         while i < n {
             while i < n && (first_line.byte(i) == ' ' || first_line.byte(i) == '\t') {
                 i += 1
@@ -263,18 +231,15 @@ priv fn emit(mut out: Vec<syntax.Span>, start: u64, end: u64, tone: syntax.Tone)
     out.push(syntax.Span { start, end, tone })
 }
 
-priv fn utf8_step(b: u8) -> u64 {
-    if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
-}
-
 priv fn advance_char(s: str, i: u64) -> u64 {
     let n = s.len()
     if i >= n { return n }
     let b = s.byte(i)
-    if b < 0x80 { i + 1 } else {
-        let step = utf8_step(b)
-        if i + step <= n { i + step } else { n }
+    if b < 0x80 { return i + 1 }
+    let step: u64 = {
+        if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
     }
+    if i + step <= n { i + step } else { n }
 }
 
 priv fn is_alpha(b: u8) -> bool {
@@ -305,10 +270,37 @@ priv fn is_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\r'
 }
 
-priv fn scan_ident(s: str, start: u64) -> u64 {
+priv fn is_punct(b: u8) -> bool {
+    b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == ',' || b == ';' || b == ':' || b == '.'
+}
+
+priv fn is_op(b: u8) -> bool {
+    b == '+' || b == '-' || b == '*' || b == '/' || b == '%' || b == '=' || b == '!' || b == '<' || b == '>' || b == '&' || b == '|' || b == '^' || b == '~' || b == '?' || b == '\\'
+}
+
+priv fn skip_ws(s: str, start: u64, mut out: Vec<syntax.Span>) -> u64 {
     let n = s.len()
     let i = start
-    while i < n && is_ident_cont(s.byte(i)) {
+    while i < n && is_ws(s.byte(i)) {
+        i += 1
+    }
+    emit(mut out, start, i, syntax.Tone.Space)
+    i
+}
+
+priv fn scan_word(s: str, start: u64, dash: bool, colon: bool) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n && (is_ident_cont(s.byte(i)) || dash && s.byte(i) == '-' || colon && s.byte(i) == ':') {
+        i += 1
+    }
+    i
+}
+
+priv fn skip_digits(s: str, start: u64, hex: bool) -> u64 {
+    let n = s.len()
+    let i = start
+    while (i < n && (s.byte(i) == '_' || (if hex { is_hex(s.byte(i)) } else { is_digit(s.byte(i)) }))) {
         i += 1
     }
     i
@@ -319,41 +311,13 @@ priv fn scan_number(s: str, start: u64) -> u64 {
     let i = start
     if i + 1 < n && s.byte(i) == '0' {
         let nxt = s.byte(i + 1)
-        if nxt == 'x' || nxt == 'X' {
-            i += 2
-            while i < n && (is_hex(s.byte(i)) || s.byte(i) == '_') {
-                i += 1
-            }
-        } else if nxt == 'b' || nxt == 'B' || nxt == 'o' || nxt == 'O' {
-            i += 2
-            while i < n && (is_digit(s.byte(i)) || s.byte(i) == '_') {
-                i += 1
-            }
-        } else {
-            while i < n && (is_digit(s.byte(i)) || s.byte(i) == '_') {
-                i += 1
-            }
-        }
-    } else {
-        while i < n && (is_digit(s.byte(i)) || s.byte(i) == '_') {
-            i += 1
-        }
-    }
-    if i + 1 < n && s.byte(i) == '.' && is_digit(s.byte(i + 1)) {
-        i += 1
-        while i < n && (is_digit(s.byte(i)) || s.byte(i) == '_') {
-            i += 1
-        }
-    }
+        if nxt == 'x' || nxt == 'X' { i = skip_digits(s, i + 2, true) } else if nxt == 'b' || nxt == 'B' || nxt == 'o' || nxt == 'O' { i = skip_digits(s, i + 2, false) } else { i = skip_digits(s, i, false) }
+    } else { i = skip_digits(s, i, false) }
+    if i + 1 < n && s.byte(i) == '.' && is_digit(s.byte(i + 1)) { i = skip_digits(s, i + 1, false) }
     if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
-        let epos = i + 1
-        if epos < n && (s.byte(epos) == '+' || s.byte(epos) == '-') { epos += 1 }
-        if epos < n && is_digit(s.byte(epos)) {
-            i = epos
-            while i < n && (is_digit(s.byte(i)) || s.byte(i) == '_') {
-                i += 1
-            }
-        }
+        let ep = i + 1
+        if ep < n && (s.byte(ep) == '+' || s.byte(ep) == '-') { ep += 1 }
+        if ep < n && is_digit(s.byte(ep)) { i = skip_digits(s, ep, false) }
     }
     while i < n && (is_alpha(s.byte(i)) || is_digit(s.byte(i))) {
         i += 1
@@ -366,13 +330,7 @@ priv fn scan_quoted(s: str, start: u64, q: u8) -> u64 {
     let i = start + 1
     while i < n {
         let b = s.byte(i)
-        if b == '\\' && i + 1 < n {
-            i = advance_char(s, i + 1)
-        } else if b == q {
-            return i + 1
-        } else {
-            i = advance_char(s, i)
-        }
+        if b == '\\' && i + 1 < n { i = advance_char(s, i + 1) } else if b == q { return i + 1 } else { i = advance_char(s, i) }
     }
     n
 }
@@ -397,553 +355,54 @@ priv fn next_non_ws_is(s: str, from: u64, target: u8) -> bool {
     i < n && s.byte(i) == target
 }
 
-priv fn is_punct(b: u8) -> bool {
-    b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == ',' || b == ';' || b == ':' || b == '.'
-}
-
-priv fn is_op(b: u8) -> bool {
-    b == '+' || b == '-' || b == '*' || b == '/' || b == '%' || b == '=' || b == '!' || b == '<' || b == '>' || b == '&' || b == '|' || b == '^' || b == '~' || b == '?' || b == '\\'
-}
-
-priv fn slice_eq(s: str, lo: u64, hi: u64, lit: str) -> bool {
-    hi - lo == lit.len() && std.bytes.eq(s[lo..hi], lit)
-}
-
-priv fn find_pair(s: str, from: u64, a: u8, b: u8) -> Option<u64> {
+priv fn find_lit(s: str, from: u64, pat: str, skip_esc: bool) -> Option<u64> {
     let n = s.len()
+    let plen = pat.len()
     let i = from
-    while i + 1 < n {
-        if s.byte(i) == a && s.byte(i + 1) == b { return .Some(i) }
-        i = advance_char(s, i)
+    while i + plen <= n {
+        if std.bytes.eq(s[i..(i + plen)], pat) { return .Some(i) }
+        if skip_esc && s.byte(i) == '\\' && i + 1 < n { i = advance_char(s, i + 1) } else { i = advance_char(s, i) }
     };
     .None
 }
 
-priv fn find_triple(s: str, from: u64, ch: u8) -> Option<u64> {
-    let n = s.len()
+priv fn emit_interp_body(s: str, from: u64, to: u64, mut out: Vec<syntax.Span>) {
     let i = from
-    while i + 2 < n {
-        if s.byte(i) == ch && s.byte(i + 1) == ch && s.byte(i + 2) == ch { return .Some(i) }
-        if s.byte(i) == '\\' && i + 1 < n {
-            i = advance_char(s, i + 1)
-        } else {
-            i = advance_char(s, i)
-        }
-    };
-    .None
-}
-
-priv fn scan_c_block_comment(s: str, from: u64, mut state: LexState, mut out: Vec<syntax.Span>) -> u64 {
-    match find_pair(s, from, '*', '/') {
-        .Some(at) => {
-            emit(mut out, from, at + 2, syntax.Tone.Comment)
-            state.mode = .Normal
-            at + 2
-        }
-        .None => {
-            emit(mut out, from, s.len(), syntax.Tone.Comment)
-            s.len()
-        }
-    }
-}
-
-priv fn is_mbl_keyword(s: str, lo: u64, hi: u64) -> bool {
-    let w = s[lo..hi]
-    w == "module" || w == "import" || w == "as" || w == "pub" || w == "priv" || w == "def" || w == "record" || w == "data" || w == "newtype" || w == "type" || w == "trait" || w == "impl" || w == "for" || w == "service" || w == "shareable" || w == "default" || w == "layer" || w == "provides" || w == "bundle" || w == "deriving" || w == "given" || w == "forall" || w == "allows" || w == "linear" || w == "needs" || w == "fails" || w == "requires" || w == "ensures" || w == "case" || w == "of" || w == "if" || w == "then" || w == "else" || w == "let" || w == "mut" || w == "move" || w == "loop" || w == "in" || w == "while" || w == "break" || w == "continue" || w == "return" || w == "try" || w == "catch" || w == "rethrow" || w == "fail" || w == "provide" || w == "defer" || w == "errdefer" || w == "where" || w == "and" || w == "or" || w == "not" || w == "is" || w == "do" || w == "test" || w == "assert" || w == "quote" || w == "all" || w == "race" || w == "race_ok" || w == "scope" || w == "fork" || w == "with_timeout" || w == "from" || w == "nothing" || w == "extern" || w == "const"
-}
-
-priv fn is_mbl_prim_type(s: str, lo: u64, hi: u64) -> bool {
-    let w = s[lo..hi]
-    w == "u8" || w == "u16" || w == "u32" || w == "u64" || w == "i8" || w == "i16" || w == "i32" || w == "i64" || w == "f32" || w == "f64" || w == "bool" || w == "str" || w == "char" || w == "usize" || w == "isize" || w == "Self"
-}
-
-priv fn emit_interpolated_string_body(s: str, from: u64, to: u64, mut out: Vec<syntax.Span>) {
-    let i = from
-    let seg_start = from
+    let seg = from
     while i < to {
         let b = s.byte(i)
-        if b == '\\' && i + 1 < to {
-            i = advance_char(s, i + 1)
-        } else if (b == '$' && i + 1 < to && s.byte(i + 1) == '{') {
-            emit(mut out, seg_start, i, syntax.Tone.StringLit)
+        if b == '\\' && i + 1 < to { i = advance_char(s, i + 1) } else if (b == '$' && i + 1 < to && s.byte(i + 1) == '{') {
+            emit(mut out, seg, i, syntax.Tone.StringLit)
             let close = std.bytes.find_byte(s, i + 2, to, '}')
             if close < to {
                 emit(mut out, i, i + 2, syntax.Tone.Operator)
                 emit(mut out, i + 2, close, syntax.Tone.Variable)
                 emit(mut out, close, close + 1, syntax.Tone.Operator)
                 i = close + 1
-                seg_start = i
-            } else {
-                i += 2
-            }
-        } else {
-            i = advance_char(s, i)
-        }
+                seg = i
+            } else { i += 2 }
+        } else { i = advance_char(s, i) }
     }
-    emit(mut out, seg_start, to, syntax.Tone.StringLit)
+    emit(mut out, seg, to, syntax.Tone.StringLit)
 }
 
-priv fn lex_blood_ml(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
-    let n = line.len()
-    let i: u64 = 0
-    let prev_dot = false
-    let allow_variant = true
-    if state.mode == .TripleDouble {
-        match find_triple(line, 0, '"') {
-            .Some(at) => {
-                emit_interpolated_string_body(line, 0, at, mut out)
-                emit(mut out, at, at + 3, syntax.Tone.StringLit)
-                state.mode = .Normal
-                i = at + 3
-                allow_variant = false
-            }
-            .None => {
-                emit_interpolated_string_body(line, 0, n, mut out)
-                return
-            }
-        }
-    }
-    while i < n {
-        let b = line.byte(i)
-        if is_ws(b) {
-            let s0 = i
-            while i < n && is_ws(line.byte(i)) {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Space)
-            prev_dot = false
-            allow_variant = true
-        } else if b == '-' && i + 1 < n && line.byte(i + 1) == '-' {
-            emit(mut out, i, n, syntax.Tone.Comment)
-            return
-        } else if b == '"' && i + 2 < n && line.byte(i + 1) == '"' && line.byte(i + 2) == '"' {
-            emit(mut out, i, i + 3, syntax.Tone.StringLit)
-            let body_start = i + 3
-            match find_triple(line, body_start, '"') {
-                .Some(at) => {
-                    emit_interpolated_string_body(line, body_start, at, mut out)
-                    emit(mut out, at, at + 3, syntax.Tone.StringLit)
-                    i = at + 3
-                }
-                .None => {
-                    emit_interpolated_string_body(line, body_start, n, mut out)
-                    state.mode = .TripleDouble
-                    return
-                }
-            }
-            prev_dot = false
-            allow_variant = false
-        } else if (b == 'r' || b == 'b') && i + 1 < n && line.byte(i + 1) == '"' {
-            let s0 = i
-            if b == 'r' {
-                let close = std.bytes.find_byte(line, i + 2, n, '"')
-                i = if close < n { close + 1 } else { n }
-            } else {
-                i = scan_quoted(line, i + 1, '"')
-            }
-            emit(mut out, s0, i, syntax.Tone.StringLit)
-            prev_dot = false
-            allow_variant = false
-        } else if b == '"' {
-            let end = scan_quoted(line, i, '"')
-            emit_interpolated_string_body(line, i, end, mut out)
-            i = end
-            prev_dot = false
-            allow_variant = false
-        } else if b == '\'' {
-            let end = scan_quoted(line, i, '\'')
-            emit(mut out, i, end, syntax.Tone.StringLit)
-            i = end
-            prev_dot = false
-            allow_variant = false
-        } else if b == '@' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
-            let end = scan_ident(line, i + 1)
-            let tone = if is_upper(line.byte(i + 1)) || is_mbl_prim_type(line, i + 1, end) { syntax.Tone.Type } else { syntax.Tone.Info }
-            emit(mut out, i, end, tone)
-            i = end
-            prev_dot = false
-            allow_variant = false
-        } else if b == '.' && allow_variant && i + 1 < n && is_upper(line.byte(i + 1)) {
-            let end = scan_ident(line, i + 1)
-            emit(mut out, i, end, syntax.Tone.Constant)
-            i = end
-            prev_dot = false
-            allow_variant = false
-        } else if is_digit(b) {
-            let end = scan_number(line, i)
-            emit(mut out, i, end, syntax.Tone.Number)
-            i = end
-            prev_dot = false
-            allow_variant = false
-        } else if is_ident_start(b) {
-            let end = scan_ident(line, i)
-            let tone: syntax.Tone = {
-                if is_mbl_keyword(line, i, end) { syntax.Tone.Keyword } else if slice_eq(line, i, end, "true") || slice_eq(line, i, end, "false") { syntax.Tone.Constant } else if is_mbl_prim_type(line, i, end) { syntax.Tone.Type } else if is_all_caps_ident(line, i, end) { syntax.Tone.Constant } else if is_upper(b) { syntax.Tone.Type } else if end < n && line.byte(end) == '(' { syntax.Tone.Function } else if prev_dot { syntax.Tone.Property } else { syntax.Tone.Plain }
-            }
-            emit(mut out, i, end, tone)
-            i = end
-            prev_dot = false
-            allow_variant = false
-        } else if is_op(b) {
-            let s0 = i
-            i += 1
-            while i < n && is_op(line.byte(i)) && !(line.byte(i) == '-' && i + 1 < n && line.byte(i + 1) == '-') {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Operator)
-            prev_dot = false
-            allow_variant = true
-        } else if is_punct(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Punctuation)
-            prev_dot = b == '.'
-            allow_variant = b == '(' || b == '[' || b == '{' || b == ',' || b == ':'
-            i += 1
-        } else {
-            let nxt = advance_char(line, i)
-            emit(mut out, i, nxt, syntax.Tone.Plain)
-            i = nxt
-            prev_dot = false
-            allow_variant = false
-        }
-    }
-}
-
-priv fn is_cfamily_keyword(lang: LangId, s: str, lo: u64, hi: u64) -> bool {
-    let w = s[lo..hi]
-    match lang {
-        .Cpp => {
-            w == "auto" || w == "break" || w == "case" || w == "catch" || w == "class" || w == "const" || w == "constexpr" || w == "consteval" || w == "continue" || w == "default" || w == "delete" || w == "do" || w == "else" || w == "enum" || w == "explicit" || w == "export" || w == "extern" || w == "final" || w == "for" || w == "friend" || w == "goto" || w == "if" || w == "inline" || w == "mutable" || w == "namespace" || w == "new" || w == "noexcept" || w == "operator" || w == "override" || w == "private" || w == "protected" || w == "public" || w == "return" || w == "sizeof" || w == "static" || w == "static_assert" || w == "struct" || w == "switch" || w == "template" || w == "this" || w == "throw" || w == "try" || w == "typedef" || w == "typename" || w == "union" || w == "using" || w == "virtual" || w == "volatile" || w == "while" || w == "co_await" || w == "co_return" || w == "co_yield" || w == "concept" || w == "requires"
-        }
-        .Go => {
-            w == "break" || w == "case" || w == "chan" || w == "const" || w == "continue" || w == "default" || w == "defer" || w == "else" || w == "fallthrough" || w == "for" || w == "func" || w == "go" || w == "goto" || w == "if" || w == "import" || w == "interface" || w == "map" || w == "package" || w == "range" || w == "return" || w == "select" || w == "struct" || w == "switch" || w == "type" || w == "var"
-        }
-        .Zig => {
-            w == "addrspace" || w == "align" || w == "allowzero" || w == "and" || w == "anyframe" || w == "anytype" || w == "asm" || w == "async" || w == "await" || w == "break" || w == "callconv" || w == "catch" || w == "comptime" || w == "const" || w == "continue" || w == "defer" || w == "else" || w == "enum" || w == "errdefer" || w == "error" || w == "export" || w == "extern" || w == "fn" || w == "for" || w == "if" || w == "inline" || w == "linksection" || w == "noalias" || w == "noinline" || w == "nosuspend" || w == "opaque" || w == "or" || w == "orelse" || w == "packed" || w == "pub" || w == "resume" || w == "return" || w == "struct" || w == "suspend" || w == "switch" || w == "test" || w == "threadlocal" || w == "try" || w == "union" || w == "unreachable" || w == "var" || w == "volatile" || w == "while"
-        }
-        .Java => {
-            w == "abstract" || w == "assert" || w == "break" || w == "case" || w == "catch" || w == "class" || w == "continue" || w == "default" || w == "do" || w == "else" || w == "enum" || w == "extends" || w == "final" || w == "finally" || w == "for" || w == "if" || w == "implements" || w == "import" || w == "instanceof" || w == "interface" || w == "native" || w == "new" || w == "package" || w == "private" || w == "protected" || w == "public" || w == "record" || w == "return" || w == "sealed" || w == "static" || w == "super" || w == "switch" || w == "synchronized" || w == "this" || w == "throw" || w == "throws" || w == "transient" || w == "try" || w == "var" || w == "volatile" || w == "while" || w == "yield"
-        }
-        .Kotlin => {
-            w == "abstract" || w == "as" || w == "break" || w == "by" || w == "catch" || w == "class" || w == "companion" || w == "const" || w == "constructor" || w == "continue" || w == "data" || w == "do" || w == "else" || w == "enum" || w == "finally" || w == "for" || w == "fun" || w == "if" || w == "import" || w == "in" || w == "init" || w == "inline" || w == "interface" || w == "internal" || w == "is" || w == "lateinit" || w == "object" || w == "open" || w == "operator" || w == "out" || w == "override" || w == "package" || w == "private" || w == "protected" || w == "public" || w == "return" || w == "sealed" || w == "super" || w == "suspend" || w == "this" || w == "throw" || w == "try" || w == "typealias" || w == "val" || w == "var" || w == "when" || w == "where" || w == "while"
-        }
-        .Swift => {
-            w == "actor" || w == "as" || w == "associatedtype" || w == "async" || w == "await" || w == "break" || w == "case" || w == "catch" || w == "class" || w == "continue" || w == "default" || w == "defer" || w == "deinit" || w == "do" || w == "else" || w == "enum" || w == "extension" || w == "fallthrough" || w == "fileprivate" || w == "for" || w == "func" || w == "guard" || w == "if" || w == "import" || w == "in" || w == "init" || w == "inout" || w == "internal" || w == "is" || w == "let" || w == "mutating" || w == "open" || w == "operator" || w == "override" || w == "private" || w == "protocol" || w == "public" || w == "repeat" || w == "rethrows" || w == "return" || w == "self" || w == "Self" || w == "some" || w == "static" || w == "struct" || w == "subscript" || w == "super" || w == "switch" || w == "throw" || w == "throws" || w == "try" || w == "typealias" || w == "var" || w == "where" || w == "while"
-        }
-        .CSharp => {
-            w == "abstract" || w == "as" || w == "async" || w == "await" || w == "base" || w == "break" || w == "case" || w == "catch" || w == "checked" || w == "class" || w == "const" || w == "continue" || w == "default" || w == "delegate" || w == "do" || w == "else" || w == "enum" || w == "event" || w == "explicit" || w == "extern" || w == "finally" || w == "fixed" || w == "for" || w == "foreach" || w == "goto" || w == "if" || w == "implicit" || w == "in" || w == "interface" || w == "internal" || w == "is" || w == "lock" || w == "namespace" || w == "new" || w == "operator" || w == "out" || w == "override" || w == "params" || w == "partial" || w == "private" || w == "protected" || w == "public" || w == "readonly" || w == "record" || w == "ref" || w == "required" || w == "return" || w == "sealed" || w == "sizeof" || w == "static" || w == "struct" || w == "switch" || w == "this" || w == "throw" || w == "try" || w == "typeof" || w == "unchecked" || w == "unsafe" || w == "using" || w == "var" || w == "virtual" || w == "volatile" || w == "while" || w == "yield"
-        }
-        .Proto => {
-            w == "syntax" || w == "edition" || w == "package" || w == "import" || w == "public" || w == "weak" || w == "option" || w == "message" || w == "enum" || w == "service" || w == "rpc" || w == "returns" || w == "stream" || w == "repeated" || w == "optional" || w == "required" || w == "oneof" || w == "map" || w == "reserved" || w == "extensions" || w == "extend" || w == "to" || w == "max"
-        }
-        _ => false,
-    }
-}
-
-priv fn is_cfamily_prim_type(lang: LangId, s: str, lo: u64, hi: u64) -> bool {
-    let w = s[lo..hi]
-    if w == "void" || w == "bool" || w == "char" || w == "short" || w == "int" || w == "long" || w == "float" || w == "double" || w == "byte" || w == "string" || w == "bytes" {
-        return true
-    }
-    match lang {
-        .Cpp => {
-            w == "unsigned" || w == "signed" || w == "size_t" || w == "ssize_t" || w == "uint8_t" || w == "uint16_t" || w == "uint32_t" || w == "uint64_t" || w == "int8_t" || w == "int16_t" || w == "int32_t" || w == "int64_t" || w == "wchar_t" || w == "char8_t" || w == "char16_t" || w == "char32_t"
-        }
-        .Go => {
-            w == "int8" || w == "int16" || w == "int32" || w == "int64" || w == "uint" || w == "uint8" || w == "uint16" || w == "uint32" || w == "uint64" || w == "uintptr" || w == "float32" || w == "float64" || w == "complex64" || w == "complex128" || w == "rune" || w == "error" || w == "any"
-        }
-        .Zig => {
-            w == "u8" || w == "u16" || w == "u32" || w == "u64" || w == "u128" || w == "usize" || w == "i8" || w == "i16" || w == "i32" || w == "i64" || w == "i128" || w == "isize" || w == "f16" || w == "f32" || w == "f64" || w == "f128" || w == "noreturn" || w == "type" || w == "anyerror" || w == "anyopaque" || w == "c_int" || w == "c_uint" || w == "c_char"
-        }
-        .CSharp => {
-            w == "sbyte" || w == "ushort" || w == "uint" || w == "ulong" || w == "decimal" || w == "object" || w == "dynamic" || w == "nint" || w == "nuint"
-        }
-        .Proto => {
-            w == "int32" || w == "int64" || w == "uint32" || w == "uint64" || w == "sint32" || w == "sint64" || w == "fixed32" || w == "fixed64" || w == "sfixed32" || w == "sfixed64"
-        }
-        _ => false,
-    }
-}
-
-priv fn is_cfamily_const(s: str, lo: u64, hi: u64) -> bool {
-    let w = s[lo..hi]
-    w == "true" || w == "false" || w == "null" || w == "nil" || w == "nullptr" || w == "undefined" || w == "iota"
-}
-
-priv fn lex_cfamily(lang: LangId, mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
-    let n = line.len()
-    let i: u64 = 0
-    let prev_dot = false
-    if state.mode == .BlockComment {
-        i = scan_c_block_comment(line, 0, mut state, mut out)
-        if i >= n { return }
-    } else if state.mode == .TripleDouble {
-        match find_triple(line, 0, '"') {
-            .Some(at) => {
-                emit(mut out, 0, at + 3, syntax.Tone.StringLit)
-                state.mode = .Normal
-                i = at + 3
-            }
-            .None => {
-                emit(mut out, 0, n, syntax.Tone.StringLit)
-                return
-            }
-        }
-    } else if state.mode == .BacktickStr {
-        let close = std.bytes.find_byte(line, 0, n, '`')
-        if close < n {
-            emit(mut out, 0, close + 1, syntax.Tone.StringLit)
+priv fn scan_block(s: str, from: u64, delim: str, tone: syntax.Tone, mode: BlockMode, interp: bool, skip_esc: bool, mut state: LexState, mut out: Vec<syntax.Span>) -> u64 {
+    match find_lit(s, from, delim, skip_esc) {
+        .Some(at) => {
+            if interp { emit_interp_body(s, from, at, mut out) } else { emit(mut out, from, at, tone) }
+            emit(mut out, at, at + delim.len(), tone)
             state.mode = .Normal
-            i = close + 1
-        } else {
-            emit(mut out, 0, n, syntax.Tone.StringLit)
-            return
+            at + delim.len()
         }
-    }
-    while i < n {
-        let b = line.byte(i)
-        if is_ws(b) {
-            let s0 = i
-            while i < n && is_ws(line.byte(i)) {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Space)
-            prev_dot = false
-        } else if b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
-            emit(mut out, i, n, syntax.Tone.Comment)
-            return
-        } else if b == '/' && i + 1 < n && line.byte(i + 1) == '*' {
-            state.mode = .BlockComment
-            i = scan_c_block_comment(line, i, mut state, mut out)
-            prev_dot = false
-        } else if lang == .Zig && b == '\\' && i + 1 < n && line.byte(i + 1) == '\\' {
-            emit(mut out, i, n, syntax.Tone.StringLit)
-            return
-        } else if (lang == .Cpp || lang == .CSharp) && b == '#' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
-            let end = scan_ident(line, i + 1)
-            emit(mut out, i, end, syntax.Tone.Info)
-            i = end
-            prev_dot = false
-        } else if (lang == .Java || lang == .Kotlin || lang == .Swift || lang == .Zig) && b == '@' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
-            let end = scan_ident(line, i + 1)
-            emit(mut out, i, end, syntax.Tone.Info)
-            i = end
-            prev_dot = false
-        } else if lang == .Go && b == '`' {
-            let close = std.bytes.find_byte(line, i + 1, n, '`')
-            if close < n {
-                emit(mut out, i, close + 1, syntax.Tone.StringLit)
-                i = close + 1
-            } else {
-                emit(mut out, i, n, syntax.Tone.StringLit)
-                state.mode = .BacktickStr
-                return
-            }
-            prev_dot = false
-        } else if (lang == .Java || lang == .Kotlin || lang == .Swift || lang == .CSharp) && b == '"' && i + 2 < n && line.byte(i + 1) == '"' && line.byte(i + 2) == '"' {
-            match find_triple(line, i + 3, '"') {
-                .Some(at) => {
-                    emit(mut out, i, at + 3, syntax.Tone.StringLit)
-                    i = at + 3
-                }
-                .None => {
-                    emit(mut out, i, n, syntax.Tone.StringLit)
-                    state.mode = .TripleDouble
-                    return
-                }
-            }
-            prev_dot = false
-        } else if b == '"' || b == '\'' {
-            let end = scan_quoted(line, i, b)
-            emit(mut out, i, end, syntax.Tone.StringLit)
-            i = end
-            prev_dot = false
-        } else if is_digit(b) {
-            let end = scan_number(line, i)
-            emit(mut out, i, end, syntax.Tone.Number)
-            i = end
-            prev_dot = false
-        } else if is_ident_start(b) {
-            let end = scan_ident(line, i)
-            let tone: syntax.Tone = {
-                if is_cfamily_keyword(lang, line, i, end) { syntax.Tone.Keyword } else if is_cfamily_const(line, i, end) { syntax.Tone.Constant } else if is_cfamily_prim_type(lang, line, i, end) { syntax.Tone.Type } else if is_all_caps_ident(line, i, end) { syntax.Tone.Constant } else if is_upper(b) { syntax.Tone.Type } else if end < n && line.byte(end) == '(' { syntax.Tone.Function } else if prev_dot { syntax.Tone.Property } else { syntax.Tone.Plain }
-            }
-            emit(mut out, i, end, tone)
-            i = end
-            prev_dot = false
-        } else if is_op(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Operator)
-            i += 1
-            prev_dot = false
-        } else if is_punct(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Punctuation)
-            prev_dot = b == '.'
-            i += 1
-        } else {
-            let nxt = advance_char(line, i)
-            emit(mut out, i, nxt, syntax.Tone.Plain)
-            i = nxt
-            prev_dot = false
+        .None => {
+            if interp { emit_interp_body(s, from, s.len(), mut out) } else { emit(mut out, from, s.len(), tone) }
+            state.mode = mode
+            s.len()
         }
     }
 }
 
-priv fn is_ruby_keyword(w: str) -> bool {
-    w == "BEGIN" || w == "END" || w == "alias" || w == "and" || w == "begin" || w == "break" || w == "case" || w == "class" || w == "def" || w == "defined?" || w == "do" || w == "else" || w == "elsif" || w == "end" || w == "ensure" || w == "for" || w == "if" || w == "in" || w == "module" || w == "next" || w == "not" || w == "or" || w == "redo" || w == "rescue" || w == "retry" || w == "return" || w == "self" || w == "super" || w == "then" || w == "undef" || w == "unless" || w == "until" || w == "when" || w == "while" || w == "yield" || w == "require" || w == "require_relative" || w == "include" || w == "extend" || w == "attr_reader" || w == "attr_writer" || w == "attr_accessor" || w == "private" || w == "protected" || w == "public" || w == "raise"
-}
-
-priv fn lex_ruby(line: str, mut out: Vec<syntax.Span>) {
-    let n = line.len()
-    let i: u64 = 0
-    let prev_dot = false
-    while i < n {
-        let b = line.byte(i)
-        if is_ws(b) {
-            let s0 = i
-            while i < n && is_ws(line.byte(i)) {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Space)
-            prev_dot = false
-        } else if b == '#' {
-            emit(mut out, i, n, syntax.Tone.Comment)
-            return
-        } else if b == '"' || b == '\'' {
-            let end = scan_quoted(line, i, b)
-            emit(mut out, i, end, syntax.Tone.StringLit)
-            i = end
-            prev_dot = false
-        } else if b == ':' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
-            let end = scan_ident(line, i + 1)
-            emit(mut out, i, end, syntax.Tone.Constant)
-            i = end
-            prev_dot = false
-        } else if (b == '@' || b == '$') && i + 1 < n && (is_ident_start(line.byte(i + 1)) || line.byte(i + 1) == '@') {
-            let s0 = i
-            i += 1
-            if i < n && line.byte(i) == '@' { i += 1 }
-            i = scan_ident(line, i)
-            emit(mut out, s0, i, syntax.Tone.Property)
-            prev_dot = false
-        } else if is_digit(b) {
-            let end = scan_number(line, i)
-            emit(mut out, i, end, syntax.Tone.Number)
-            i = end
-            prev_dot = false
-        } else if is_ident_start(b) {
-            let end = scan_ident(line, i)
-            if end < n && (line.byte(end) == '?' || line.byte(end) == '!') { end += 1 }
-            let w = line[i..end]
-            let tone: syntax.Tone = {
-                if is_ruby_keyword(w) { syntax.Tone.Keyword } else if w == "true" || w == "false" || w == "nil" { syntax.Tone.Constant } else if is_all_caps_ident(line, i, end) { syntax.Tone.Constant } else if is_upper(b) { syntax.Tone.Type } else if end < n && line.byte(end) == '(' { syntax.Tone.Function } else if prev_dot { syntax.Tone.Property } else { syntax.Tone.Plain }
-            }
-            emit(mut out, i, end, tone)
-            i = end
-            prev_dot = false
-        } else if is_op(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Operator)
-            i += 1
-            prev_dot = false
-        } else if is_punct(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Punctuation)
-            prev_dot = b == '.'
-            i += 1
-        } else {
-            let nxt = advance_char(line, i)
-            emit(mut out, i, nxt, syntax.Tone.Plain)
-            i = nxt
-            prev_dot = false
-        }
-    }
-}
-
-priv fn is_lua_keyword(w: str) -> bool {
-    w == "and" || w == "break" || w == "do" || w == "else" || w == "elseif" || w == "end" || w == "for" || w == "function" || w == "goto" || w == "if" || w == "in" || w == "local" || w == "not" || w == "or" || w == "repeat" || w == "return" || w == "then" || w == "until" || w == "while"
-}
-
-priv fn lex_lua(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
-    let n = line.len()
-    let i: u64 = 0
-    let prev_dot = false
-    if state.mode == .LuaComment {
-        match find_pair(line, 0, ']', ']') {
-            .Some(at) => {
-                emit(mut out, 0, at + 2, syntax.Tone.Comment)
-                state.mode = .Normal
-                i = at + 2
-            }
-            .None => {
-                emit(mut out, 0, n, syntax.Tone.Comment)
-                return
-            }
-        }
-    }
-    while i < n {
-        let b = line.byte(i)
-        if is_ws(b) {
-            let s0 = i
-            while i < n && is_ws(line.byte(i)) {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Space)
-            prev_dot = false
-        } else if b == '-' && i + 1 < n && line.byte(i + 1) == '-' {
-            if i + 3 < n && line.byte(i + 2) == '[' && line.byte(i + 3) == '[' {
-                match find_pair(line, i + 4, ']', ']') {
-                    .Some(at) => {
-                        emit(mut out, i, at + 2, syntax.Tone.Comment)
-                        i = at + 2
-                    }
-                    .None => {
-                        emit(mut out, i, n, syntax.Tone.Comment)
-                        state.mode = .LuaComment
-                        return
-                    }
-                }
-            } else {
-                emit(mut out, i, n, syntax.Tone.Comment)
-                return
-            }
-        } else if b == '"' || b == '\'' {
-            let end = scan_quoted(line, i, b)
-            emit(mut out, i, end, syntax.Tone.StringLit)
-            i = end
-            prev_dot = false
-        } else if is_digit(b) {
-            let end = scan_number(line, i)
-            emit(mut out, i, end, syntax.Tone.Number)
-            i = end
-            prev_dot = false
-        } else if is_ident_start(b) {
-            let end = scan_ident(line, i)
-            let w = line[i..end]
-            let tone: syntax.Tone = {
-                if is_lua_keyword(w) { syntax.Tone.Keyword } else if w == "true" || w == "false" || w == "nil" { syntax.Tone.Constant } else if end < n && line.byte(end) == '(' { syntax.Tone.Function } else if prev_dot { syntax.Tone.Property } else { syntax.Tone.Plain }
-            }
-            emit(mut out, i, end, tone)
-            i = end
-            prev_dot = false
-        } else if is_op(b) || b == '#' {
-            emit(mut out, i, i + 1, syntax.Tone.Operator)
-            i += 1
-            prev_dot = false
-        } else if is_punct(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Punctuation)
-            prev_dot = b == '.' || b == ':'
-            i += 1
-        } else {
-            let nxt = advance_char(line, i)
-            emit(mut out, i, nxt, syntax.Tone.Plain)
-            i = nxt
-            prev_dot = false
-        }
-    }
-}
-
-priv fn is_haskell_keyword(w: str) -> bool {
-    w == "case" || w == "class" || w == "data" || w == "default" || w == "deriving" || w == "do" || w == "else" || w == "forall" || w == "foreign" || w == "hiding" || w == "if" || w == "import" || w == "in" || w == "infix" || w == "infixl" || w == "infixr" || w == "instance" || w == "let" || w == "module" || w == "newtype" || w == "of" || w == "qualified" || w == "then" || w == "type" || w == "where" || w == "as" || w == "family" || w == "pattern"
-}
-
-priv fn scan_haskell_nested_comment(line: str, from: u64, mut state: LexState, mut out: Vec<syntax.Span>) -> u64 {
+priv fn scan_haskell_comment(line: str, from: u64, mut state: LexState, mut out: Vec<syntax.Span>) -> u64 {
     let n = line.len()
     let i = from
     while i < n {
@@ -952,199 +411,233 @@ priv fn scan_haskell_nested_comment(line: str, from: u64, mut state: LexState, m
             i += 2
         } else if i + 1 < n && line.byte(i) == '-' && line.byte(i + 1) == '}' {
             i += 2
-            if state.depth > 1 {
-                state.depth -= 1
-            } else {
+            if state.depth > 1 { state.depth -= 1 } else {
                 state.depth = 0
                 state.mode = .Normal
                 emit(mut out, from, i, syntax.Tone.Comment)
                 return i
             }
-        } else {
-            i = advance_char(line, i)
-        }
+        } else { i = advance_char(line, i) }
     }
     emit(mut out, from, n, syntax.Tone.Comment)
     n
 }
 
-priv fn lex_haskell(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
+priv fn scan_tail(s: str, i: u64, mut out: Vec<syntax.Span>) -> u64 {
+    let b = s.byte(i)
+    if is_op(b) || is_punct(b) {
+        emit(mut out, i, i + 1, if is_op(b) { syntax.Tone.Operator } else { syntax.Tone.Punctuation })
+        i + 1
+    } else {
+        let nxt = advance_char(s, i)
+        emit(mut out, i, nxt, syntax.Tone.Plain)
+        nxt
+    }
+}
+
+priv struct CodeCfg {
+    priv keywords: str
+    priv prim_types: str = ""
+    priv consts: str = "true false null nil nullptr undefined iota"
+    priv c_types: bool = true
+    priv line_cmt: u8 = 1
+    priv block_cmt: u8 = 1
+    priv triple_dq: bool = false
+    priv interp_str: bool = false
+    priv hash_preproc: bool = false
+    priv at_attr: bool = false
+    priv upper_type: bool = true
+    priv all_caps: bool = true
+    priv call_fn: bool = true
+    priv dot_prop: bool = true
+}
+
+priv fn code_cfg(lang: LangId) -> CodeCfg {
+    match lang {
+        .BloodMl => {
+            CodeCfg { keywords: "module import as pub priv def record data newtype type trait impl for service shareable default layer provides bundle deriving given forall allows linear needs fails requires ensures case of if then else let mut move loop in while break continue return try catch rethrow fail provide defer errdefer where and or not is do test assert quote all race race_ok scope fork with_timeout from nothing extern const", prim_types: "u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool str char usize isize Self", consts: "true false", c_types: false, line_cmt: 2, block_cmt: 0, triple_dq: true, interp_str: true, at_attr: true }
+        }
+        .Cpp => {
+            CodeCfg { keywords: "auto break case catch class const constexpr consteval continue default delete do else enum explicit export extern final for friend goto if inline mutable namespace new noexcept operator override private protected public return sizeof static static_assert struct switch template this throw try typedef typename union using virtual volatile while co_await co_return co_yield concept requires", prim_types: "unsigned signed size_t ssize_t uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t wchar_t char8_t char16_t char32_t", hash_preproc: true }
+        }
+        .Go => {
+            CodeCfg { keywords: "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var", prim_types: "int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 uintptr float32 float64 complex64 complex128 rune error any" }
+        }
+        .Zig => {
+            CodeCfg { keywords: "addrspace align allowzero and anyframe anytype asm async await break callconv catch comptime const continue defer else enum errdefer error export extern fn for if inline linksection noalias noinline nosuspend opaque or orelse packed pub resume return struct suspend switch test threadlocal try union unreachable var volatile while", prim_types: "u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f16 f32 f64 f128 noreturn type anyerror anyopaque c_int c_uint c_char", at_attr: true }
+        }
+        .Java => {
+            CodeCfg { keywords: "abstract assert break case catch class continue default do else enum extends final finally for if implements import instanceof interface native new package private protected public record return sealed static super switch synchronized this throw throws transient try var volatile while yield", triple_dq: true, at_attr: true }
+        }
+        .Kotlin => {
+            CodeCfg { keywords: "abstract as break by catch class companion const constructor continue data do else enum finally for fun if import in init inline interface internal is lateinit object open operator out override package private protected public return sealed super suspend this throw try typealias val var when where while", triple_dq: true, at_attr: true }
+        }
+        .Swift => {
+            CodeCfg { keywords: "actor as associatedtype async await break case catch class continue default defer deinit do else enum extension fallthrough fileprivate for func guard if import in init inout internal is let mutating open operator override private protocol public repeat rethrows return self Self some static struct subscript super switch throw throws try typealias var where while", triple_dq: true, at_attr: true }
+        }
+        .CSharp => {
+            CodeCfg { keywords: "abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern finally fixed for foreach goto if implicit in interface internal is lock namespace new operator out override params partial private protected public readonly record ref required return sealed sizeof static struct switch this throw try typeof unchecked unsafe using var virtual volatile while yield", prim_types: "sbyte ushort uint ulong decimal object dynamic nint nuint", triple_dq: true, hash_preproc: true }
+        }
+        .Proto => {
+            CodeCfg { keywords: "syntax edition package import public weak option message enum service rpc returns stream repeated optional required oneof map reserved extensions extend to max", prim_types: "int32 int64 uint32 uint64 sint32 sint64 fixed32 fixed64 sfixed32 sfixed64" }
+        }
+        .Ruby => {
+            CodeCfg { keywords: "BEGIN END alias and begin break case class def defined? do else elsif end ensure for if in module next not or redo rescue retry return self super then undef unless until when while yield require require_relative include extend attr_reader attr_writer attr_accessor private protected public raise", consts: "true false nil", c_types: false, line_cmt: 3, block_cmt: 0 }
+        }
+        .Lua => {
+            CodeCfg { keywords: "and break do else elseif end for function goto if in local not or repeat return then until while", consts: "true false nil", c_types: false, line_cmt: 2, block_cmt: 3, upper_type: false, all_caps: false }
+        }
+        .Haskell => {
+            CodeCfg { keywords: "case class data default deriving do else forall foreign hiding if import in infix infixl infixr instance let module newtype of qualified then type where as family pattern", consts: "True False", c_types: false, line_cmt: 2, block_cmt: 2, all_caps: false, call_fn: false, dot_prop: false }
+        }
+        _ => {
+            CodeCfg { keywords: "let in with rec inherit if then else assert or import", consts: "true false null", c_types: false, line_cmt: 3, block_cmt: 1, interp_str: true, upper_type: false, all_caps: false, call_fn: false, dot_prop: false }
+        }
+    }
+}
+
+priv fn lex_code(lang: LangId, mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
+    let cfg = code_cfg(lang)
     let n = line.len()
     let i: u64 = 0
-    if state.mode == .HaskellComment {
-        i = scan_haskell_nested_comment(line, 0, mut state, mut out)
-        if i >= n { return }
+    let prev_dot = false
+    let allow_variant = true
+    match state.mode {
+        .BlockComment => { i = scan_block(line, 0, "*/", syntax.Tone.Comment, .BlockComment, false, false, mut state, mut out) }
+        .HaskellComment => { i = scan_haskell_comment(line, 0, mut state, mut out) }
+        .LuaComment => { i = scan_block(line, 0, "]]", syntax.Tone.Comment, .LuaComment, false, false, mut state, mut out) }
+        .TripleDouble => {
+            i = scan_block(line, 0, "\"\"\"", syntax.Tone.StringLit, .TripleDouble, cfg.interp_str, true, mut state, mut out)
+            allow_variant = false
+        }
+        .TripleSingle => { i = scan_block(line, 0, "''", syntax.Tone.StringLit, .TripleSingle, true, false, mut state, mut out) }
+        .BacktickStr => { i = scan_block(line, 0, "`", syntax.Tone.StringLit, .BacktickStr, false, false, mut state, mut out) }
+        _ => (),
     }
     while i < n {
         let b = line.byte(i)
+        let was_dot = prev_dot
+        let can_var = allow_variant
+        prev_dot = false
+        allow_variant = false
         if is_ws(b) {
-            let s0 = i
-            while i < n && is_ws(line.byte(i)) {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Space)
-        } else if (b == '{' && i + 1 < n && line.byte(i + 1) == '-') {
+            i = skip_ws(line, i, mut out)
+            allow_variant = true
+        } else if cfg.block_cmt == 1 && b == '/' && i + 1 < n && line.byte(i + 1) == '*' {
+            emit(mut out, i, i + 2, syntax.Tone.Comment)
+            i = scan_block(line, i + 2, "*/", syntax.Tone.Comment, .BlockComment, false, false, mut state, mut out)
+        } else if (cfg.block_cmt == 2 && b == '{' && i + 1 < n && line.byte(i + 1) == '-') {
             emit(mut out, i, i + 2, syntax.Tone.Comment)
             state.mode = .HaskellComment
             state.depth = 1
-            i = scan_haskell_nested_comment(line, i + 2, mut state, mut out)
-        } else if b == '-' && i + 1 < n && line.byte(i + 1) == '-' {
+            i = scan_haskell_comment(line, i + 2, mut state, mut out)
+        } else if cfg.block_cmt == 3 && b == '-' && i + 3 < n && std.bytes.eq(line[i..(i + 4)], "--[[") {
+            emit(mut out, i, i + 4, syntax.Tone.Comment)
+            i = scan_block(line, i + 4, "]]", syntax.Tone.Comment, .LuaComment, false, false, mut state, mut out)
+        } else if cfg.line_cmt == 1 && b == '/' && i + 1 < n && line.byte(i + 1) == '/' || cfg.line_cmt == 2 && b == '-' && i + 1 < n && line.byte(i + 1) == '-' || cfg.line_cmt == 3 && b == '#' {
             emit(mut out, i, n, syntax.Tone.Comment)
             return
-        } else if b == '"' {
-            let end = scan_quoted(line, i, '"')
+        } else if lang == .Zig && b == '\\' && i + 1 < n && line.byte(i + 1) == '\\' {
+            emit(mut out, i, n, syntax.Tone.StringLit)
+            return
+        } else if cfg.triple_dq && b == '"' && i + 2 < n && line.byte(i + 1) == '"' && line.byte(i + 2) == '"' {
+            emit(mut out, i, i + 3, syntax.Tone.StringLit)
+            i = scan_block(line, i + 3, "\"\"\"", syntax.Tone.StringLit, .TripleDouble, cfg.interp_str, true, mut state, mut out)
+        } else if lang == .Nix && b == '\'' && i + 1 < n && line.byte(i + 1) == '\'' {
+            emit(mut out, i, i + 2, syntax.Tone.StringLit)
+            i = scan_block(line, i + 2, "''", syntax.Tone.StringLit, .TripleSingle, true, false, mut state, mut out)
+        } else if lang == .BloodMl && (b == 'r' || b == 'b') && i + 1 < n && line.byte(i + 1) == '"' {
+            let end = if b == 'r' {
+                let close = std.bytes.find_byte(line, i + 2, n, '"')
+                if close < n { close + 1 } else { n }
+            } else { scan_quoted(line, i + 1, '"') }
             emit(mut out, i, end, syntax.Tone.StringLit)
             i = end
-        } else if b == '\'' && i + 2 < n && (line.byte(i + 1) == '\\' || line.byte(i + 2) == '\'') {
+        } else if lang == .Go && b == '`' {
+            emit(mut out, i, i + 1, syntax.Tone.StringLit)
+            i = scan_block(line, i + 1, "`", syntax.Tone.StringLit, .BacktickStr, false, false, mut state, mut out)
+        } else if b == '"' {
+            let end = scan_quoted(line, i, '"')
+            if cfg.interp_str { emit_interp_body(line, i, end, mut out) } else { emit(mut out, i, end, syntax.Tone.StringLit) }
+            i = end
+        } else if b == '\'' && lang != .Nix && (lang != .Haskell || i + 2 < n && (line.byte(i + 1) == '\\' || line.byte(i + 2) == '\'')) {
             let end = scan_quoted(line, i, '\'')
             emit(mut out, i, end, syntax.Tone.StringLit)
             i = end
-        } else if is_digit(b) {
-            let end = scan_number(line, i)
-            emit(mut out, i, end, syntax.Tone.Number)
+        } else if cfg.hash_preproc && b == '#' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
+            let end = scan_word(line, i + 1, false, false)
+            emit(mut out, i, end, syntax.Tone.Info)
             i = end
-        } else if is_ident_start(b) {
-            let end = scan_ident(line, i)
-            while end < n && line.byte(end) == '\'' {
-                end += 1
-            }
-            let w = line[i..end]
-            let tone: syntax.Tone = {
-                if is_haskell_keyword(w) { syntax.Tone.Keyword } else if w == "True" || w == "False" { syntax.Tone.Constant } else if is_upper(b) { syntax.Tone.Type } else { syntax.Tone.Plain }
+        } else if cfg.at_attr && b == '@' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
+            let end = scan_word(line, i + 1, false, false)
+            let tone = {
+                if lang == .BloodMl && (is_upper(line.byte(i + 1)) || in_words(line, i + 1, end, cfg.prim_types, false)) {
+                    syntax.Tone.Type
+                } else { syntax.Tone.Info }
             }
             emit(mut out, i, end, tone)
             i = end
-        } else if is_op(b) || b == '$' || b == '@' {
-            emit(mut out, i, i + 1, syntax.Tone.Operator)
-            i += 1
-        } else if is_punct(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Punctuation)
-            i += 1
-        } else {
-            let nxt = advance_char(line, i)
-            emit(mut out, i, nxt, syntax.Tone.Plain)
-            i = nxt
-        }
-    }
-}
-
-priv fn is_nix_keyword(w: str) -> bool {
-    w == "let" || w == "in" || w == "with" || w == "rec" || w == "inherit" || w == "if" || w == "then" || w == "else" || w == "assert" || w == "or" || w == "import"
-}
-
-priv fn lex_nix(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
-    let n = line.len()
-    let i: u64 = 0
-    if state.mode == .BlockComment {
-        i = scan_c_block_comment(line, 0, mut state, mut out)
-        if i >= n { return }
-    } else if state.mode == .TripleSingle {
-        match find_pair(line, 0, '\'', '\'') {
-            .Some(at) => {
-                emit_interpolated_string_body(line, 0, at, mut out)
-                emit(mut out, at, at + 2, syntax.Tone.StringLit)
-                state.mode = .Normal
-                i = at + 2
-            }
-            .None => {
-                emit_interpolated_string_body(line, 0, n, mut out)
-                return
-            }
-        }
-    }
-    while i < n {
-        let b = line.byte(i)
-        if is_ws(b) {
-            let s0 = i
-            while i < n && is_ws(line.byte(i)) {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Space)
-        } else if b == '#' {
-            emit(mut out, i, n, syntax.Tone.Comment)
-            return
-        } else if b == '/' && i + 1 < n && line.byte(i + 1) == '*' {
-            state.mode = .BlockComment
-            i = scan_c_block_comment(line, i, mut state, mut out)
-        } else if b == '\'' && i + 1 < n && line.byte(i + 1) == '\'' {
-            emit(mut out, i, i + 2, syntax.Tone.StringLit)
-            match find_pair(line, i + 2, '\'', '\'') {
-                .Some(at) => {
-                    emit_interpolated_string_body(line, i + 2, at, mut out)
-                    emit(mut out, at, at + 2, syntax.Tone.StringLit)
-                    i = at + 2
-                }
-                .None => {
-                    emit_interpolated_string_body(line, i + 2, n, mut out)
-                    state.mode = .TripleSingle
-                    return
-                }
-            }
-        } else if b == '"' {
-            let end = scan_quoted(line, i, '"')
-            emit_interpolated_string_body(line, i, end, mut out)
+        } else if lang == .BloodMl && b == '.' && can_var && i + 1 < n && is_upper(line.byte(i + 1)) {
+            let end = scan_word(line, i + 1, false, false)
+            emit(mut out, i, end, syntax.Tone.Constant)
+            i = end
+        } else if lang == .Ruby && b == ':' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
+            let end = scan_word(line, i + 1, false, false)
+            emit(mut out, i, end, syntax.Tone.Constant)
+            i = end
+        } else if lang == .Ruby && (b == '@' || b == '$') && i + 1 < n && (is_ident_start(line.byte(i + 1)) || line.byte(i + 1) == '@') {
+            let p = if line.byte(i + 1) == '@' { i + 2 } else { i + 1 }
+            let end = scan_word(line, p, false, false)
+            emit(mut out, i, end, syntax.Tone.Property)
             i = end
         } else if is_digit(b) {
             let end = scan_number(line, i)
             emit(mut out, i, end, syntax.Tone.Number)
             i = end
         } else if is_ident_start(b) {
-            let end = i
-            while end < n && (is_ident_cont(line.byte(end)) || line.byte(end) == '-') {
-                end += 1
+            let end = scan_word(line, i, lang == .Nix, false)
+            if lang == .Ruby && end < n && (line.byte(end) == '?' || line.byte(end) == '!') { end += 1 } else if lang == .Haskell {
+                while end < n && line.byte(end) == '\'' {
+                    end += 1
+                }
             }
-            let w = line[i..end]
+            let is_c_prim = cfg.c_types && in_words(line, i, end, "void bool char short int long float double byte string bytes", false)
             let tone: syntax.Tone = {
-                if is_nix_keyword(w) { syntax.Tone.Keyword } else if w == "true" || w == "false" || w == "null" { syntax.Tone.Constant } else if next_non_ws_is(line, end, '=') { syntax.Tone.Property } else { syntax.Tone.Plain }
+                if in_words(line, i, end, cfg.keywords, false) { syntax.Tone.Keyword } else if in_words(line, i, end, cfg.consts, false) { syntax.Tone.Constant } else if is_c_prim || in_words(line, i, end, cfg.prim_types, false) { syntax.Tone.Type } else if cfg.all_caps && is_all_caps_ident(line, i, end) { syntax.Tone.Constant } else if cfg.upper_type && is_upper(b) { syntax.Tone.Type } else if cfg.call_fn && end < n && line.byte(end) == '(' { syntax.Tone.Function } else if cfg.dot_prop && was_dot { syntax.Tone.Property } else if lang == .Nix && next_non_ws_is(line, end, '=') { syntax.Tone.Property } else { syntax.Tone.Plain }
             }
             emit(mut out, i, end, tone)
             i = end
-        } else if is_op(b) {
+        } else if is_op(b) || lang == .Lua && b == '#' || lang == .Haskell && (b == '$' || b == '@') {
             emit(mut out, i, i + 1, syntax.Tone.Operator)
             i += 1
+            allow_variant = true
         } else if is_punct(b) {
             emit(mut out, i, i + 1, syntax.Tone.Punctuation)
+            prev_dot = b == '.' || lang == .Lua && b == ':'
+            allow_variant = b == '(' || b == '[' || b == '{' || b == ',' || b == ':'
             i += 1
-        } else {
-            let nxt = advance_char(line, i)
-            emit(mut out, i, nxt, syntax.Tone.Plain)
-            i = nxt
-        }
+        } else { i = scan_tail(line, i, mut out) }
     }
-}
-
-priv fn is_dockerfile_inst(s: str, lo: u64, hi: u64) -> bool {
-    ieq(s, lo, hi, "FROM") || ieq(s, lo, hi, "RUN") || ieq(s, lo, hi, "CMD") || ieq(s, lo, hi, "LABEL") || ieq(s, lo, hi, "EXPOSE") || ieq(s, lo, hi, "ENV") || ieq(s, lo, hi, "ADD") || ieq(s, lo, hi, "COPY") || ieq(s, lo, hi, "ENTRYPOINT") || ieq(s, lo, hi, "VOLUME") || ieq(s, lo, hi, "USER") || ieq(s, lo, hi, "WORKDIR") || ieq(s, lo, hi, "ARG") || ieq(s, lo, hi, "ONBUILD") || ieq(s, lo, hi, "STOPSIGNAL") || ieq(s, lo, hi, "HEALTHCHECK") || ieq(s, lo, hi, "SHELL") || ieq(s, lo, hi, "MAINTAINER")
 }
 
 priv fn lex_dockerfile(line: str, mut out: Vec<syntax.Span>) {
     let n = line.len()
-    let i: u64 = 0
-    while i < n && is_ws(line.byte(i)) {
-        i += 1
-    }
-    if i > 0 { emit(mut out, 0, i, syntax.Tone.Space) }
+    let i = skip_ws(line, 0, mut out)
     if i >= n { return }
     if line.byte(i) == '#' {
         emit(mut out, i, n, syntax.Tone.Comment)
         return
     }
     if is_ident_start(line.byte(i)) {
-        let end = scan_ident(line, i)
-        if is_dockerfile_inst(line, i, end) {
+        let end = scan_word(line, i, false, false)
+        if in_words(line, i, end, "FROM RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD STOPSIGNAL HEALTHCHECK SHELL MAINTAINER", true) {
             emit(mut out, i, end, syntax.Tone.Keyword)
             i = end
         }
     }
     while i < n {
         let b = line.byte(i)
-        if is_ws(b) {
-            let s0 = i
-            while i < n && is_ws(line.byte(i)) {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Space)
-        } else if b == '#' {
+        if is_ws(b) { i = skip_ws(line, i, mut out) } else if b == '#' {
             emit(mut out, i, n, syntax.Tone.Comment)
             return
         } else if b == '"' || b == '\'' {
@@ -1152,58 +645,33 @@ priv fn lex_dockerfile(line: str, mut out: Vec<syntax.Span>) {
             emit(mut out, i, end, syntax.Tone.StringLit)
             i = end
         } else if b == '$' {
-            let s0 = i
-            i += 1
-            if (i < n && line.byte(i) == '{') {
-                let close = std.bytes.find_byte(line, i + 1, n, '}')
-                i = if close < n { close + 1 } else { n }
-            } else {
-                i = scan_ident(line, i)
-            }
-            emit(mut out, s0, i, syntax.Tone.Variable)
+            let end = if (i + 1 < n && line.byte(i + 1) == '{') {
+                let close = std.bytes.find_byte(line, i + 2, n, '}')
+                if close < n { close + 1 } else { n }
+            } else { scan_word(line, i + 1, false, false) }
+            emit(mut out, i, end, syntax.Tone.Variable)
+            i = end
         } else if b == '-' && i + 1 < n && line.byte(i + 1) == '-' {
-            let s0 = i
-            i += 2
-            while i < n && (is_ident_cont(line.byte(i)) || line.byte(i) == '-') {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Property)
+            let end = scan_word(line, i + 2, true, false)
+            emit(mut out, i, end, syntax.Tone.Property)
+            i = end
         } else if is_ident_start(b) {
-            let end = scan_ident(line, i)
-            let tone = if ieq(line, i, end, "AS") { syntax.Tone.Keyword } else { syntax.Tone.Plain }
-            emit(mut out, i, end, tone)
+            let end = scan_word(line, i, false, false)
+            emit(mut out, i, end, if std.bytes.eq_ignore_ascii_case(line, i, end, "AS") { syntax.Tone.Keyword } else { syntax.Tone.Plain })
             i = end
         } else if is_digit(b) {
             let end = scan_number(line, i)
             emit(mut out, i, end, syntax.Tone.Number)
             i = end
-        } else if is_op(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Operator)
-            i += 1
-        } else if is_punct(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Punctuation)
-            i += 1
-        } else {
-            let nxt = advance_char(line, i)
-            emit(mut out, i, nxt, syntax.Tone.Plain)
-            i = nxt
-        }
+        } else { i = scan_tail(line, i, mut out) }
     }
-}
-
-priv fn is_makefile_dir(w: str) -> bool {
-    w == "include" || w == "-include" || w == "ifeq" || w == "ifneq" || w == "ifdef" || w == "ifndef" || w == "else" || w == "endif" || w == "export" || w == "unexport" || w == "override" || w == "define" || w == "endef" || w == "vpath"
 }
 
 priv fn lex_makefile(line: str, mut out: Vec<syntax.Span>) {
     let n = line.len()
-    let i: u64 = 0
     if n == 0 { return }
     let starts_at_zero = !is_ws(line.byte(0))
-    while i < n && is_ws(line.byte(i)) {
-        i += 1
-    }
-    if i > 0 { emit(mut out, 0, i, syntax.Tone.Space) }
+    let i = skip_ws(line, 0, mut out)
     if i >= n { return }
     if line.byte(i) == '#' {
         emit(mut out, i, n, syntax.Tone.Comment)
@@ -1218,16 +686,15 @@ priv fn lex_makefile(line: str, mut out: Vec<syntax.Span>) {
             i = colon + 1
         } else if eq < n && eq > 0 {
             let name_end = eq
-            if name_end > 0 && (line.byte(name_end - 1) == ':' || line.byte(name_end - 1) == '?' || line.byte(name_end - 1) == '+') {
-                name_end -= 1
-            }
+            let prev = line.byte(name_end - 1)
+            if prev == ':' || prev == '?' || prev == '+' { name_end -= 1 }
             let trim_end = name_end
             while trim_end > 0 && is_ws(line.byte(trim_end - 1)) {
                 trim_end -= 1
             }
             if trim_end > 0 {
                 emit(mut out, 0, trim_end, syntax.Tone.Property)
-                if trim_end < name_end { emit(mut out, trim_end, name_end, syntax.Tone.Space) }
+                emit(mut out, trim_end, name_end, syntax.Tone.Space)
                 emit(mut out, name_end, eq + 1, syntax.Tone.Operator)
                 i = eq + 1
             }
@@ -1235,90 +702,45 @@ priv fn lex_makefile(line: str, mut out: Vec<syntax.Span>) {
     }
     while i < n {
         let b = line.byte(i)
-        if is_ws(b) {
-            let s0 = i
-            while i < n && is_ws(line.byte(i)) {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Space)
-        } else if b == '#' {
+        if is_ws(b) { i = skip_ws(line, i, mut out) } else if b == '#' {
             emit(mut out, i, n, syntax.Tone.Comment)
             return
         } else if b == '$' && i + 1 < n {
-            let s0 = i
             let nxt = line.byte(i + 1)
-            if (nxt == '(' || nxt == '{') {
-                let closer = if nxt == '(' { ')' } else { '}' }
-                let close = std.bytes.find_byte(line, i + 2, n, closer)
-                i = if close < n { close + 1 } else { n }
-            } else {
-                i += 2
-            }
-            emit(mut out, s0, i, syntax.Tone.Variable)
+            let end = if (nxt == '(' || nxt == '{') {
+                let close = std.bytes.find_byte(line, i + 2, n, if nxt == '(' { ')' } else { '}' })
+                if close < n { close + 1 } else { n }
+            } else { i + 2 }
+            emit(mut out, i, end, syntax.Tone.Variable)
+            i = end
         } else if b == '"' || b == '\'' {
             let end = scan_quoted(line, i, b)
             emit(mut out, i, end, syntax.Tone.StringLit)
             i = end
         } else if is_ident_start(b) || b == '.' {
-            let s0 = i
-            i += 1
-            while i < n && (is_ident_cont(line.byte(i)) || line.byte(i) == '-') {
-                i += 1
-            }
-            let w = line[s0..i]
-            let tone = if is_makefile_dir(w) || w == ".PHONY" || w == ".DEFAULT" || w == ".SUFFIXES" { syntax.Tone.Keyword } else { syntax.Tone.Plain }
-            emit(mut out, s0, i, tone)
-        } else if is_op(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Operator)
-            i += 1
-        } else if is_punct(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Punctuation)
-            i += 1
-        } else {
-            let nxt = advance_char(line, i)
-            emit(mut out, i, nxt, syntax.Tone.Plain)
-            i = nxt
-        }
+            let end = scan_word(line, i + 1, true, false)
+            let is_kw = in_words(line, i, end, "include -include ifeq ifneq ifdef ifndef else endif export unexport override define endef vpath .PHONY .DEFAULT .SUFFIXES", false)
+            emit(mut out, i, end, if is_kw { syntax.Tone.Keyword } else { syntax.Tone.Plain })
+            i = end
+        } else { i = scan_tail(line, i, mut out) }
     }
-}
-
-priv fn is_yaml_const(s: str, lo: u64, hi: u64) -> bool {
-    ieq(s, lo, hi, "true") || ieq(s, lo, hi, "false") || ieq(s, lo, hi, "null") || ieq(s, lo, hi, "yes") || ieq(s, lo, hi, "no") || slice_eq(s, lo, hi, "~")
-}
-
-priv fn is_yaml_number(s: str, lo: u64, hi: u64) -> bool {
-    if lo >= hi { return false }
-    let i = lo
-    if s.byte(i) == '-' || s.byte(i) == '+' { i += 1 }
-    if i >= hi || !is_digit(s.byte(i)) { return false }
-    let end = scan_number(s, i)
-    end == hi
 }
 
 priv fn lex_yaml(line: str, mut out: Vec<syntax.Span>) {
     let n = line.len()
-    let i: u64 = 0
-    while i < n && is_ws(line.byte(i)) {
-        i += 1
-    }
-    if i > 0 { emit(mut out, 0, i, syntax.Tone.Space) }
+    let i = skip_ws(line, 0, mut out)
     if i >= n { return }
     if line.byte(i) == '#' {
         emit(mut out, i, n, syntax.Tone.Comment)
         return
     }
-    if n - i == 3 && (slice_eq(line, i, n, "---") || slice_eq(line, i, n, "...")) {
+    if n - i == 3 && (std.bytes.eq(line[i..n], "---") || std.bytes.eq(line[i..n], "...")) {
         emit(mut out, i, n, syntax.Tone.Punctuation)
         return
     }
     if line.byte(i) == '-' && (i + 1 == n || line.byte(i + 1) == ' ') {
         emit(mut out, i, i + 1, syntax.Tone.Punctuation)
-        i += 1
-        let ws0 = i
-        while i < n && is_ws(line.byte(i)) {
-            i += 1
-        }
-        if i > ws0 { emit(mut out, ws0, i, syntax.Tone.Space) }
+        i = skip_ws(line, i + 1, mut out)
     }
     if i < n && line.byte(i) != '"' && line.byte(i) != '\'' && line.byte(i) != '#' {
         let c = std.bytes.find_byte(line, i, n, ':')
@@ -1330,13 +752,7 @@ priv fn lex_yaml(line: str, mut out: Vec<syntax.Span>) {
     }
     while i < n {
         let b = line.byte(i)
-        if is_ws(b) {
-            let s0 = i
-            while i < n && is_ws(line.byte(i)) {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Space)
-        } else if b == '#' {
+        if is_ws(b) { i = skip_ws(line, i, mut out) } else if b == '#' {
             emit(mut out, i, n, syntax.Tone.Comment)
             return
         } else if b == '"' || b == '\'' {
@@ -1344,7 +760,7 @@ priv fn lex_yaml(line: str, mut out: Vec<syntax.Span>) {
             emit(mut out, i, end, syntax.Tone.StringLit)
             i = end
         } else if (b == '&' || b == '*') && i + 1 < n && is_ident_start(line.byte(i + 1)) {
-            let end = scan_ident(line, i + 1)
+            let end = scan_word(line, i + 1, false, false)
             emit(mut out, i, end, syntax.Tone.Constant)
             i = end
         } else if b == '!' && i + 1 < n {
@@ -1362,8 +778,9 @@ priv fn lex_yaml(line: str, mut out: Vec<syntax.Span>) {
             while i < n && !is_ws(line.byte(i)) && line.byte(i) != ',' && line.byte(i) != ']' && line.byte(i) != '}' && line.byte(i) != '#' {
                 i = advance_char(line, i)
             }
+            let num0 = if s0 < i && (line.byte(s0) == '-' || line.byte(s0) == '+') { s0 + 1 } else { s0 }
             let tone: syntax.Tone = {
-                if is_yaml_const(line, s0, i) { syntax.Tone.Constant } else if is_yaml_number(line, s0, i) { syntax.Tone.Number } else { syntax.Tone.StringLit }
+                if in_words(line, s0, i, "true false null yes no ~", true) { syntax.Tone.Constant } else if num0 < i && is_digit(line.byte(num0)) && scan_number(line, num0) == i { syntax.Tone.Number } else { syntax.Tone.StringLit }
             }
             emit(mut out, s0, i, tone)
         }
@@ -1373,49 +790,26 @@ priv fn lex_yaml(line: str, mut out: Vec<syntax.Span>) {
 priv fn lex_toml(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
     let n = line.len()
     let i: u64 = 0
-    if state.mode == .TripleDouble {
-        match find_triple(line, 0, '"') {
-            .Some(at) => {
-                emit(mut out, 0, at + 3, syntax.Tone.StringLit)
-                state.mode = .Normal
-                i = at + 3
-            }
-            .None => {
-                emit(mut out, 0, n, syntax.Tone.StringLit)
-                return
-            }
-        }
-    } else if state.mode == .TripleSingle {
-        match find_triple(line, 0, '\'') {
-            .Some(at) => {
-                emit(mut out, 0, at + 3, syntax.Tone.StringLit)
-                state.mode = .Normal
-                i = at + 3
-            }
-            .None => {
-                emit(mut out, 0, n, syntax.Tone.StringLit)
-                return
-            }
-        }
+    if state.mode == .TripleDouble || state.mode == .TripleSingle {
+        let cur_mode = state.mode
+        let delim = if cur_mode == .TripleDouble { "\"\"\"" } else { "'''" }
+        i = scan_block(line, 0, delim, syntax.Tone.StringLit, cur_mode, false, true, mut state, mut out)
     }
-    let lead_ws0 = i
-    while i < n && is_ws(line.byte(i)) {
-        i += 1
-    }
-    if i > lead_ws0 { emit(mut out, lead_ws0, i, syntax.Tone.Space) }
+    let lead0 = i
+    i = skip_ws(line, i, mut out)
     if i >= n { return }
     if line.byte(i) == '#' {
         emit(mut out, i, n, syntax.Tone.Comment)
         return
     }
-    if lead_ws0 == 0 && line.byte(i) == '[' {
+    if lead0 == 0 && line.byte(i) == '[' {
         let close = std.bytes.find_byte(line, i, n, ']')
         if close < n {
             let end = if close + 1 < n && line.byte(close + 1) == ']' { close + 2 } else { close + 1 }
             emit(mut out, i, end, syntax.Tone.Type)
             i = end
         }
-    } else if lead_ws0 == 0 {
+    } else if lead0 == 0 {
         let eq = std.bytes.find_byte(line, i, n, '=')
         if eq > i && eq < n {
             let k_end = eq
@@ -1423,46 +817,21 @@ priv fn lex_toml(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
                 k_end -= 1
             }
             emit(mut out, i, k_end, syntax.Tone.Property)
-            if k_end < eq { emit(mut out, k_end, eq, syntax.Tone.Space) }
+            emit(mut out, k_end, eq, syntax.Tone.Space)
             emit(mut out, eq, eq + 1, syntax.Tone.Operator)
             i = eq + 1
         }
     }
     while i < n {
         let b = line.byte(i)
-        if is_ws(b) {
-            let s0 = i
-            while i < n && is_ws(line.byte(i)) {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Space)
-        } else if b == '#' {
+        if is_ws(b) { i = skip_ws(line, i, mut out) } else if b == '#' {
             emit(mut out, i, n, syntax.Tone.Comment)
             return
-        } else if b == '"' && i + 2 < n && line.byte(i + 1) == '"' && line.byte(i + 2) == '"' {
-            match find_triple(line, i + 3, '"') {
-                .Some(at) => {
-                    emit(mut out, i, at + 3, syntax.Tone.StringLit)
-                    i = at + 3
-                }
-                .None => {
-                    emit(mut out, i, n, syntax.Tone.StringLit)
-                    state.mode = .TripleDouble
-                    return
-                }
-            }
-        } else if b == '\'' && i + 2 < n && line.byte(i + 1) == '\'' && line.byte(i + 2) == '\'' {
-            match find_triple(line, i + 3, '\'') {
-                .Some(at) => {
-                    emit(mut out, i, at + 3, syntax.Tone.StringLit)
-                    i = at + 3
-                }
-                .None => {
-                    emit(mut out, i, n, syntax.Tone.StringLit)
-                    state.mode = .TripleSingle
-                    return
-                }
-            }
+        } else if (b == '"' || b == '\'') && i + 2 < n && line.byte(i + 1) == b && line.byte(i + 2) == b {
+            emit(mut out, i, i + 3, syntax.Tone.StringLit)
+            let delim = if b == '"' { "\"\"\"" } else { "'''" }
+            let mode = if b == '"' { BlockMode.TripleDouble } else { BlockMode.TripleSingle }
+            i = scan_block(line, i + 3, delim, syntax.Tone.StringLit, mode, false, true, mut state, mut out)
         } else if b == '"' || b == '\'' {
             let end = scan_quoted(line, i, b)
             emit(mut out, i, end, syntax.Tone.StringLit)
@@ -1476,67 +845,28 @@ priv fn lex_toml(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
             }
             emit(mut out, s0, i, syntax.Tone.Number)
         } else if is_ident_start(b) {
-            let end = scan_ident(line, i)
+            let end = scan_word(line, i, false, false)
             let tone = {
-                if slice_eq(line, i, end, "true") || slice_eq(line, i, end, "false") { syntax.Tone.Constant } else if next_non_ws_is(line, end, '=') { syntax.Tone.Property } else { syntax.Tone.Plain }
+                if in_words(line, i, end, "true false", false) { syntax.Tone.Constant } else if next_non_ws_is(line, end, '=') { syntax.Tone.Property } else { syntax.Tone.Plain }
             }
             emit(mut out, i, end, tone)
             i = end
-        } else if is_op(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Operator)
-            i += 1
-        } else if is_punct(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Punctuation)
-            i += 1
-        } else {
-            let nxt = advance_char(line, i)
-            emit(mut out, i, nxt, syntax.Tone.Plain)
-            i = nxt
-        }
+        } else { i = scan_tail(line, i, mut out) }
     }
-}
-
-priv fn find_html_comment_end(s: str, from: u64) -> Option<u64> {
-    let n = s.len()
-    let i = from
-    while i + 2 < n {
-        if s.byte(i) == '-' && s.byte(i + 1) == '-' && s.byte(i + 2) == '>' { return .Some(i) }
-        i = advance_char(s, i)
-    };
-    .None
 }
 
 priv fn lex_html(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
     let n = line.len()
     let i: u64 = 0
     if state.mode == .HtmlComment {
-        match find_html_comment_end(line, 0) {
-            .Some(at) => {
-                emit(mut out, 0, at + 3, syntax.Tone.Comment)
-                state.mode = .Normal
-                i = at + 3
-            }
-            .None => {
-                emit(mut out, 0, n, syntax.Tone.Comment)
-                return
-            }
-        }
+        i = scan_block(line, 0, "-->", syntax.Tone.Comment, .HtmlComment, false, false, mut state, mut out)
     }
     while i < n {
         let b = line.byte(i)
         if b == '<' {
-            if i + 3 < n && line.byte(i + 1) == '!' && line.byte(i + 2) == '-' && line.byte(i + 3) == '-' {
-                match find_html_comment_end(line, i + 4) {
-                    .Some(at) => {
-                        emit(mut out, i, at + 3, syntax.Tone.Comment)
-                        i = at + 3
-                    }
-                    .None => {
-                        emit(mut out, i, n, syntax.Tone.Comment)
-                        state.mode = .HtmlComment
-                        return
-                    }
-                }
+            if i + 3 < n && std.bytes.eq(line[i..(i + 4)], "<!--") {
+                emit(mut out, i, i + 4, syntax.Tone.Comment)
+                i = scan_block(line, i + 4, "-->", syntax.Tone.Comment, .HtmlComment, false, false, mut state, mut out)
             } else if i + 1 < n && line.byte(i + 1) == '!' {
                 let close = std.bytes.find_byte(line, i + 2, n, '>')
                 let end = if close < n { close + 1 } else { n }
@@ -1547,11 +877,9 @@ priv fn lex_html(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
                 i += 1
                 if i < n && line.byte(i) == '/' { i += 1 }
                 emit(mut out, tag_open, i, syntax.Tone.Punctuation)
-                let name0 = i
-                while i < n && (is_ident_cont(line.byte(i)) || line.byte(i) == '-' || line.byte(i) == ':') {
-                    i += 1
-                }
-                emit(mut out, name0, i, syntax.Tone.Keyword)
+                let name_end = scan_word(line, i, true, true)
+                emit(mut out, i, name_end, syntax.Tone.Keyword)
+                i = name_end
                 while i < n {
                     let tb = line.byte(i)
                     if tb == '>' {
@@ -1562,13 +890,7 @@ priv fn lex_html(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
                         emit(mut out, i, i + 2, syntax.Tone.Punctuation)
                         i += 2
                         break
-                    } else if is_ws(tb) {
-                        let ws0 = i
-                        while i < n && is_ws(line.byte(i)) {
-                            i += 1
-                        }
-                        emit(mut out, ws0, i, syntax.Tone.Space)
-                    } else if tb == '"' || tb == '\'' {
+                    } else if is_ws(tb) { i = skip_ws(line, i, mut out) } else if tb == '"' || tb == '\'' {
                         let end = scan_quoted(line, i, tb)
                         emit(mut out, i, end, syntax.Tone.StringLit)
                         i = end
@@ -1576,12 +898,9 @@ priv fn lex_html(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
                         emit(mut out, i, i + 1, syntax.Tone.Operator)
                         i += 1
                     } else if is_ident_start(tb) || tb == '@' || tb == ':' {
-                        let a0 = i
-                        i += 1
-                        while i < n && (is_ident_cont(line.byte(i)) || line.byte(i) == '-' || line.byte(i) == ':') {
-                            i += 1
-                        }
-                        emit(mut out, a0, i, syntax.Tone.Property)
+                        let end = scan_word(line, i + 1, true, true)
+                        emit(mut out, i, end, syntax.Tone.Property)
+                        i = end
                     } else {
                         let nxt = advance_char(line, i)
                         emit(mut out, i, nxt, syntax.Tone.Plain)
@@ -1610,20 +929,13 @@ priv fn lex_css(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
     let n = line.len()
     let i: u64 = 0
     if state.mode == .BlockComment {
-        i = scan_c_block_comment(line, 0, mut state, mut out)
-        if i >= n { return }
+        i = scan_block(line, 0, "*/", syntax.Tone.Comment, .BlockComment, false, false, mut state, mut out)
     }
     while i < n {
         let b = line.byte(i)
-        if is_ws(b) {
-            let s0 = i
-            while i < n && is_ws(line.byte(i)) {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Space)
-        } else if b == '/' && i + 1 < n && line.byte(i + 1) == '*' {
-            state.mode = .BlockComment
-            i = scan_c_block_comment(line, i, mut state, mut out)
+        if is_ws(b) { i = skip_ws(line, i, mut out) } else if b == '/' && i + 1 < n && line.byte(i + 1) == '*' {
+            emit(mut out, i, i + 2, syntax.Tone.Comment)
+            i = scan_block(line, i + 2, "*/", syntax.Tone.Comment, .BlockComment, false, false, mut state, mut out)
         } else if b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
             emit(mut out, i, n, syntax.Tone.Comment)
             return
@@ -1631,89 +943,54 @@ priv fn lex_css(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
             let end = scan_quoted(line, i, b)
             emit(mut out, i, end, syntax.Tone.StringLit)
             i = end
-        } else if b == '@' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
-            let s0 = i
-            i += 1
-            while i < n && (is_ident_cont(line.byte(i)) || line.byte(i) == '-') {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Keyword)
+        } else if (b == '@' || b == '.') && i + 1 < n && is_ident_start(line.byte(i + 1)) {
+            let end = scan_word(line, i + 1, true, false)
+            emit(mut out, i, end, if b == '@' { syntax.Tone.Keyword } else { syntax.Tone.Type })
+            i = end
         } else if b == '#' && i + 1 < n && is_hex(line.byte(i + 1)) {
-            let s0 = i
-            i += 1
-            while i < n && (is_ident_cont(line.byte(i)) || line.byte(i) == '-') {
-                i += 1
-            }
-            let len = i - (s0 + 1)
+            let end = scan_word(line, i + 1, true, false)
+            let len = end - (i + 1)
             let all_hex = true
-            for k in (s0 + 1)..i {
+            for k in (i + 1)..end {
                 if !is_hex(line.byte(k)) { all_hex = false }
             }
             let tone = if all_hex && (len == 3 || len == 4 || len == 6 || len == 8) { syntax.Tone.Constant } else { syntax.Tone.Type }
-            emit(mut out, s0, i, tone)
-        } else if b == '.' && i + 1 < n && is_ident_start(line.byte(i + 1)) {
-            let s0 = i
-            i += 1
-            while i < n && (is_ident_cont(line.byte(i)) || line.byte(i) == '-') {
-                i += 1
-            }
-            emit(mut out, s0, i, syntax.Tone.Type)
+            emit(mut out, i, end, tone)
+            i = end
         } else if is_digit(b) {
-            let s0 = i
-            i = scan_number(line, i)
-            if i < n && line.byte(i) == '%' { i += 1 }
-            emit(mut out, s0, i, syntax.Tone.Number)
+            let end = scan_number(line, i)
+            if end < n && line.byte(end) == '%' { end += 1 }
+            emit(mut out, i, end, syntax.Tone.Number)
+            i = end
         } else if is_ident_start(b) || b == '-' && i + 1 < n && (is_ident_start(line.byte(i + 1)) || line.byte(i + 1) == '-') {
-            let s0 = i
-            i += 1
-            while i < n && (is_ident_cont(line.byte(i)) || line.byte(i) == '-') {
-                i += 1
-            }
+            let end = scan_word(line, i + 1, true, false)
             let tone: syntax.Tone = {
-                if next_non_ws_is(line, i, ':') { syntax.Tone.Property } else if i < n && line.byte(i) == '(' { syntax.Tone.Function } else { syntax.Tone.Plain }
+                if next_non_ws_is(line, end, ':') { syntax.Tone.Property } else if end < n && line.byte(end) == '(' { syntax.Tone.Function } else { syntax.Tone.Plain }
             }
-            emit(mut out, s0, i, tone)
-        } else if is_punct(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Punctuation)
-            i += 1
-        } else if is_op(b) {
-            emit(mut out, i, i + 1, syntax.Tone.Operator)
-            i += 1
-        } else {
-            let nxt = advance_char(line, i)
-            emit(mut out, i, nxt, syntax.Tone.Plain)
-            i = nxt
-        }
+            emit(mut out, i, end, tone)
+            i = end
+        } else { i = scan_tail(line, i, mut out) }
     }
 }
 
 priv fn is_fence_opener(line: str, start: u64) -> Option<u8> {
-    let n = line.len()
-    if start + 3 > n { return .None }
+    if start + 3 > line.len() { return .None }
     let ch = line.byte(start)
     if (ch == '`' || ch == '~') && line.byte(start + 1) == ch && line.byte(start + 2) == ch {
         .Some(ch)
-    } else {
-        .None
-    }
+    } else { .None }
 }
 
 priv fn lex_markdown(mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
     let n = line.len()
-    let i: u64 = 0
-    while i < n && is_ws(line.byte(i)) {
-        i += 1
-    }
-    if i > 0 { emit(mut out, 0, i, syntax.Tone.Space) }
+    let i = skip_ws(line, 0, mut out)
     if i >= n { return }
     if state.mode == .MarkdownFence {
         if is_fence_opener(line, i) == .Some(state.fence_char) {
             emit(mut out, i, n, syntax.Tone.StringLit)
             state.mode = .Normal
             state.fence_char = 0
-        } else {
-            emit(mut out, i, n, syntax.Tone.Info)
-        }
+        } else { emit(mut out, i, n, syntax.Tone.Info) }
         return
     }
     if is_fence_opener(line, i) is .Some(fc) {
@@ -1748,7 +1025,7 @@ priv fn lex_markdown(mut state: LexState, line: str, mut out: Vec<syntax.Span>) 
             emit(mut out, i, end, syntax.Tone.StringLit)
             i = end
         } else if (b == '*' || b == '_') && i + 1 < n && line.byte(i + 1) == b {
-            match find_pair(line, i + 2, b, b) {
+            match (find_lit(line, i + 2, if b == '*' { "**" } else { "__" }, false)) {
                 .Some(at) => {
                     emit(mut out, i, at + 2, syntax.Tone.Constant)
                     i = at + 2
@@ -1760,7 +1037,7 @@ priv fn lex_markdown(mut state: LexState, line: str, mut out: Vec<syntax.Span>) 
             }
         } else if b == '[' {
             let close_br = std.bytes.find_byte(line, i + 1, n, ']')
-            if close_br < n && close_br + 1 < n && line.byte(close_br + 1) == '(' {
+            if close_br + 1 < n && line.byte(close_br + 1) == '(' {
                 let close_p = std.bytes.find_byte(line, close_br + 2, n, ')')
                 if close_p < n {
                     emit(mut out, i, close_br + 1, syntax.Tone.Function)
@@ -1798,8 +1075,7 @@ priv fn native_syntax_key(lang: LangId) -> Option<str> {
 /// half-open UTF-8 byte spans into `out`.
 pub fn lex_line(lang: LangId, mut state: LexState, line: str, mut out: Vec<syntax.Span>) {
     out.clear()
-    if line.is_empty() { return }
-    if lang == .Plain { return }
+    if line.is_empty() || lang == .Plain { return }
     if native_syntax_key(lang) is .Some(key) {
         if !state.native_ready {
             state.native = syntax.start(key)
@@ -1809,14 +1085,6 @@ pub fn lex_line(lang: LangId, mut state: LexState, line: str, mut out: Vec<synta
         return
     }
     match lang {
-        .BloodMl => lex_blood_ml(mut state, line, mut out),
-        .Cpp | .Go | .Zig | .Java | .Kotlin | .Swift | .CSharp | .Proto => {
-            lex_cfamily(lang, mut state, line, mut out)
-        }
-        .Ruby => lex_ruby(line, mut out),
-        .Lua => lex_lua(mut state, line, mut out),
-        .Haskell => lex_haskell(mut state, line, mut out),
-        .Nix => lex_nix(mut state, line, mut out),
         .Dockerfile => lex_dockerfile(line, mut out),
         .Makefile => lex_makefile(line, mut out),
         .Yaml => lex_yaml(line, mut out),
@@ -1824,6 +1092,6 @@ pub fn lex_line(lang: LangId, mut state: LexState, line: str, mut out: Vec<synta
         .Html => lex_html(mut state, line, mut out),
         .Css => lex_css(mut state, line, mut out),
         .Markdown => lex_markdown(mut state, line, mut out),
-        _ => (),
+        _ => lex_code(lang, mut state, line, mut out),
     }
 }
