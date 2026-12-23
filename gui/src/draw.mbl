@@ -164,7 +164,10 @@ def draw_view_segment(s : AppState, mut v : View UiMsg) =
 def draw_toolbar(s : AppState, vp_w : f32, mut v : View UiMsg) =
   let th = s.theme
   let hbg = c(th.header_bg)
-  let bar_st = v.style(Style { bg = .Some(hbg), pad = Insets.xy(12.0, 0.0) })
+  let bar_st = v.style(Style {
+    bg = .Some(hbg),
+    pad = Insets { left = 78.0, top = 0.0, right = 12.0, bottom = 0.0, specified = true },
+  })
   let brand_pill = v.style(Style {
     bg = .Some(c(th.selection_bg)),
     radius = 5.0,
