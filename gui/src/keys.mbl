@@ -1,0 +1,99 @@
+--- Keyboard shortcuts, UI message union, and RGBA color bridge for `pdiff_gui`.
+module pdiff_gui.keys
+
+import pdiff_core.model (rgba_a, rgba_b, rgba_g, rgba_r)
+import pdiff_core.state (Action, AppState)
+import ui (Color, KeyIn, Mods, View)
+
+--- Messages dispatched by `pdiff_gui` views and key bindings into the `ui` event loop.
+pub data UiMsg
+  = Act { action : Action }
+  | OverlayText { text : str }
+  | PickFile { idx : u64 }
+  | RunCmd { action : Action }
+  | ExpandGap { gap_idx : u64 }
+  | CloseModal
+  | Quit
+  deriving Eq, Show
+
+--- Converts a packed sRGB `0xRRGGBBAA` color from `pdiff_core` into a linear sRGB `ui.Color`.
+pub def rgba_to_ui(c : u32) -> Color =
+  if c == 0u32 then Color.clear()
+  else Color.srgb(rgba_r(c), rgba_g(c), rgba_b(c), rgba_a(c).to_f32() / 255.0f32)
+
+--- Registers frame keyboard shortcuts. When an overlay is open, only modal navigation keys are
+--- bound so focused `v.field` inputs receive all typing and editing shortcuts uninterrupted.
+pub def register_keys(s : AppState, mut v : View UiMsg) =
+  let none = Mods {}
+  let cmd = Mods { cmd = true }
+  case s.overlay of
+    .None ->
+      bind_char(mut v, 'j', none, .Act { action = .ScrollBy { delta = 1 } })
+      bind_char(mut v, 'k', none, .Act { action = .ScrollBy { delta = -1 } })
+      v.key(.Down, none, .Act { action = .ScrollBy { delta = 1 } })
+      v.key(.Up, none, .Act { action = .ScrollBy { delta = -1 } })
+      bind_char(mut v, 'd', none, .Act { action = .PageDown })
+      bind_char(mut v, 'u', none, .Act { action = .PageUp })
+      v.key(.PageDown, none, .Act { action = .PageDown })
+      v.key(.PageUp, none, .Act { action = .PageUp })
+      bind_char(mut v, 'g', none, .Act { action = .JumpTop })
+      v.key(.Home, none, .Act { action = .JumpTop })
+      bind_shifted(mut v, 'G', .Act { action = .JumpBottom })
+      v.key(.End, none, .Act { action = .JumpBottom })
+      if not s.search_query.is_empty() then
+        bind_char(mut v, 'n', none, .Act { action = .NextMatch })
+        bind_shifted(mut v, 'N', .Act { action = .PrevMatch })
+        v.key(.Escape, none, .Act { action = .ClearSearch })
+      else
+        bind_char(mut v, 'n', none, .Act { action = .NextHunk })
+        bind_shifted(mut v, 'N', .Act { action = .PrevHunk })
+      bind_char(mut v, ']', none, .Act { action = .NextFile })
+      bind_char(mut v, '[', none, .Act { action = .PrevFile })
+      bind_char(mut v, 's', none, .Act { action = .ToggleViewMode })
+      bind_char(mut v, 'w', none, .Act { action = .ToggleWrap })
+      bind_char(mut v, 'h', none, .Act { action = .ScrollX { delta = -4 } })
+      bind_char(mut v, 'l', none, .Act { action = .ScrollX { delta = 4 } })
+      v.key(.Left, none, .Act { action = .ScrollX { delta = -4 } })
+      v.key(.Right, none, .Act { action = .ScrollX { delta = 4 } })
+      bind_char(mut v, '0', none, .Act { action = .ScrollXReset })
+      bind_char(mut v, 'e', none, .Act { action = .ExpandNearestGap })
+      bind_shifted(mut v, 'E', .Act { action = .ExpandAllGaps })
+      bind_char(mut v, 'b', none, .Act { action = .ToggleSidebar })
+      bind_char(mut v, 'b', cmd, .Act { action = .ToggleSidebar })
+      bind_char(mut v, 't', none, .Act { action = .CycleTheme })
+      bind_char(mut v, 'v', none, .Act { action = .ToggleViewed })
+      bind_char(mut v, 'c', none, .Act { action = .OpenNoteEditor })
+      bind_shifted(mut v, 'M', .Act { action = .ExportNotesMarkdown })
+      bind_char(mut v, 'y', none, .Act { action = .CopyFilePath })
+      bind_shifted(mut v, 'Y', .Act { action = .CopyCurrentHunk })
+      bind_char(mut v, 'a', none, .Act { action = .StageCurrentHunk })
+      bind_char(mut v, 'x', none, .Act { action = .UnstageCurrentHunk })
+      bind_shifted(mut v, 'W', .Act { action = .ToggleIgnoreWhitespace })
+      bind_shifted(mut v, 'A', .Act { action = .ToggleDiffAlgorithm })
+      bind_char(mut v, 'r', none, .Act { action = .Reload })
+      bind_char(mut v, 'r', cmd, .Act { action = .Reload })
+      bind_char(mut v, 'f', none, .Act { action = .OpenFilePicker })
+      bind_char(mut v, 'p', cmd, .Act { action = .OpenFilePicker })
+      v.key(.Space, none, .Act { action = .OpenCommandPalette })
+      bind_char(mut v, 'k', cmd, .Act { action = .OpenCommandPalette })
+      bind_char(mut v, '/', none, .Act { action = .OpenSearch })
+      bind_char(mut v, 'f', cmd, .Act { action = .OpenSearch })
+      bind_char(mut v, 'q', none, .Quit)
+      bind_char(mut v, 'w', cmd, .Quit)
+      bind_char(mut v, 'q', cmd, .Quit)
+    .FilePicker { .. } | .CommandPalette { .. } ->
+      v.key(.Escape, none, .CloseModal)
+      v.key(.Enter, none, .Act { action = .OverlayConfirm })
+      v.key(.Down, none, .Act { action = .OverlayDown })
+      v.key(.Up, none, .Act { action = .OverlayUp })
+    .Search { .. } | .NoteEditor { .. } ->
+      v.key(.Escape, none, .CloseModal)
+      v.key(.Enter, none, .Act { action = .OverlayConfirm })
+
+def bind_char(mut v : View UiMsg, ch : u8, mods : Mods, move msg : UiMsg) =
+  v.key(KeyIn.Char { ch = ch.to_u32() }, mods, move msg)
+
+def bind_shifted(mut v : View UiMsg, ch : u8, move msg : UiMsg) =
+  let k = KeyIn.Char { ch = ch.to_u32() }
+  v.key(k, Mods { shift = true }, msg.clone())
+  v.key(k, Mods {}, move msg)
