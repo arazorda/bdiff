@@ -1,4 +1,4 @@
-# bdiff (v0.0.9)
+# bdiff (v0.1.0)
 
 A fast, Pierre-inspired terminal & native GPU diff viewer written in [blood-ml](https://github.com/anomalyco/blood) with a strict `core` + `tui` + `gui` architecture so the terminal frontend (`pkg/tui`) and native GPU desktop window (`pkg/ui`) share 100% of `bdiff_core`.
 
@@ -57,6 +57,18 @@ bdiff <from>...<to>
 
 # Direct file pair diff (works outside a git repo; supports /dev/null)
 bdiff <old-file> <new-file>
+
+# Recursive directory comparison in either frontend. Counts load on selection.
+bdiff old/ new/               # Compare symlink target strings by default
+bdiff-gui -L old/ new/        # Follow links and report broken links or cycles
+bdiff --watch old/ new/       # Watch both trees, or press r to rescan manually
+
+# Apply one unified patch to an explicit base file (also available as bdiff patch)
+bdiff apply --check base.txt change.patch
+bdiff apply --preview base.txt change.patch
+bdiff apply base.txt - < change.patch  # Write the result to stdout
+bdiff apply -o result.txt base.txt change.patch
+bdiff apply -i base.txt change.patch   # Atomic replacement after successful validation
 
 # Patch file or piped stdin diff
 bdiff changes.patch

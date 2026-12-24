@@ -17,14 +17,15 @@ def is_ignored_noise(path : str) -> bool =
 
 --- Runs the blocking filesystem watcher loop until `stop` becomes true.
 pub def run_watcher_loop(
-  repo_root : str,
+  roots : Vec str,
   stop : Atomic bool,
   rx_ch : Channel UiMsg,
   waker : Waker,
 )
   needs Fs, Clock, Libc, TermWakeSys =
-  let cfg = Config.opencode()
-  cfg.ignore.push(".blood")
+  let pair = roots.len() == 2
+  let cfg = if pair then Config.new() else Config.opencode()
+  if not pair then cfg.ignore.push(".blood")
   let opened : Option Watch =
     try .Some(Watch.open(cfg)?)
     catch
@@ -33,7 +34,8 @@ pub def run_watcher_loop(
     .None -> ()
     .Some(w) ->
       defer Watch.close(move w)
-      if w.attach(repo_root) is .None then return
+      for root in roots
+        if w.attach(root) is .None then return
       let batch : Vec Event = []
       let over : Vec Overflow = []
       while not stop.load(Ordering.Acquire)
@@ -50,7 +52,7 @@ pub def run_watcher_loop(
         let dirty = not over.is_empty()
         if not dirty then
           for ev in batch
-            if not is_ignored_noise(ev.path) then
+            if pair or not is_ignored_noise(ev.path) then
               dirty = true
               break
         if dirty then

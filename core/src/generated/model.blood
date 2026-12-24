@@ -2,7 +2,10 @@
 namespace bdiff_core.model
 
 /// Single source of truth for workspace CLI and GUI versions.
-pub const VERSION: str = "0.0.9"
+pub const VERSION: str = "0.1.0"
+
+/// Maximum input size for standalone and working-tree files (64 MiB).
+pub const MAX_FILE_BYTES: u64 = 67_108_864
 
 /// Diff layout mode (`Unified` single column or `Split` side-by-side).
 @derive(Copy, Eq, Show)
@@ -28,6 +31,7 @@ pub enum DiffTarget {
     Range { from: str, to: str }
     MergeBase { from: str, to: str }
     FilePair { old_path: str, new_path: str }
+    DirPair { old_dir: str, new_dir: str, follow_symlinks: bool = false }
     PatchFile { path: str }
     PatchStdin
     PullRequest { reference: str }
@@ -75,6 +79,7 @@ pub struct FileSummary {
     pub old_path: Option<str> = .None
     pub similarity: u8 = 0
     pub viewed: bool = false
+    pub notice: str = ""
 }
 
 /// Visual role of one rendered row inside a loaded file diff.

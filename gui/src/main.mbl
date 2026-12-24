@@ -33,7 +33,7 @@ import bdiff_shell.cli (
   ReloadBackend,
   format_help,
   format_themes_list,
-  parse_args,
+  parse_command,
   resolve_theme_spec,
   version_string,
 )
@@ -293,10 +293,13 @@ def read_all_stdin() -> Bytes
 
 def run_cli(args : Vec str) -> u8
   needs Fs, Env, Stdio, Process, Tasks, WindowHost =
-  case parse_args(args, "bdiff-gui") of
+  case parse_command(args, "bdiff-gui") of
     .Help       -> write_stdout(format_help("bdiff-gui", true))
     .Version    -> write_stdout("${version_string("bdiff-gui")}\n")
     .ListThemes -> write_stdout(format_themes_list())
+    .Apply { .. } ->
+      Stdio.eprintln("bdiff-gui: use the `bdiff apply` CLI to apply patches")
+      2u8
     .Completions { .. } ->
       Stdio.eprintln("bdiff-gui: --completions is supported by the `bdiff` CLI")
       2u8

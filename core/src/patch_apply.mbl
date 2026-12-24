@@ -1,0 +1,53 @@
+--- Strict, single-file unified patch operations. Patch headers never select a
+--- destination. The caller owns both input buffers and decides where to publish.
+module bdiff_core.patch_apply
+
+import diff (PatchError, apply_unified, format_unified, patch_rows)
+import std.bytes (Bytes)
+
+pub record PatchStats
+  pub hunks   : u64 = 0
+  pub added   : u64 = 0
+  pub deleted : u64 = 0
+  deriving Copy, Eq, Show
+
+pub record PatchPreview
+  pub unified : Bytes
+  pub stats   : PatchStats
+
+--- The diff library reports zero-based physical lines in the patch.
+pub def format_patch_error(err : PatchError) -> str =
+  case err of
+    .NotAPatch -> "not a unified patch (no hunks found)"
+    .BadHunk { at } -> "patch line ${at + 1}: malformed hunk"
+    .Mismatch { at } -> "patch line ${at + 1}: context or deletion does not match the base file"
+    .MultiFile { at } -> "patch line ${at + 1}: multi-file patch, expected a single file"
+
+pub def apply_patch(base, patch : [u8]) -> Bytes
+  fails PatchError =
+  apply_unified(base, patch)?
+
+def count_changes(patch : [u8]) -> PatchStats =
+  let stats = PatchStats {}
+  let cursor = patch_rows(patch)
+  while cursor.next() is .Some(row)
+    case row of
+      .HunkHeader { .. } -> stats.hunks += 1
+      .Add { .. } -> stats.added += 1
+      .Delete { .. } -> stats.deleted += 1
+      _ -> ()
+  stats
+
+--- Check the exact same context, deletions and hunk boundaries as a real apply.
+pub def check_patch(base, patch : [u8]) -> PatchStats
+  fails PatchError =
+  let _ = apply_patch(base, patch)?
+  count_changes(patch)
+
+--- Re-diff the actual result, including any end-of-file newline changes.
+pub def preview_patch(base, patch : [u8], label : str, context : u64 = 3) -> PatchPreview
+  fails PatchError =
+  let result = apply_patch(base, patch)?
+  let unified = format_unified(base, result.view_of(), "a/${label}", "b/${label}", context)
+  let stats = count_changes(unified.view_of())
+  PatchPreview { unified, stats }

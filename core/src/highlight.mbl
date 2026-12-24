@@ -568,10 +568,11 @@ def set_whole_span(text_len : u64, style : SpanStyle, mut out : Vec StyledSpan) 
   if text_len > 0 then out.push(StyledSpan { start = 0, end = text_len, style })
 
 def first_code_line(loaded : LoadedFileDiff) -> str =
-  if not loaded.new_offsets.is_empty() then
+  -- An empty side has just the end sentinel and no first line.
+  if loaded.new_offsets.len() > 1 then
     let line = display_line_at(loaded.raw_new.view_of(), loaded.new_offsets, 0)
     if not line.is_empty() then return line
-  if not loaded.old_offsets.is_empty() then
+  if loaded.old_offsets.len() > 1 then
     let line = display_line_at(loaded.raw_old.view_of(), loaded.old_offsets, 0)
     if not line.is_empty() then return line
   for row in loaded.rows

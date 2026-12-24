@@ -249,3 +249,26 @@ test "gui split view keeps cursor bar on added-only filler row and top-aligns wr
     }
     assert wrap_r.y <= row_r.y + 1.0
 }
+
+test "gui directory watch detects first nested edits on either side and reloads the native session" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/work/a/sub")?
+        std.sys.Fs.make_dir_all("/work/b/sub")?
+        std.sys.write_text("/work/a/sub/file", "same")?
+        std.sys.write_text("/work/b/sub/file", "same")?
+        let session = bdiff_core.source.load_session("/work", .DirPair { old_dir: "a", new_dir: "b" })?
+        let st = bdiff_gui.GuiState { cwd: "/work", app: bdiff_core.state.AppState.new(move session), watching: true }
+        assert st.app.session.files.is_empty()
+        assert bdiff_gui.check_watch_tick(mut st) == .None
+        assert bdiff_gui.check_watch_tick(mut st) == .None
+        std.sys.write_text("/work/b/sub/file", "different")?
+        assert bdiff_gui.check_watch_tick(mut st) == .Reload
+        bdiff_shell.ops.reload_app_session(mut st.app, st.cwd, .Native, "Reloaded")
+        assert st.app.session.files.len() == 1 && st.app.session.files[0].path == "sub/file"
+        assert st.app.total_added == 1 && st.app.total_deleted == 1
+        std.sys.write_text("/work/a/sub/file", "different")?
+        assert bdiff_gui.check_watch_tick(mut st) == .Reload
+        bdiff_shell.ops.reload_app_session(mut st.app, st.cwd, .Native, "Reloaded")
+        assert st.app.session.files.is_empty()
+    }
+}

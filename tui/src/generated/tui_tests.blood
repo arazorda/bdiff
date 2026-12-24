@@ -326,6 +326,7 @@ test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cl
         .Some(s) => {
             assert s.contains("#compdef bdiff")
             assert s.contains("--git-cli")
+            assert s.contains("--follow-symlinks") && s.contains("--preview")
             assert s.contains("--completions")
             assert s.contains("catppuccin-mocha")
         }
@@ -335,6 +336,7 @@ test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cl
         .Some(s) => {
             assert s.contains("complete -F _bdiff_completions bdiff")
             assert s.contains("--git-cli")
+            assert s.contains("--follow-symlinks") && s.contains("--preview")
             assert s.contains("pierre-dark")
         }
         .None => { assert false }
@@ -343,6 +345,7 @@ test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cl
         .Some(s) => {
             assert s.contains("complete -c bdiff")
             assert s.contains("-l git-cli")
+            assert s.contains("-l follow-symlinks") && s.contains("-l preview")
             assert s.contains("-l completions")
         }
         .None => { assert false }
@@ -650,4 +653,78 @@ test "v0.0.9 visual selection V+y copy, ranged note, help modal, resizable sideb
     assert app.contains("[unviewed]")
     let _ = send_key(mut s, mut kb, 63, 0)
     assert s.overlay == bdiff_core.state.Overlay.None
+}
+
+test "both frontends classify directory operands and honor the last symlink flag" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.write_text("/file", "text")?
+        assert (bdiff_shell.cli.parse_command(["/a", "/b"], "bdiff") == .Run { target: .DirPair { old_dir: "/a", new_dir: "/b" }, options: bdiff_shell.cli.CliOptions {} })
+        assert (bdiff_shell.cli.parse_command(["-L", "/a", "/b"], "bdiff-gui") == .Run { target: .DirPair { old_dir: "/a", new_dir: "/b", follow_symlinks: true }, options: bdiff_shell.cli.CliOptions { follow_symlinks: true } })
+        assert bdiff_shell.cli.parse_command(["--follow-symlinks", "/a", "/b", "--no-follow-symlinks"], "bdiff") == bdiff_shell.cli.parse_command(["/a", "/b"], "bdiff")
+        assert (bdiff_shell.cli.parse_command(["/file", "/a"], "bdiff") is .BadArgs { .. })
+        assert (bdiff_shell.cli.parse_command(["/a", "/file"], "bdiff-gui") is .BadArgs { .. })
+    }
+}
+
+test "apply accepts one action, stdin, alias, output and option terminator" {
+    assert (bdiff_shell.cli.parse_args(["apply", "f", "-"], "bdiff") == .Apply { base: "f", patch: "-", mode: .Stdout })
+    assert (bdiff_shell.cli.parse_args(["patch", "--check", "f", "p"], "bdiff") == .Apply { base: "f", patch: "p", mode: .Check })
+    assert (bdiff_shell.cli.parse_args(["apply", "--preview", "--", "-f", "-p"], "bdiff") == .Apply { base: "-f", patch: "-p", mode: .Preview })
+    assert (bdiff_shell.cli.parse_args(["apply", "-o", "out", "f", "p"], "bdiff") == .Apply { base: "f", patch: "p", mode: .Output { path: "out" } })
+    assert bdiff_shell.cli.parse_args(["apply", "f", "p", "--output=out"], "bdiff") == bdiff_shell.cli.parse_args(["apply", "--output", "out", "f", "p"], "bdiff")
+    assert (bdiff_shell.cli.parse_args(["apply", "-i", "f", "p"], "bdiff") == .Apply { base: "f", patch: "p", mode: .InPlace })
+    assert bdiff_shell.cli.parse_args(["apply", "--in-place", "f", "p"], "bdiff") == bdiff_shell.cli.parse_args(["apply", "-i", "f", "p"], "bdiff")
+    assert (bdiff_shell.cli.parse_args(["apply", "--check", "-i", "f", "p"], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["apply", "--preview", "-o", "x", "f", "p"], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["apply", "f", "p", "-o"], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["apply", "-i", "f"], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["apply", "--bad", "f", "p"], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["--", "apply", "p"], "bdiff") is .Run { target: .FilePair { .. }, .. })
+}
+
+test "apply streams bytes, checks, previews and writes only the requested file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let patch = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n"
+        std.sys.write_text("/f", "old\n")?
+        std.sys.write_text("/p", patch)?
+        std.sys.Stdio.Capture.feed_text(patch)
+        assert bdiff_tui.apply.run_apply("/f", "-", .Stdout) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "new"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bdiff_tui.apply.run_apply("/f", "/p", .Check) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("+1 -1")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bdiff_tui.apply.run_apply("/f", "/p", .Preview) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("-old\n+new\n\\ No newline")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert (bdiff_tui.apply.run_apply("/f", "/p", .Output { path: "/out" }) == 0)
+        assert std.sys.Fs.read_text("/out")? == "new"
+        assert std.sys.Fs.read_text("/f")? == "old\n"
+        assert bdiff_tui.apply.run_apply("/f", "/p", .InPlace) == 0
+        assert std.sys.Fs.read_text("/f")? == "new"
+        assert std.sys.Fs.read_text("/p")? == patch
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "failed apply cannot publish a prefix or truncate existing files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/base", "a\nb\nc\n")?
+        std.sys.write_text("/out", "existing")?
+        let before = std.sys.Fs.read("/base")?
+        std.sys.write_text("/p", "@@ -1 +1 @@\n-a\n+A\n@@ -3 +3 @@\n-wrong\n+C\n")?
+        assert bdiff_tui.apply.run_apply("/base", "/p", .InPlace) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("patch line 5")
+        assert (bdiff_tui.apply.run_apply("/base", "/p", .Output { path: "/out" }) == 1)
+        assert (bdiff_tui.apply.run_apply("/base", "/p", .Output { path: "/absent" }) == 1)
+        assert bdiff_tui.apply.run_apply("/base", "/p", .Stdout) == 1
+        assert !std.sys.Fs.exists("/absent")?
+        assert std.sys.Fs.read_text("/out")? == "existing"
+        std.sys.write_text("/p", "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+A\n--- c\n+++ d\n@@ -1 +1 @@\n-c\n+C\n")?
+        assert bdiff_tui.apply.run_apply("/base", "/p", .InPlace) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("multi-file")
+        assert std.sys.Fs.read("/base")? == before && std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
 }

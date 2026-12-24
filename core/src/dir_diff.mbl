@@ -1,0 +1,150 @@
+--- Recursive directory comparison. Only summaries survive the scan. Rows, edits and
+--- counts are built from the current contents when a file is opened.
+module bdiff_core.dir_diff
+
+import bdiff_core.diff_view (build_file_diff_with)
+import bdiff_core.model (DiffOpts, FileStatus, FileSummary, LoadedFileDiff, MAX_FILE_BYTES)
+import diff (is_binary)
+import std.bytes (Bytes, eq as bytes_eq)
+import std.path (host_flavor, join_in)
+import std.sys (DirEntry, FileKind, Fs, IoError, IoKind)
+
+-- A missing side has no kind. Paths are canonical while following links, so only
+-- ancestors on this branch are cycles. Sibling aliases remain distinct entries.
+record Entry
+  path : str = ""
+  kind : Option FileKind = .None
+
+def entry(path : str, kind : FileKind, follow : bool) -> Entry
+  needs Fs
+  fails IoError =
+  if follow and kind is .Symlink then
+    try
+      let resolved = Fs.resolve(path)?
+      let target = Fs.lstat(resolved)?
+      return Entry { path = resolved, kind = .Some(target.kind) }
+    catch
+      IoError { kind = IoKind.NotFound, .. } -> fail IoError { kind = .NotFound, path = "broken symlink ${path}" }
+      e -> fail e
+  Entry { path = path.clone(), kind = .Some(kind) }
+
+def contents(e : Entry) -> Bytes
+  needs Fs
+  fails IoError =
+  case e.kind of
+    .None | .Some(.Dir) -> Bytes.new()
+    .Some(.File) -> Fs.read_regular_bounded_nofollow(e.path, MAX_FILE_BYTES)?
+    .Some(.Symlink) ->
+      let raw = Bytes.new()
+      raw.push_str(Fs.read_link(e.path)?)
+      raw
+    .Some(.Other) -> fail IoError { kind = .Invalid, path = e.path.clone() }
+
+def children(e : Entry) -> Vec DirEntry
+  needs Fs
+  fails IoError =
+  if not (e.kind is .Some(.Dir)) then return []
+  let entries = Fs.list(e.path)?
+  entries.sort_by \(a, b : DirEntry) : std.Ordering -> a.name.cmp(b.name)
+  entries
+
+def unreadable(err : IoError) -> str =
+  "Cannot read (${err.kind.message()}): ${err.path}"
+
+def scan_pair(
+  a, b : Entry, path : str, status : FileStatus, follow : bool,
+  mut ancestors : Vec (str, str), mut files : Vec FileSummary,
+)
+  needs Fs
+  fails IoError =
+  if a.kind is .Some(.Dir) or b.kind is .Some(.Dir) then
+    if follow then
+      for (l, r) in ancestors
+        if (a.kind is .Some(.Dir) and a.path == l) or (b.kind is .Some(.Dir) and b.path == r) then
+          files.push(FileSummary { path = path.clone(), status, notice = "Symlink cycle at ${path}" })
+          return
+    ancestors.push((a.path.clone(), b.path.clone()))
+    defer ancestors.truncate(ancestors.len() - 1)
+    let before = files.len()
+    walk(a, b, path, follow, mut ancestors, mut files)?
+    if status != .TypeChanged then
+      if status != .Modified and files.len() == before then
+        files.push(FileSummary { path = path.clone(), status, notice = "Empty directory" })
+      return
+  -- For file/directory transitions the file itself is a change in addition
+  -- to the descendants. An absent side or a directory contributes no bytes.
+  let x = contents(a)?
+  let y = contents(b)?
+  let same = bytes_eq(x.view_of(), y.view_of())
+  if status is .Modified and same then return
+  let binary = is_binary(x.view_of()) or is_binary(y.view_of())
+  if status is .TypeChanged and same then
+    let from = a.kind ?? FileKind.Other
+    let to = b.kind ?? FileKind.Other
+    files.push(FileSummary { path = path.clone(), status, is_binary = binary, notice = "Type changed: ${from} to ${to}" })
+  else
+    files.push(FileSummary { path = path.clone(), status, is_binary = binary })
+
+def walk(
+  old, new : Entry, rel : str, follow : bool,
+  mut ancestors : Vec (str, str), mut files : Vec FileSummary,
+)
+  needs Fs
+  fails IoError =
+  let left = children(old)?
+  let right = children(new)?
+  let i : u64 = 0
+  let j : u64 = 0
+  while i < left.len() or j < right.len()
+    let order = if i == left.len() then std.Ordering.Greater
+      else if j == right.len() then std.Ordering.Less
+      else left[i].name.cmp(right[j].name)
+    let name = if order is .Greater then right[j].name.clone() else left[i].name.clone()
+    let path = if rel.is_empty() then name.clone() else "${rel}/${name}"
+    let status : FileStatus = if order is .Greater then .Added else if order is .Less then .Deleted else .Modified
+    try
+      let a = if order is .Greater then Entry {} else entry(join_in(host_flavor(), old.path, name), left[i].kind, follow)?
+      let b = if order is .Less then Entry {} else entry(join_in(host_flavor(), new.path, name), right[j].kind, follow)?
+      if status is .Modified and a.kind != b.kind then status = .TypeChanged
+      scan_pair(a, b, path, status, follow, mut ancestors, mut files)?
+    catch
+      err -> files.push(FileSummary { path = path.clone(), status, notice = unreadable(err) })
+    if not (order is .Greater) then i += 1
+    if not (order is .Less) then j += 1
+
+--- Pairs names within each directory, then sorts by the entire relative path.
+pub def compare_dirs(old_dir, new_dir : str, follow : bool) -> Vec FileSummary
+  needs Fs
+  fails IoError =
+  let a = Entry { path = Fs.resolve(old_dir)?, kind = .Some(.Dir) }
+  let b = Entry { path = Fs.resolve(new_dir)?, kind = .Some(.Dir) }
+  let ancestors : Vec (str, str) = [(a.path.clone(), b.path.clone())]
+  let files : Vec FileSummary = []
+  walk(a, b, "", follow, mut ancestors, mut files)?
+  files.sort_by \(x, y : FileSummary) : std.Ordering -> x.path.cmp(y.path)
+  files
+
+def read_side(root, path : str, follow : bool) -> Bytes
+  needs Fs
+  fails IoError =
+  let abs = join_in(host_flavor(), root, path)
+  -- A parent component can itself be a link to another directory.
+  let actual = if follow then Fs.resolve(abs)? else abs
+  let st = Fs.lstat(actual)?
+  contents(Entry { path = actual, kind = .Some(st.kind) })?
+
+--- Rereads both sides of a selected entry, tolerating changes since the scan.
+pub def load_dir_diff(
+  old_dir, new_dir : str, follow : bool, file : FileSummary, context : u64, opts : DiffOpts,
+) -> LoadedFileDiff
+  needs Fs =
+  if not file.notice.is_empty() then
+    let notice = LoadedFileDiff.notice(file.path, file.notice)
+    notice.is_binary = file.is_binary
+    return notice
+  try
+    let x = if file.status is .Added then Bytes.new() else read_side(old_dir, file.path, follow)?
+    let y = if file.status is .Deleted then Bytes.new() else read_side(new_dir, file.path, follow)?
+    build_file_diff_with(file.path, x.view_of(), y.view_of(), context, opts)
+  catch
+    err -> LoadedFileDiff.notice(file.path, unreadable(err))

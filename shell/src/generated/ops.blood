@@ -357,11 +357,42 @@ priv fn resolve_git_dir(repo_root: str) -> str needs { std.sys.Fs } {
     }
 }
 
-/// Lightweight stat-based change fingerprint for `--watch` (supports linked worktrees and `FilePair`).
+priv fn mix_directory(h: u64, path: str, follow: bool, mut seen: Set<str>) -> u64 needs { std.sys.Fs } {
+    let dir = std.sys.Fs.resolve(path) ?? path.clone()
+    if seen.contains(dir) { return h }
+    seen.insert(dir.clone())
+    let next = mix_stat_path(h, dir)
+    match (try std.sys.Fs.list(dir)) {
+        .Err(_) => next,
+        .Ok(entries) => {
+            for e in entries {
+                let child = bdiff_core.source.resolve_local_path(dir, e.name)
+                if e.kind is .Dir {
+                    next = mix_directory(next, child, follow, mut seen)
+                } else {
+                    next = mix_stat_path(next, child)
+                    if follow && (e.kind is .Symlink) {
+                        match (try std.sys.Fs.resolve(child)) {
+                            .Ok(target) => { next = mix_directory(next, target, follow, mut seen) }
+                            .Err(_) => (),
+                        }
+                    }
+                }
+            }
+            next
+        }
+    }
+}
+
+/// Stat-based change fingerprint for `--watch`.
 pub fn watch_fingerprint(app: bdiff_core.state.AppState) -> u64 needs { std.sys.Fs } {
     let h: u64 = 0xcbf29ce484222325u64
     let root = app.session.repo_root
-    if !root.is_empty() {
+    if (app.session.target is .DirPair { old_dir, new_dir, follow_symlinks }) {
+        let seen: Set<str> = Set.new()
+        h = mix_directory(h, bdiff_core.source.resolve_local_path(root, old_dir), follow_symlinks, mut seen)
+        h = mix_directory(h, bdiff_core.source.resolve_local_path(root, new_dir), follow_symlinks, mut seen)
+    } else if !root.is_empty() {
         let gdir = resolve_git_dir(root)
         h = mix_stat_path(h, "${gdir}/index")
         h = mix_stat_path(h, "${gdir}/HEAD")

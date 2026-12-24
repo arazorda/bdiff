@@ -10,6 +10,7 @@ import git.object as gobj
 import git.refs as grefs
 import git.rev as grev
 import git.status as gstatus
+import bdiff_core.dir_diff (compare_dirs, load_dir_diff)
 import bdiff_core.diff_view (build_file_diff_with)
 
 import bdiff_core.model (
@@ -28,7 +29,7 @@ import std.text (from_utf8_lossy)
 pub const DEFAULT_CONTEXT : u64 = 3
 
 --- Maximum worktree or standalone file size read into memory (64 MiB).
-pub const MAX_FILE_BYTES : u64 = 67_108_864
+pub const MAX_FILE_BYTES : u64 = bdiff_core.model.MAX_FILE_BYTES
 
 --- Bounds for Pass-2 content-similarity rename detection.
 const RENAME_MAX_CANDIDATES : u64 = 64
@@ -59,7 +60,7 @@ def io_err(err : IoError) -> SourceError =
   let label = err.kind.message()
   SourceError.Io { message = if err.path.len() > 0 then "${err.path}: ${label}" else label }
 
-def resolve_local_path(base, raw_path : str) -> str =
+pub def resolve_local_path(base, raw_path : str) -> str =
   let flavor = host_flavor()
   if raw_path.len() == 0 or is_abs_in(flavor, raw_path) or base.len() == 0 or base == "." then
     raw_path.clone()
@@ -474,6 +475,9 @@ def load_session_inner(cwd : str, target : DiffTarget) -> DiffSession
   needs Fs
   fails SourceError, grepo.Error, IoError =
   case target of
+    .DirPair { old_dir, new_dir, follow_symlinks } ->
+      let files = compare_dirs(resolve_local_path(cwd, old_dir), resolve_local_path(cwd, new_dir), follow_symlinks)?
+      DiffSession { title = "${old_dir} .. ${new_dir}", repo_root = cwd.clone(), target = target.clone(), files }
     .FilePair { old_path, new_path } -> load_file_pair_session(cwd, old_path, new_path)?
     .WorkingTree -> load_working_tree(cwd, true, .WorkingTree)?
     .WorkingTreeTracked -> load_working_tree(cwd, false, .WorkingTreeTracked)?
@@ -605,6 +609,8 @@ def load_file_diff_inner(session : DiffSession, summary : FileSummary, context :
   needs Fs
   fails SourceError, grepo.Error, IoError =
   case session.target of
+    .DirPair { old_dir, new_dir, follow_symlinks } ->
+      load_dir_diff(resolve_local_path(session.repo_root, old_dir), resolve_local_path(session.repo_root, new_dir), follow_symlinks, summary, context, opts)
     .FilePair { old_path, new_path } ->
       let old_bytes : Vec u8 =
         if is_null_device(old_path) then []

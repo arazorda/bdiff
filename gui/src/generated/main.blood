@@ -283,10 +283,14 @@ priv fn read_all_stdin() -> std.bytes.Bytes needs { std.sys.Stdio } {
 }
 
 priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, ui.WindowHost } {
-    match bdiff_shell.cli.parse_args(args, "bdiff-gui") {
+    match bdiff_shell.cli.parse_command(args, "bdiff-gui") {
         .Help => write_stdout(bdiff_shell.cli.format_help("bdiff-gui", true)),
         .Version => write_stdout("${bdiff_shell.cli.version_string("bdiff-gui")}\n"),
         .ListThemes => write_stdout(bdiff_shell.cli.format_themes_list()),
+        .Apply { .. } => {
+            std.sys.Stdio.eprintln("bdiff-gui: use the `bdiff apply` CLI to apply patches")
+            2u8
+        }
         .Completions { .. } => {
             std.sys.Stdio.eprintln("bdiff-gui: --completions is supported by the `bdiff` CLI")
             2u8

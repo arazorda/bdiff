@@ -150,10 +150,13 @@ priv fn launch_tui(mut sh: ShellState, options: bdiff_shell.cli.CliOptions, enab
         let stop = std.sync.Atomic.new(false)
         let waker_w = wch.waker()
         let waker_u = wch.waker()
-        let watch_root = sh.app.session.repo_root.clone()
+        let watch_roots: Vec<str> = match sh.app.session.target {
+            .DirPair { old_dir, new_dir, .. } => [bdiff_core.source.resolve_local_path(sh.cwd, old_dir), bdiff_core.source.resolve_local_path(sh.cwd, new_dir)],
+            _ => [sh.app.session.repo_root.clone()],
+        }
         scope {
             if enable_watch && do_scan {
-                let w1 = fork { bdiff_tui.watcher.run_watcher_loop(watch_root, stop, rx_ch, waker_w) }
+                let w1 = fork { bdiff_tui.watcher.run_watcher_loop(watch_roots, stop, rx_ch, waker_w) }
                 let w2 = fork { run_untracked_scan(scan_root, rx_ch, waker_u) }
                 let code = run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
                 stop.store(true, std.sync.Ordering.Release)
@@ -161,7 +164,7 @@ priv fn launch_tui(mut sh: ShellState, options: bdiff_shell.cli.CliOptions, enab
                 w2.join_ok()
                 code
             } else if enable_watch {
-                let w1 = fork { bdiff_tui.watcher.run_watcher_loop(watch_root, stop, rx_ch, waker_w) }
+                let w1 = fork { bdiff_tui.watcher.run_watcher_loop(watch_roots, stop, rx_ch, waker_w) }
                 let code = run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
                 stop.store(true, std.sync.Ordering.Release)
                 w1.join_ok()
@@ -257,10 +260,11 @@ priv fn run_stdin_patch(explicit: bool, options: bdiff_shell.cli.CliOptions, mov
 }
 
 priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
-    match bdiff_shell.cli.parse_args(args, "bdiff") {
+    match bdiff_shell.cli.parse_command(args, "bdiff") {
         .Help => write_stdout(bdiff_shell.cli.format_help("bdiff", false)),
         .Version => write_stdout("${bdiff_shell.cli.version_string("bdiff")}\n"),
         .ListThemes => write_stdout(bdiff_shell.cli.format_themes_list()),
+        .Apply { base, patch, mode } => bdiff_tui.apply.run_apply(base, patch, mode),
         .Completions { shell } => {
             match bdiff_tui.completions.generate(shell) {
                 .Some(script) => write_stdout(script),

@@ -19,6 +19,16 @@ const ZSH_COMPLETION : str = """
       'fish:Fish completion script'
     )
 
+    if [[ $$words[2] == apply || $$words[2] == patch ]]; then
+      _arguments -s -S \\
+        '--check[validate a patch]' \\
+        '--preview[preview the resulting diff]' \\
+        '(-i --in-place)'{-i,--in-place}'[replace the base file]' \\
+        '(-o --output)'{-o,--output}'[write to file]:output:_files' \\
+        '*:file:_files'
+      return
+    fi
+
     _arguments -s -S \\
       '(-h --help)'{-h,--help}'[print help]' \\
       '(-V --version)'{-V,--version}'[print version]' \\
@@ -28,15 +38,21 @@ const ZSH_COMPLETION : str = """
       '(-s --split -u --unified)'{-s,--split}'[start in side-by-side split view]' \\
       '(-u --unified -s --split)'{-u,--unified}'[start in unified diff view]' \\
       '(-w --wrap)'{-w,--wrap}'[enable soft line wrapping]' \\
-      '(-W --watch)'{-W,--watch}'[live-reload working tree diffs on file changes]' \\
+      '(-L --follow-symlinks --no-follow-symlinks)'{-L,--follow-symlinks}'[follow directory symlinks]' \\
+      '--no-follow-symlinks[compare link targets as text]' \\
+      '(-W --watch)'{-W,--watch}'[reload directories and Git diffs on file changes]' \\
       '(-b --ignore-space)'{-b,--ignore-space}'[ignore all whitespace changes]' \\
       '--minimal[use minimal diff algorithm]' \\
       '--git-cli[force git CLI diff backend]' \\
       '(-T --theme)'{-T,--theme}'[color theme name or VS Code JSON/JSONC path]:theme:->theme' \\
       '--completions[print shell completion script]:shell:->shell' \\
+      '1:target:->first' \\
       '*:target:_files'
 
     case "$$state" in
+      first)
+        _alternative 'commands:command:(apply patch pr)' 'files:file or directory:_files'
+        ;;
       theme)
         _alternative \\
           'themes:built-in theme:_describe -t themes "theme" themes' \\
@@ -62,7 +78,10 @@ const BASH_COMPLETION : str = """
       prev="$${COMP_WORDS[COMP_CWORD-1]}"
     fi
 
-    opts="--staged --cached --tracked -uno --split -s --unified -u --wrap -w --watch -W --ignore-space -b --minimal --theme -T --list-themes --git-cli --completions --help -h --version -V pr"
+    opts="--staged --cached --tracked -uno --split -s --unified -u --wrap -w --watch -W --follow-symlinks -L --no-follow-symlinks --ignore-space -b --minimal --theme -T --list-themes --git-cli --completions --help -h --version -V pr"
+    if [[ "$${COMP_WORDS[1]}" == apply || "$${COMP_WORDS[1]}" == patch ]]; then
+      opts="--check --preview --in-place -i --output -o --help"
+    fi
     themes="pierre-dark pierre-light github-dark catppuccin-mocha auto"
     shells="zsh bash fish"
 
@@ -103,6 +122,9 @@ const BASH_COMPLETION : str = """
     fi
 
     COMPREPLY=( $$(compgen -f -- "$$cur") )
+    if [[ $$COMP_CWORD == 1 ]]; then
+      COMPREPLY+=( $$(compgen -W "apply patch pr" -- "$$cur") )
+    fi
   }
 
   complete -F _bdiff_completions bdiff
@@ -121,7 +143,14 @@ const FISH_COMPLETION : str = """
   complete -c bdiff -s s -l split -d 'Start in side-by-side split view'
   complete -c bdiff -s u -l unified -d 'Start in unified diff view'
   complete -c bdiff -s w -l wrap -d 'Enable soft line wrapping'
-  complete -c bdiff -s W -l watch -d 'Live-reload working tree diffs on file changes'
+  complete -c bdiff -s L -l follow-symlinks -d 'Follow directory symlinks'
+  complete -c bdiff -l no-follow-symlinks -d 'Compare link targets as text'
+  complete -c bdiff -n '__fish_use_subcommand' -a 'apply patch' -d 'Apply a single-file patch'
+  complete -c bdiff -n '__fish_seen_subcommand_from apply patch' -l check -d 'Validate a patch'
+  complete -c bdiff -n '__fish_seen_subcommand_from apply patch' -l preview -d 'Preview the resulting diff'
+  complete -c bdiff -n '__fish_seen_subcommand_from apply patch' -s i -l in-place -d 'Replace the base file'
+  complete -c bdiff -n '__fish_seen_subcommand_from apply patch' -s o -l output -r -d 'Write to file'
+  complete -c bdiff -s W -l watch -d 'Reload directories and Git diffs on file changes'
   complete -c bdiff -s b -l ignore-space -d 'Ignore all whitespace changes'
   complete -c bdiff -l minimal -d 'Use minimal diff algorithm'
   complete -c bdiff -l git-cli -d 'Force git CLI diff backend'

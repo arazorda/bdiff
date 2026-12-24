@@ -21,6 +21,7 @@ import bdiff_core.source (
   load_session,
   load_working_tree_tracked,
   read_worktree_text,
+  resolve_local_path,
   worktree_file_path,
 )
 
@@ -378,12 +379,39 @@ def resolve_git_dir(repo_root : str) -> str
         .None -> dot_git
     _ -> dot_git
 
---- Lightweight stat-based change fingerprint for `--watch` (supports linked worktrees and `FilePair`).
+-- The changed-file list omits unchanged paths. Poll both trees' metadata so the
+-- GUI can spot a first change in an otherwise identical subtree.
+def mix_directory(h : u64, path : str, follow : bool, mut seen : Set str) -> u64
+  needs Fs =
+  let dir = Fs.resolve(path) ?? path.clone()
+  if seen.contains(dir) then return h
+  seen.insert(dir.clone())
+  let next = mix_stat_path(h, dir)
+  case try Fs.list(dir) of
+    .Err(_) -> next
+    .Ok(entries) ->
+      for e in entries
+        let child = resolve_local_path(dir, e.name)
+        if e.kind is .Dir then
+          next = mix_directory(next, child, follow, mut seen)
+        else
+          next = mix_stat_path(next, child)
+          if follow and e.kind is .Symlink then
+            case try Fs.resolve(child) of
+              .Ok(target) -> next = mix_directory(next, target, follow, mut seen)
+              .Err(_) -> ()
+      next
+
+--- Stat-based change fingerprint for `--watch`.
 pub def watch_fingerprint(app : AppState) -> u64
   needs Fs =
   let h : u64 = 0xcbf29ce484222325u64
   let root = app.session.repo_root
-  if not root.is_empty() then
+  if app.session.target is .DirPair { old_dir, new_dir, follow_symlinks } then
+    let seen : Set str = Set.new()
+    h = mix_directory(h, resolve_local_path(root, old_dir), follow_symlinks, mut seen)
+    h = mix_directory(h, resolve_local_path(root, new_dir), follow_symlinks, mut seen)
+  else if not root.is_empty() then
     let gdir = resolve_git_dir(root)
     h = mix_stat_path(h, "${gdir}/index")
     h = mix_stat_path(h, "${gdir}/HEAD")

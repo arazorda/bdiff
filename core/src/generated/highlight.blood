@@ -531,11 +531,11 @@ priv fn set_whole_span(text_len: u64, style: bdiff_core.model.SpanStyle, mut out
 }
 
 priv fn first_code_line(loaded: bdiff_core.model.LoadedFileDiff) -> str {
-    if !loaded.new_offsets.is_empty() {
+    if loaded.new_offsets.len() > 1 {
         let line = bdiff_core.diff_view.display_line_at(loaded.raw_new.view_of(), loaded.new_offsets, 0)
         if !line.is_empty() { return line }
     }
-    if !loaded.old_offsets.is_empty() {
+    if loaded.old_offsets.len() > 1 {
         let line = bdiff_core.diff_view.display_line_at(loaded.raw_old.view_of(), loaded.old_offsets, 0)
         if !line.is_empty() { return line }
     }
