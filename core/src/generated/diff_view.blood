@@ -241,18 +241,38 @@ pub fn build_split_rows(mut rows: Vec<pdiff_core.model.DiffRow>, mut hunks: Vec<
     out
 }
 
-priv fn split_display_lines(data: [u8]) -> Vec<str> {
-    let lines: Vec<str> = []
+priv fn to_owned_vec(data: [u8]) -> Vec<u8> {
+    let r#buf = std.bytes.Bytes.with_capacity(data.len)
+    r#buf.push_bytes(data)
+    r#buf.into_vec()
+}
+
+/// Computes byte start offsets for every line in `data` with trailing sentinel `data.len`.
+/// Line count is `offsets.len() - 1`; line `idx` spans `data[offsets[idx]..offsets[idx + 1]]`.
+pub fn compute_line_offsets(data: [u8]) -> Vec<u64> {
+    let offsets: Vec<u64> = [0u64]
     let pos: u64 = 0
     let n = data.len
     while pos < n {
         let nl = std.bytes.find_byte(data, pos, n, '\n')
-        let hi = if nl < n { nl } else { n }
-        let end = if hi > pos && data[hi - 1] == '\r' { hi - 1 } else { hi }
-        lines.push(std.text.from_utf8_lossy(data[pos..end]))
-        pos = if nl < n { nl + 1 } else { n }
+        let next = if nl < n { nl + 1 } else { n }
+        offsets.push(next)
+        pos = next
     }
-    lines
+    offsets
+}
+
+priv fn offset_line_count(offsets: Vec<u64>) -> u64 {
+    if offsets.len() > 0 { offsets.len() - 1 } else { 0 }
+}
+
+/// Extracts 0-based line `idx` from `raw` using `offsets`, stripping trailing `\n` / `\r\n`.
+pub fn display_line_at(raw: [u8], offsets: Vec<u64>, idx: u64) -> str {
+    let lo = offsets[idx]
+    let hi = offsets[idx + 1]
+    if hi > lo && raw[hi - 1] == '\n' { hi -= 1 }
+    if hi > lo && raw[hi - 1] == '\r' { hi -= 1 }
+    std.text.from_utf8_lossy(raw[lo..hi])
 }
 
 priv fn convert_edits(edits: Vec<diff.Edit>) -> Vec<pdiff_core.model.LineEdit> {
@@ -288,7 +308,7 @@ priv fn initial_gaps(raw_edits: Vec<pdiff_core.model.LineEdit>, context: u64) ->
     gaps
 }
 
-priv fn emit_hunk_segment(old_lines: Vec<str>, new_lines: Vec<str>, raw_edits: Vec<pdiff_core.model.LineEdit>, mut ei: u64, seg_a0: u64, seg_a1: u64, seg_b0: u64, seg_b1: u64, gap_above: Option<u64>, mut rows: Vec<pdiff_core.model.DiffRow>, mut hunks: Vec<pdiff_core.model.HunkAnchor>) {
+priv fn emit_hunk_segment(raw_old: [u8], raw_new: [u8], old_offsets: Vec<u64>, new_offsets: Vec<u64>, raw_edits: Vec<pdiff_core.model.LineEdit>, mut ei: u64, seg_a0: u64, seg_a1: u64, seg_b0: u64, seg_b1: u64, gap_above: Option<u64>, mut rows: Vec<pdiff_core.model.DiffRow>, mut hunks: Vec<pdiff_core.model.HunkAnchor>) {
     let a_count = seg_a1 - seg_a0
     let b_count = seg_b1 - seg_b0
     let a_start = if a_count == 0 { seg_a0 } else { seg_a0 + 1 }
@@ -309,21 +329,21 @@ priv fn emit_hunk_segment(old_lines: Vec<str>, new_lines: Vec<str>, raw_edits: V
                 let hi = if e.a_start + e.a_len < seg_a1 { e.a_start + e.a_len } else { seg_a1 }
                 let offset = lo - e.a_start
                 for k in 0u64..(hi - lo) {
-                    rows.push(pdiff_core.model.DiffRow.context(lo + k + 1, e.b_start + offset + k + 1, old_lines[lo + k]))
+                    rows.push(pdiff_core.model.DiffRow.context(lo + k + 1, e.b_start + offset + k + 1, display_line_at(raw_old, old_offsets, lo + k)))
                 }
                 if e.a_start + e.a_len <= seg_a1 { ei += 1 } else { break }
             }
             .Delete => {
                 if e.a_start >= seg_a1 { break }
                 for k in 0u64..e.a_len {
-                    rows.push(pdiff_core.model.DiffRow.deleted(e.a_start + k + 1, old_lines[e.a_start + k]))
+                    rows.push(pdiff_core.model.DiffRow.deleted(e.a_start + k + 1, display_line_at(raw_old, old_offsets, e.a_start + k)))
                 }
                 ei += 1
             }
             .Insert => {
                 if e.b_start >= seg_b1 { break }
                 for k in 0u64..e.b_len {
-                    rows.push(pdiff_core.model.DiffRow.added(e.b_start + k + 1, new_lines[e.b_start + k]))
+                    rows.push(pdiff_core.model.DiffRow.added(e.b_start + k + 1, display_line_at(raw_new, new_offsets, e.b_start + k)))
                 }
                 ei += 1
             }
@@ -331,9 +351,9 @@ priv fn emit_hunk_segment(old_lines: Vec<str>, new_lines: Vec<str>, raw_edits: V
     }
 }
 
-priv fn materialize_from_gaps(old_lines: Vec<str>, new_lines: Vec<str>, raw_edits: Vec<pdiff_core.model.LineEdit>, gaps: Vec<pdiff_core.model.ContextGap>) -> (Vec<pdiff_core.model.DiffRow>, Vec<pdiff_core.model.HunkAnchor>, Vec<pdiff_core.model.SplitRow>) {
-    let old_n = old_lines.len()
-    let new_n = new_lines.len()
+priv fn materialize_from_gaps(raw_old: [u8], raw_new: [u8], old_offsets: Vec<u64>, new_offsets: Vec<u64>, raw_edits: Vec<pdiff_core.model.LineEdit>, gaps: Vec<pdiff_core.model.ContextGap>) -> (Vec<pdiff_core.model.DiffRow>, Vec<pdiff_core.model.HunkAnchor>, Vec<pdiff_core.model.SplitRow>) {
+    let old_n = offset_line_count(old_offsets)
+    let new_n = offset_line_count(new_offsets)
     let rows: Vec<pdiff_core.model.DiffRow> = []
     let hunks: Vec<pdiff_core.model.HunkAnchor> = []
     let ei: u64 = 0
@@ -346,14 +366,14 @@ priv fn materialize_from_gaps(old_lines: Vec<str>, new_lines: Vec<str>, raw_edit
         let g_new_start = gaps[gi].new_start
         let g_new_end = gaps[gi].new_end
         if g_old_start > cur_a || g_new_start > cur_b {
-            emit_hunk_segment(old_lines, new_lines, raw_edits, mut ei, cur_a, g_old_start, cur_b, g_new_start, pending_gap, mut rows, mut hunks)
+            emit_hunk_segment(raw_old, raw_new, old_offsets, new_offsets, raw_edits, mut ei, cur_a, g_old_start, cur_b, g_new_start, pending_gap, mut rows, mut hunks)
         }
         cur_a = g_old_end
         cur_b = g_new_end
         pending_gap = .Some(gi)
     }
     if cur_a < old_n || cur_b < new_n {
-        emit_hunk_segment(old_lines, new_lines, raw_edits, mut ei, cur_a, old_n, cur_b, new_n, pending_gap, mut rows, mut hunks)
+        emit_hunk_segment(raw_old, raw_new, old_offsets, new_offsets, raw_edits, mut ei, cur_a, old_n, cur_b, new_n, pending_gap, mut rows, mut hunks)
     } else if pending_gap is .Some(gi) {
         rows.push(pdiff_core.model.DiffRow { kind: .HunkHeader, text: "···", gap_idx: .Some(gi) })
     }
@@ -362,7 +382,7 @@ priv fn materialize_from_gaps(old_lines: Vec<str>, new_lines: Vec<str>, raw_edit
 }
 
 priv fn rebuild_with_gaps(mut loaded: pdiff_core.model.LoadedFileDiff, move next_gaps: Vec<pdiff_core.model.ContextGap>) {
-    let (rows, hunks, split_rows) = materialize_from_gaps(loaded.old_lines, loaded.new_lines, loaded.raw_edits, next_gaps)
+    let (rows, hunks, split_rows) = materialize_from_gaps(loaded.raw_old.view_of(), loaded.raw_new.view_of(), loaded.old_offsets, loaded.new_offsets, loaded.raw_edits, next_gaps)
     loaded.gaps = next_gaps
     loaded.rows = rows
     loaded.hunks = hunks
@@ -383,12 +403,15 @@ pub fn build_file_diff_with(path: str, old_bytes: [u8], new_bytes: [u8], context
     let cmp = diff.compare(old_bytes, new_bytes, lib_opts, context)
     let st = diff.stats(cmp.edits.view_of())
     if st.added == 0 && st.deleted == 0 { return pdiff_core.model.LoadedFileDiff.notice(path, "No text differences") }
-    let old_lines = split_display_lines(old_bytes)
-    let new_lines = split_display_lines(new_bytes)
+    let old_offsets = compute_line_offsets(old_bytes)
+    let new_offsets = compute_line_offsets(new_bytes)
+    let old_n = offset_line_count(old_offsets)
+    let new_n = offset_line_count(new_offsets)
+    let max_line = if old_n > new_n { old_n } else { new_n }
     let raw_edits = convert_edits(cmp.edits)
     let gaps = initial_gaps(raw_edits, context)
-    let (rows, hunks, split_rows) = materialize_from_gaps(old_lines, new_lines, raw_edits, gaps)
-    pdiff_core.model.LoadedFileDiff { path: path.clone(), is_binary: false, added: st.added, deleted: st.deleted, rows, split_rows, hunks, old_lines, new_lines, gaps, raw_edits }
+    let (rows, hunks, split_rows) = materialize_from_gaps(old_bytes, new_bytes, old_offsets, new_offsets, raw_edits, gaps)
+    pdiff_core.model.LoadedFileDiff { path: path.clone(), is_binary: false, added: st.added, deleted: st.deleted, max_line, rows, split_rows, hunks, raw_old: to_owned_vec(old_bytes), raw_new: to_owned_vec(new_bytes), old_offsets, new_offsets, gaps, raw_edits }
 }
 
 /// Computes line-level diff rows with default `DiffOpts` (`Exact` whitespace, `Standard` algorithm).
@@ -406,7 +429,7 @@ pub fn expand_gap(mut loaded: pdiff_core.model.LoadedFileDiff, gap_idx: u64, ste
     let hidden = g.hidden_lines()
     if hidden == 0 { return false }
     let is_top = g.old_start == 0 && g.new_start == 0
-    let is_bottom = g.old_end == loaded.old_lines.len() && g.new_end == loaded.new_lines.len()
+    let is_bottom = g.old_end == offset_line_count(loaded.old_offsets) && g.new_end == offset_line_count(loaded.new_offsets)
     let next_gaps: Vec<pdiff_core.model.ContextGap> = []
     for i in 0u64..loaded.gaps.len() {
         if i != gap_idx { next_gaps.push(loaded.gaps[i]) } else if hidden > step {
@@ -484,21 +507,30 @@ pub fn search_diff(loaded: pdiff_core.model.LoadedFileDiff, query: str) -> Vec<p
     out
 }
 
-/// Returns indices into `matches` (sorted by `row_idx`) that fall on `row_idx`.
-pub fn row_matches(matches: Vec<pdiff_core.model.SearchMatch>, row_idx: u64) -> Vec<u64> {
+/// Returns the contiguous half-open index range `(lo, hi)` into `matches` (sorted by `row_idx`)
+/// for entries falling on `row_idx` (zero heap allocation).
+pub fn row_matches_range(matches: Vec<pdiff_core.model.SearchMatch>, row_idx: u64) -> (u64, u64) {
     let n = matches.len()
-    if n == 0 { return [] }
+    if n == 0 { return (0, 0) }
     let lo: u64 = 0
     let hi = n
     while lo < hi {
         let mid = lo + (hi - lo) / 2
         if matches[mid].row_idx < row_idx { lo = mid + 1 } else { hi = mid }
     }
-    let out: Vec<u64> = []
-    let i = lo
-    while i < n && matches[i].row_idx == row_idx {
+    let end = lo
+    while end < n && matches[end].row_idx == row_idx {
+        end += 1
+    };
+    (lo, end)
+}
+
+/// Compatibility wrapper returning match indices as a `Vec u64` (use `row_matches_range` in new code).
+pub fn row_matches(matches: Vec<pdiff_core.model.SearchMatch>, row_idx: u64) -> Vec<u64> {
+    let (lo, hi) = row_matches_range(matches, row_idx)
+    let out: Vec<u64> = Vec.with_capacity<u64>(hi - lo)
+    for i in lo..hi {
         out.push(i)
-        i += 1
     }
     out
 }

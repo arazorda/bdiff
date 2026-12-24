@@ -1,4 +1,4 @@
---- Tests for `pdiff_core.diff_view` and `pdiff_core.source`.
+--- Tests for `pdiff_core.diff_view` and `pdiff_core.source` (100% hermetic under `MemFs`).
 module pdiff_core.source_tests
 
 import git (ObjectFormat, ObjectKind, Oid)
@@ -9,18 +9,75 @@ import pdiff_core.diff_view (
 )
 
 import pdiff_core.model (
-  AlgoMode, DiffOpts, DiffRow, DiffRowKind, DiffTarget, FileStatus, FileSummary, HunkAnchor,
-  IntralineSpan, SpaceMode, SplitRow,
+  AlgoMode, DiffOpts, DiffRow, DiffRowKind, DiffTarget, FileStatus, HunkAnchor, IntralineSpan,
+  SpaceMode, SplitRow,
 )
 
 import pdiff_core.patch (format_pr_title)
 
 import pdiff_core.source (
   DEFAULT_CONTEXT, SourceError, line_similarity_pct, load_file_diff_with, load_session,
-  load_untracked_files, load_working_tree_tracked, pair_renames_pure,
+  load_untracked_files, load_working_tree_tracked,
 )
 
-import std.sys (Fs, MemFs, write_text)
+import std.bytes (Bytes)
+import std.compress.deflate (adler32)
+import std.sys (Fs, IoError, MemFs, write_text)
+
+--- Minimal RFC-1950 stored-block zlib framing for writing loose Git objects in `MemFs`.
+def zlib_store(raw : [u8]) -> Bytes =
+  let n = raw.len
+  let out = Bytes.with_capacity(n + 11)
+  out.push_byte(0x78u8)
+  out.push_byte(0x01u8)
+  out.push_byte(0x01u8)
+  out.push_byte((n & 0xFF).to_u8())
+  out.push_byte(((n >> 8) & 0xFF).to_u8())
+  let nlen = (~n) & 0xFFFF
+  out.push_byte((nlen & 0xFF).to_u8())
+  out.push_byte(((nlen >> 8) & 0xFF).to_u8())
+  out.push_bytes(raw)
+  let adl = adler32(raw)
+  out.push_byte(((adl >> 24) & 0xFF).to_u8())
+  out.push_byte(((adl >> 16) & 0xFF).to_u8())
+  out.push_byte(((adl >> 8) & 0xFF).to_u8())
+  out.push_byte((adl & 0xFF).to_u8())
+  out
+
+def write_git_obj(repo_dir : str, kind : ObjectKind, payload : [u8]) -> Oid
+  needs Fs
+  fails IoError =
+  let oid = Oid.hash_object(ObjectFormat.Sha1, kind, payload)
+  let raw = Bytes.with_capacity(payload.len + 32)
+  raw.push_str("${kind.name()} ${payload.len}")
+  raw.push_byte(0u8)
+  raw.push_bytes(payload)
+  let hex = oid.to_hex()
+  let dir = "${repo_dir}/.git/objects/${hex[0..2]}"
+  Fs.make_dir_all(dir)?
+  let z = zlib_store(raw.view_of())
+  Fs.write("${dir}/${hex[2..40]}", z.into_vec())?
+  oid
+
+def write_git_tree(repo_dir : str, entries : Vec (str, Oid)) -> Oid
+  needs Fs
+  fails IoError =
+  let buf = Bytes.new()
+  for (name, oid) in entries
+    buf.push_str("100644 ${name}")
+    buf.push_byte(0u8)
+    for i in 0u64..20u64
+      buf.push_byte(oid.byte(i))
+  write_git_obj(repo_dir, ObjectKind.Tree, buf.view_of())?
+
+def write_git_commit(repo_dir : str, tree : Oid, parent : Option Oid, msg : str) -> Oid
+  needs Fs
+  fails IoError =
+  let buf = Bytes.new()
+  buf.push_str("tree ${tree.to_hex()}\n")
+  if parent is .Some(p) then buf.push_str("parent ${p.to_hex()}\n")
+  buf.push_str("author Test <t@example.com> 1700000000 +0000\ncommitter Test <t@example.com> 1700000000 +0000\n\n${msg}\n")
+  write_git_obj(repo_dir, ObjectKind.Commit, buf.view_of())?
 
 test "build_file_diff groups distant changes into separate hunks with accurate anchors" =
   let old_txt = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n"
@@ -28,6 +85,7 @@ test "build_file_diff groups distant changes into separate hunks with accurate a
   let d = build_file_diff("multi.txt", old_txt, new_txt, 1)
   assert d.added == 2
   assert d.deleted == 2
+  assert d.max_line == 12
   assert d.hunks.len() == 2
   assert d.hunks[0].row_idx == 0
   assert d.hunks[0].header == "@@ -1,2 +1,2 @@"
@@ -127,27 +185,50 @@ test "load_session handles unborn git repository with untracked file under MemFs
     assert staged.title == "Staged (main)"
     assert staged.files.is_empty()
 
-test "load_session and load_file_diff inspect real mlblood git repository" =
-  provide std.sys.SystemFs
-    let head_session = load_session("/Users/givigelashvili/Development/mlblood", .Commit { rev = "HEAD" })?
-    assert head_session.repo_root.len() > 0
-    assert head_session.title.len() > 0
-    if head_session.files.len() > 0 then
-      let loaded = load_file_diff_with(head_session, 0, DEFAULT_CONTEXT, DiffOpts {})?
-      assert loaded.path == head_session.files[0].path
-      assert loaded.rows.len() > 0
-    let wt_session = load_session("/Users/givigelashvili/Development/mlblood", .WorkingTree)?
-    assert wt_session.repo_root.len() > 0
-    let staged_session = load_session("/Users/givigelashvili/Development/mlblood", .Staged)?
-    assert staged_session.repo_root.len() > 0
-    let range_session = load_session("/Users/givigelashvili/Development/mlblood", .Range { from = "HEAD~1", to = "HEAD" })?
-    assert range_session.title == "HEAD~1..HEAD"
-    assert range_session.files.len() == head_session.files.len()
-    let bad_rev = case try load_session("/Users/givigelashvili/Development/mlblood", .Commit { rev = "definitely-not-a-real-rev-xyz999" }) of
+test "load_session handles Commit, Range, MergeBase, BadRevision, and Pass-1/Pass-2 renames hermetically" =
+  provide MemFs
+    Fs.make_dir_all("/r/.git/refs/heads")?
+    -- Base commit c1: exact.mbl, moved.mbl, gone.mbl
+    let b_exact = write_git_obj("/r", .Blob, "identical\n")?
+    let b_moved_old = write_git_obj("/r", .Blob, "a\nb\nc\nd\ne\n")?
+    let b_gone = write_git_obj("/r", .Blob, "foo\nbar\nbaz\n")?
+    let t1 = write_git_tree("/r", [("exact.mbl", b_exact), ("gone.mbl", b_gone), ("moved.mbl", b_moved_old)])?
+    let c1 = write_git_commit("/r", t1, .None, "base commit")?
+    -- Branch main advances to c2 (edits exact.mbl)
+    let b_exact_main = write_git_obj("/r", .Blob, "identical\nmain line\n")?
+    let t_main = write_git_tree("/r", [("exact.mbl", b_exact_main), ("gone.mbl", b_gone), ("moved.mbl", b_moved_old)])?
+    let c_main = write_git_commit("/r", t_main, .Some(c1), "main edit")?
+    -- Feature branch from c1: renames exact.mbl -> exact_new.mbl (100%), moved.mbl -> moved_new.mbl (80%), replaces gone.mbl with unrelated fresh.mbl
+    let b_moved_new = write_git_obj("/r", .Blob, "a\nb\nc\nd\nE\n")?
+    let b_fresh = write_git_obj("/r", .Blob, "111\n222\n333\n")?
+    let t_feat = write_git_tree("/r", [("exact_new.mbl", b_exact), ("fresh.mbl", b_fresh), ("moved_new.mbl", b_moved_new)])?
+    let c_feat = write_git_commit("/r", t_feat, .Some(c1), "feature renames")?
+    write_text("/r/.git/HEAD", "ref: refs/heads/feat\n")?
+    write_text("/r/.git/refs/heads/main", "${c_main.to_hex()}\n")?
+    write_text("/r/.git/refs/heads/feat", "${c_feat.to_hex()}\n")?
+    -- Commit HEAD detects exact (100%) + edited (80%) renames and keeps unrelated files separate
+    let head_s = load_session("/r", .Commit { rev = "HEAD" })?
+    assert head_s.title.contains("feature renames")
+    assert head_s.files.len() == 4
+    assert head_s.files[0].path == "exact_new.mbl" and head_s.files[0].status == FileStatus.Renamed and head_s.files[0].similarity == 100 and head_s.files[0].old_path == .Some("exact.mbl")
+    assert head_s.files[1].path == "fresh.mbl" and head_s.files[1].status == FileStatus.Added
+    assert head_s.files[2].path == "gone.mbl" and head_s.files[2].status == FileStatus.Deleted
+    assert head_s.files[3].path == "moved_new.mbl" and head_s.files[3].status == FileStatus.Renamed and head_s.files[3].similarity == 80 and head_s.files[3].old_path == .Some("moved.mbl")
+    let loaded = load_file_diff_with(head_s, 3, DEFAULT_CONTEXT, DiffOpts {})?
+    assert loaded.added == 1 and loaded.deleted == 1
+    -- Range main..feat vs MergeBase main...feat (merge-base is c1, so main's edit is excluded in MergeBase!)
+    let range_s = load_session("/r", .Range { from = "main", to = "feat" })?
+    assert range_s.title == "main..feat"
+    let mb_s = load_session("/r", .MergeBase { from = "main", to = "feat" })?
+    assert mb_s.title == "main...feat" and mb_s.files.len() == head_s.files.len()
+    -- BadRevision is cleanly classified
+    let bad_rev = case try load_session("/r", .Commit { rev = "no-such-rev-xyz" }) of
       .Ok(_) -> false
       .Err(SourceError.BadRevision { .. }) -> true
       .Err(_) -> false
     assert bad_rev
+    assert line_similarity_pct("a\nb\nc\nd\n", "a\nb\nc\nX\n") == 75
+    assert line_similarity_pct("foo\n", "bar\n") == 0
 
 test "compute_intraline highlights changed identifiers and multi-token edits" =
   let (old_sp, new_sp) = compute_intraline("let count = old_val + 1", "let count = new_val + 1")
@@ -261,50 +342,6 @@ test "build_file_diff_with supports IgnoreAll whitespace and Minimal algorithm" 
   assert ignored.rows[0].text == "No text differences"
   let minimal = build_file_diff_with("min.mbl", "a\nb\nc\nd\n", "a\nx\nc\nd\n", 3, DiffOpts { algo = AlgoMode.Minimal })
   assert minimal.added == 1 and minimal.deleted == 1
-
-test "pair_renames_pure detects exact OID, edited >=50%, and keeps <50% separate" =
-  let oid_same = Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, "identical\n")
-  let oid_old_edit = Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, "a\nb\nc\nd\ne\n")
-  let oid_new_edit = Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, "a\nb\nc\nd\nE\n")
-  let oid_unrel_a = Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, "foo\nbar\nbaz\n")
-  let oid_unrel_b = Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, "111\n222\n333\n")
-  let files : Vec FileSummary = [
-    FileSummary { path = "old/exact.mbl", status = .Deleted, old_oid = .Some(oid_same) },
-    FileSummary { path = "new/exact.mbl", status = .Added, new_oid = .Some(oid_same) },
-    FileSummary { path = "old/moved.mbl", status = .Deleted, old_oid = .Some(oid_old_edit) },
-    FileSummary { path = "new/moved.mbl", status = .Added, new_oid = .Some(oid_new_edit) },
-    FileSummary { path = "old/gone.mbl", status = .Deleted, old_oid = .Some(oid_unrel_a) },
-    FileSummary { path = "new/fresh.mbl", status = .Added, new_oid = .Some(oid_unrel_b) },
-  ]
-  let b_old_edit : Vec u8 = ['a', '\n', 'b', '\n', 'c', '\n', 'd', '\n', 'e', '\n']
-  let b_new_edit : Vec u8 = ['a', '\n', 'b', '\n', 'c', '\n', 'd', '\n', 'E', '\n']
-  let b_unrel_a : Vec u8 = ['f', 'o', 'o', '\n', 'b', 'a', 'r', '\n']
-  let b_unrel_b : Vec u8 = ['1', '1', '1', '\n', '2', '2', '2', '\n']
-  let del_texts : Vec (Option (Vec u8)) = [.None, .Some(b_old_edit), .Some(b_unrel_a)]
-  let add_texts : Vec (Option (Vec u8)) = [.None, .Some(b_new_edit), .Some(b_unrel_b)]
-  pair_renames_pure(mut files, del_texts, add_texts, false)
-  assert files.len() == 4
-  assert files[0].path == "new/exact.mbl"
-  assert files[0].status == FileStatus.Renamed
-  assert files[0].old_path == .Some("old/exact.mbl")
-  assert files[0].similarity == 100
-  assert files[1].path == "new/fresh.mbl" and files[1].status == FileStatus.Added
-  assert files[2].path == "new/moved.mbl"
-  assert files[2].status == FileStatus.Renamed
-  assert files[2].old_path == .Some("old/moved.mbl")
-  assert files[2].similarity == 80
-  assert files[3].path == "old/gone.mbl" and files[3].status == FileStatus.Deleted
-  assert line_similarity_pct("a\nb\nc\nd\n", "a\nb\nc\nX\n") == 75
-  assert line_similarity_pct("foo\n", "bar\n") == 0
-
-test "load_session MergeBase and load_file_diff_with work on real mlblood repo" =
-  provide std.sys.SystemFs
-    let mb = load_session("/Users/givigelashvili/Development/mlblood", .MergeBase { from = "HEAD~1", to = "HEAD" })?
-    assert mb.title == "HEAD~1...HEAD"
-    if mb.files.len() > 0 then
-      let loaded = load_file_diff_with(mb, 0, DEFAULT_CONTEXT, DiffOpts { space = SpaceMode.IgnoreAll, algo = AlgoMode.Minimal })?
-      assert loaded.path == mb.files[0].path
-      assert loaded.rows.len() > 0
 
 test "load_session and load_file_diff support /dev/null FilePair for git difftool" =
   provide MemFs

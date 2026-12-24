@@ -22,6 +22,17 @@ def octal_or_default(mode : u32) -> str =
 -- Single-hunk Git patch builder (for `git apply --cached` / `--cached -R`)
 -- ---------------------------------------------------------------------------
 
+def push_patch_line(mut out : Bytes, pfx : u8, raw : [u8], offsets : Vec u64, line_opt : Option u64, fallback_text : str) =
+  out.push_byte(pfx)
+  if line_opt is .Some(lno) and lno > 0 and lno < offsets.len() then
+    let seg = raw[offsets[lno - 1]..offsets[lno]]
+    out.push_bytes(seg)
+    if seg.len == 0 or seg[seg.len - 1] != '\n' then
+      out.push_str("\n\\ No newline at end of file\n")
+  else
+    out.push_str(fallback_text)
+    out.push_byte('\n')
+
 --- Builds a valid single-hunk Git unified patch for `loaded.hunks[hunk_idx]`.
 pub def build_hunk_patch(summary : FileSummary, loaded : LoadedFileDiff, hunk_idx : u64, reverse : bool) -> Option str =
   if loaded.is_binary or hunk_idx >= loaded.hunks.len() then return .None
@@ -70,17 +81,15 @@ pub def build_hunk_patch(summary : FileSummary, loaded : LoadedFileDiff, hunk_id
   else
     out.push_str("--- a/${old_path}\n+++ b/${new_path}\n")
   out.push_str("${format_hunk_header(a_start, old_count, b_start, new_count)}\n")
+  let raw_old = loaded.raw_old.view_of()
+  let raw_new = loaded.raw_new.view_of()
   for idx in (start_row + 1)..r
     let row = loaded.rows[idx]
-    let pfx : u8 = case row.kind of
-      .Context -> ' '
-      .Deleted -> '-'
-      .Added   -> '+'
-      _        -> 0u8
-    if pfx != 0u8 then
-      out.push_byte(pfx)
-      out.push_str(row.text)
-      out.push_byte('\n')
+    case row.kind of
+      .Context -> push_patch_line(mut out, ' ', raw_old, loaded.old_offsets, row.old_line, row.text)
+      .Deleted -> push_patch_line(mut out, '-', raw_old, loaded.old_offsets, row.old_line, row.text)
+      .Added   -> push_patch_line(mut out, '+', raw_new, loaded.new_offsets, row.new_line, row.text)
+      _        -> ()
   .Some(from_utf8_lossy(out.view_of()))
 
 -- ---------------------------------------------------------------------------
@@ -321,6 +330,7 @@ pub def parse_conflict_file(path : str, bytes : [u8]) -> LoadedFileDiff =
     is_binary = false,
     added = theirs_total,
     deleted = ours_total,
+    max_line = line_no,
     rows,
     split_rows,
     hunks,

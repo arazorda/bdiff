@@ -47,7 +47,13 @@ def split_path_parts(path : str) -> (Vec str, str) =
   (dirs, path.clone())
 
 def find_child_dir(nodes : Vec BuildNode, parent_id : u64, seg : str) -> Option u64 =
-  for cid in nodes[parent_id].children
+  let kids = nodes[parent_id].children
+  let n = kids.len()
+  if n > 0 then
+    let last = kids[n - 1]
+    if nodes[last].is_dir and nodes[last].label == seg then return .Some(last)
+  for i in 0u64..n
+    let cid = kids[i]
     if nodes[cid].is_dir and nodes[cid].label == seg then return .Some(cid)
   .None
 
@@ -243,22 +249,19 @@ pub def FileTree.update_file_stats(mut t : FileTree, fidx, added, deleted : u64)
     t.deleted[p] = sum_d
     cur = t.parent[p]
 
-def fuzzy_rank(lines : Vec str, query : str) -> Vec FuzzyHit =
+--- Fuzzy-filters `files` by path using `pkg/fuzzy` smart-case ranking.
+pub def fuzzy_filter_files(files : Vec FileSummary, query : str) -> Vec FuzzyHit =
   if query.trim().is_empty() then
-    let out : Vec FuzzyHit = Vec.with_capacity @FuzzyHit(lines.len())
-    for i in 0u64..lines.len()
+    let out : Vec FuzzyHit = Vec.with_capacity @FuzzyHit(files.len())
+    for i in 0u64..files.len()
       out.push(FuzzyHit { idx = i, score = 0 })
     return out
+  let lines : Vec str = Vec.with_capacity @str(files.len())
+  for f in files
+    lines.push(f.path.clone())
   let m = Matcher.new(CaseMode.Smart)
   let ranked = m.rank_lines(query, lines.view_of(), 0, QueryMode.Fuzzy)
   let out : Vec FuzzyHit = Vec.with_capacity @FuzzyHit(ranked.len())
   for r in ranked
     out.push(FuzzyHit { idx = r.index, score = r.score })
   out
-
---- Fuzzy-filters `files` by path using `pkg/fuzzy` smart-case ranking.
-pub def fuzzy_filter_files(files : Vec FileSummary, query : str) -> Vec FuzzyHit =
-  let lines : Vec str = Vec.with_capacity @str(files.len())
-  for f in files
-    lines.push(f.path.clone())
-  fuzzy_rank(lines, query)

@@ -9,7 +9,7 @@ import pdiff_core.model (
   LineEdit, LoadedFileDiff, SearchMatch, SpaceMode, SplitRow,
 )
 
-import std.bytes (eq as bytes_eq, find_byte)
+import std.bytes (Bytes, eq as bytes_eq, find_byte)
 import std.text (ascii_lower, from_utf8_lossy)
 
 --- Default number of hidden lines revealed per interactive context expansion step.
@@ -221,17 +221,34 @@ pub def build_split_rows(mut rows : Vec DiffRow, mut hunks : Vec HunkAnchor) -> 
 -- Line-diff materialization & interactive context expansion
 -- ---------------------------------------------------------------------------
 
-def split_display_lines(data : [u8]) -> Vec str =
-  let lines : Vec str = []
+def to_owned_vec(data : [u8]) -> Vec u8 =
+  let buf = Bytes.with_capacity(data.len)
+  buf.push_bytes(data)
+  buf.into_vec()
+
+--- Computes byte start offsets for every line in `data` with trailing sentinel `data.len`.
+--- Line count is `offsets.len() - 1`; line `idx` spans `data[offsets[idx]..offsets[idx + 1]]`.
+pub def compute_line_offsets(data : [u8]) -> Vec u64 =
+  let offsets : Vec u64 = [0u64]
   let pos : u64 = 0
   let n = data.len
   while pos < n
     let nl = find_byte(data, pos, n, '\n')
-    let hi = if nl < n then nl else n
-    let end = if hi > pos and data[hi - 1] == '\r' then hi - 1 else hi
-    lines.push(from_utf8_lossy(data[pos..end]))
-    pos = if nl < n then nl + 1 else n
-  lines
+    let next = if nl < n then nl + 1 else n
+    offsets.push(next)
+    pos = next
+  offsets
+
+def offset_line_count(offsets : Vec u64) -> u64 =
+  if offsets.len() > 0 then offsets.len() - 1 else 0
+
+--- Extracts 0-based line `idx` from `raw` using `offsets`, stripping trailing `\n` / `\r\n`.
+pub def display_line_at(raw : [u8], offsets : Vec u64, idx : u64) -> str =
+  let lo = offsets[idx]
+  let hi = offsets[idx + 1]
+  if hi > lo and raw[hi - 1] == '\n' then hi -= 1
+  if hi > lo and raw[hi - 1] == '\r' then hi -= 1
+  from_utf8_lossy(raw[lo..hi])
 
 def convert_edits(edits : Vec Edit) -> Vec LineEdit =
   let out : Vec LineEdit = Vec.with_capacity @LineEdit(edits.len())
@@ -260,7 +277,8 @@ def initial_gaps(raw_edits : Vec LineEdit, context : u64) -> Vec ContextGap =
   gaps
 
 def emit_hunk_segment(
-  old_lines, new_lines : Vec str,
+  raw_old, raw_new : [u8],
+  old_offsets, new_offsets : Vec u64,
   raw_edits : Vec LineEdit,
   mut ei : u64,
   seg_a0, seg_a1, seg_b0, seg_b1 : u64,
@@ -287,26 +305,27 @@ def emit_hunk_segment(
         let hi = if e.a_start + e.a_len < seg_a1 then e.a_start + e.a_len else seg_a1
         let offset = lo - e.a_start
         for k in 0u64..(hi - lo)
-          rows.push(DiffRow.context(lo + k + 1, e.b_start + offset + k + 1, old_lines[lo + k]))
+          rows.push(DiffRow.context(lo + k + 1, e.b_start + offset + k + 1, display_line_at(raw_old, old_offsets, lo + k)))
         if e.a_start + e.a_len <= seg_a1 then ei += 1 else break
       .Delete ->
         if e.a_start >= seg_a1 then break
         for k in 0u64..e.a_len
-          rows.push(DiffRow.deleted(e.a_start + k + 1, old_lines[e.a_start + k]))
+          rows.push(DiffRow.deleted(e.a_start + k + 1, display_line_at(raw_old, old_offsets, e.a_start + k)))
         ei += 1
       .Insert ->
         if e.b_start >= seg_b1 then break
         for k in 0u64..e.b_len
-          rows.push(DiffRow.added(e.b_start + k + 1, new_lines[e.b_start + k]))
+          rows.push(DiffRow.added(e.b_start + k + 1, display_line_at(raw_new, new_offsets, e.b_start + k)))
         ei += 1
 
 def materialize_from_gaps(
-  old_lines, new_lines : Vec str,
+  raw_old, raw_new : [u8],
+  old_offsets, new_offsets : Vec u64,
   raw_edits : Vec LineEdit,
   gaps : Vec ContextGap,
 ) -> (Vec DiffRow, Vec HunkAnchor, Vec SplitRow) =
-  let old_n = old_lines.len()
-  let new_n = new_lines.len()
+  let old_n = offset_line_count(old_offsets)
+  let new_n = offset_line_count(new_offsets)
   let rows : Vec DiffRow = []
   let hunks : Vec HunkAnchor = []
   let ei : u64 = 0
@@ -319,19 +338,19 @@ def materialize_from_gaps(
     let g_new_start = gaps[gi].new_start
     let g_new_end = gaps[gi].new_end
     if g_old_start > cur_a or g_new_start > cur_b then
-      emit_hunk_segment(old_lines, new_lines, raw_edits, mut ei, cur_a, g_old_start, cur_b, g_new_start, pending_gap, mut rows, mut hunks)
+      emit_hunk_segment(raw_old, raw_new, old_offsets, new_offsets, raw_edits, mut ei, cur_a, g_old_start, cur_b, g_new_start, pending_gap, mut rows, mut hunks)
     cur_a = g_old_end
     cur_b = g_new_end
     pending_gap = .Some(gi)
   if cur_a < old_n or cur_b < new_n then
-    emit_hunk_segment(old_lines, new_lines, raw_edits, mut ei, cur_a, old_n, cur_b, new_n, pending_gap, mut rows, mut hunks)
+    emit_hunk_segment(raw_old, raw_new, old_offsets, new_offsets, raw_edits, mut ei, cur_a, old_n, cur_b, new_n, pending_gap, mut rows, mut hunks)
   else if pending_gap is .Some(gi) then
     rows.push(DiffRow { kind = .HunkHeader, text = "···", gap_idx = .Some(gi) })
   let split_rows = build_split_rows(mut rows, mut hunks)
   (rows, hunks, split_rows)
 
 def rebuild_with_gaps(mut loaded : LoadedFileDiff, move next_gaps : Vec ContextGap) =
-  let (rows, hunks, split_rows) = materialize_from_gaps(loaded.old_lines, loaded.new_lines, loaded.raw_edits, next_gaps)
+  let (rows, hunks, split_rows) = materialize_from_gaps(loaded.raw_old.view_of(), loaded.raw_new.view_of(), loaded.old_offsets, loaded.new_offsets, loaded.raw_edits, next_gaps)
   loaded.gaps = next_gaps
   loaded.rows = rows
   loaded.hunks = hunks
@@ -352,21 +371,27 @@ pub def build_file_diff_with(path : str, old_bytes, new_bytes : [u8], context : 
   let cmp = compare(old_bytes, new_bytes, lib_opts, context)
   let st = stats(cmp.edits.view_of())
   if st.added == 0 and st.deleted == 0 then return LoadedFileDiff.notice(path, "No text differences")
-  let old_lines = split_display_lines(old_bytes)
-  let new_lines = split_display_lines(new_bytes)
+  let old_offsets = compute_line_offsets(old_bytes)
+  let new_offsets = compute_line_offsets(new_bytes)
+  let old_n = offset_line_count(old_offsets)
+  let new_n = offset_line_count(new_offsets)
+  let max_line = if old_n > new_n then old_n else new_n
   let raw_edits = convert_edits(cmp.edits)
   let gaps = initial_gaps(raw_edits, context)
-  let (rows, hunks, split_rows) = materialize_from_gaps(old_lines, new_lines, raw_edits, gaps)
+  let (rows, hunks, split_rows) = materialize_from_gaps(old_bytes, new_bytes, old_offsets, new_offsets, raw_edits, gaps)
   LoadedFileDiff {
     path = path.clone(),
     is_binary = false,
     added = st.added,
     deleted = st.deleted,
+    max_line,
     rows,
     split_rows,
     hunks,
-    old_lines,
-    new_lines,
+    raw_old = to_owned_vec(old_bytes),
+    raw_new = to_owned_vec(new_bytes),
+    old_offsets,
+    new_offsets,
     gaps,
     raw_edits,
   }
@@ -384,7 +409,7 @@ pub def expand_gap(mut loaded : LoadedFileDiff, gap_idx, step : u64) -> bool =
   let hidden = g.hidden_lines()
   if hidden == 0 then return false
   let is_top = g.old_start == 0 and g.new_start == 0
-  let is_bottom = g.old_end == loaded.old_lines.len() and g.new_end == loaded.new_lines.len()
+  let is_bottom = g.old_end == offset_line_count(loaded.old_offsets) and g.new_end == offset_line_count(loaded.new_offsets)
   let next_gaps : Vec ContextGap = []
   for i in 0u64..loaded.gaps.len()
     if i != gap_idx then next_gaps.push(loaded.gaps[i])
@@ -459,18 +484,25 @@ pub def search_diff(loaded : LoadedFileDiff, query : str) -> Vec SearchMatch =
       else pos += 1
   out
 
---- Returns indices into `matches` (sorted by `row_idx`) that fall on `row_idx`.
-pub def row_matches(matches : Vec SearchMatch, row_idx : u64) -> Vec u64 =
+--- Returns the contiguous half-open index range `(lo, hi)` into `matches` (sorted by `row_idx`)
+--- for entries falling on `row_idx` (zero heap allocation).
+pub def row_matches_range(matches : Vec SearchMatch, row_idx : u64) -> (u64, u64) =
   let n = matches.len()
-  if n == 0 then return []
+  if n == 0 then return (0, 0)
   let lo : u64 = 0
   let hi = n
   while lo < hi
     let mid = lo + (hi - lo) / 2
     if matches[mid].row_idx < row_idx then lo = mid + 1 else hi = mid
-  let out : Vec u64 = []
-  let i = lo
-  while i < n and matches[i].row_idx == row_idx
+  let end = lo
+  while end < n and matches[end].row_idx == row_idx
+    end += 1
+  (lo, end)
+
+--- Compatibility wrapper returning match indices as a `Vec u64` (use `row_matches_range` in new code).
+pub def row_matches(matches : Vec SearchMatch, row_idx : u64) -> Vec u64 =
+  let (lo, hi) = row_matches_range(matches, row_idx)
+  let out : Vec u64 = Vec.with_capacity @u64(hi - lo)
+  for i in lo..hi
     out.push(i)
-    i += 1
   out

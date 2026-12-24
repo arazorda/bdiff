@@ -1,7 +1,7 @@
 --- Tests for `pdiff_core.tree` (SoA file tree + compaction + fuzzy filters) and in-diff search.
 module pdiff_core.tree_tests
 
-import pdiff_core.diff_view (build_file_diff, row_matches, search_diff)
+import pdiff_core.diff_view (build_file_diff, row_matches_range, search_diff)
 import pdiff_core.model (FileSummary)
 import pdiff_core.tree (FileTree, fuzzy_filter_files)
 
@@ -89,11 +89,11 @@ test "search_diff finds case-insensitive matches across unified and split rows" 
   assert matches[2].start == 5 and matches[2].end == 8
   assert matches[3].row_idx == 4 and matches[3].split_row_idx == 3
   assert matches[3].start == 0 and matches[3].end == 3
-  assert row_matches(matches, 0).is_empty()
-  assert row_matches(matches, 1) == [0, 1]
-  assert row_matches(matches, 2).is_empty()
-  assert row_matches(matches, 3) == [2]
-  assert row_matches(matches, 4) == [3]
+  assert row_matches_range(matches, 0) == (0, 0)
+  assert row_matches_range(matches, 1) == (0, 2)
+  assert row_matches_range(matches, 2) == (2, 2)
+  assert row_matches_range(matches, 3) == (2, 3)
+  assert row_matches_range(matches, 4) == (3, 4)
 
 test "FileTree.build_filtered hides viewed files while preserving original file_idx" =
   let files : Vec FileSummary = [

@@ -127,6 +127,7 @@ record FileAcc
   new_mode       : u32 = 0
   added          : u64 = 0
   deleted        : u64 = 0
+  max_line       : u64 = 0
   rows           : Vec DiffRow = []
   hunks          : Vec HunkAnchor = []
 
@@ -153,7 +154,7 @@ def flush_file(move acc : FileAcc, mut summaries : Vec FileSummary, mut diffs : 
       let rows = acc.rows
       let hunks = acc.hunks
       let split_rows = build_split_rows(mut rows, mut hunks)
-      LoadedFileDiff { path = path.clone(), is_binary = false, added = acc.added, deleted = acc.deleted, rows, split_rows, hunks }
+      LoadedFileDiff { path = path.clone(), is_binary = false, added = acc.added, deleted = acc.deleted, max_line = acc.max_line, rows, split_rows, hunks }
   summaries.push(FileSummary {
     path,
     status,
@@ -232,14 +233,18 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
         acc.rows.push(DiffRow { kind = .HunkHeader, text = full_hdr })
       PatchRow.Context { old_line, new_line, text, .. } ->
         if acc.active then
+          if old_line > acc.max_line then acc.max_line = old_line
+          if new_line > acc.max_line then acc.max_line = new_line
           acc.rows.push(DiffRow { kind = .Context, old_line = .Some(old_line), new_line = .Some(new_line), text = from_utf8_lossy(text.slice(raw)) })
       PatchRow.Delete { old_line, text, .. } ->
         if acc.active then
           acc.deleted += 1
+          if old_line > acc.max_line then acc.max_line = old_line
           acc.rows.push(DiffRow { kind = .Deleted, old_line = .Some(old_line), text = from_utf8_lossy(text.slice(raw)) })
       PatchRow.Add { new_line, text, .. } ->
         if acc.active then
           acc.added += 1
+          if new_line > acc.max_line then acc.max_line = new_line
           acc.rows.push(DiffRow { kind = .Added, new_line = .Some(new_line), text = from_utf8_lossy(text.slice(raw)) })
       PatchRow.NoNewline { .. } -> ()
   flush_file(move acc, mut summaries, mut diffs)

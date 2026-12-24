@@ -5,6 +5,20 @@ priv fn octal_or_default(mode: u32) -> str {
     git.diff.format_octal_mode(if mode == 0 { 0o100644u32 } else { mode })
 }
 
+priv fn push_patch_line(mut out: std.bytes.Bytes, pfx: u8, raw: [u8], offsets: Vec<u64>, line_opt: Option<u64>, fallback_text: str) {
+    out.push_byte(pfx)
+    if (line_opt is .Some(lno)) && lno > 0 && lno < offsets.len() {
+        let seg = raw[offsets[lno - 1]..offsets[lno]]
+        out.push_bytes(seg)
+        if seg.len == 0 || seg[seg.len - 1] != '\n' {
+            out.push_str("\n\\ No newline at end of file\n")
+        }
+    } else {
+        out.push_str(fallback_text)
+        out.push_byte('\n')
+    }
+}
+
 /// Builds a valid single-hunk Git unified patch for `loaded.hunks[hunk_idx]`.
 pub fn build_hunk_patch(summary: pdiff_core.model.FileSummary, loaded: pdiff_core.model.LoadedFileDiff, hunk_idx: u64, reverse: bool) -> Option<str> {
     if loaded.is_binary || hunk_idx >= loaded.hunks.len() { return .None }
@@ -59,18 +73,15 @@ pub fn build_hunk_patch(summary: pdiff_core.model.FileSummary, loaded: pdiff_cor
         out.push_str("--- a/${old_path}\n+++ b/${new_path}\n")
     }
     out.push_str("${pdiff_core.diff_view.format_hunk_header(a_start, old_count, b_start, new_count)}\n")
+    let raw_old = loaded.raw_old.view_of()
+    let raw_new = loaded.raw_new.view_of()
     for idx in (start_row + 1)..r {
         let row = loaded.rows[idx]
-        let pfx: u8 = match row.kind {
-            .Context => ' ',
-            .Deleted => '-',
-            .Added => '+',
-            _ => 0u8,
-        }
-        if pfx != 0u8 {
-            out.push_byte(pfx)
-            out.push_str(row.text)
-            out.push_byte('\n')
+        match row.kind {
+            .Context => push_patch_line(mut out, ' ', raw_old, loaded.old_offsets, row.old_line, row.text),
+            .Deleted => push_patch_line(mut out, '-', raw_old, loaded.old_offsets, row.old_line, row.text),
+            .Added => push_patch_line(mut out, '+', raw_new, loaded.new_offsets, row.new_line, row.text),
+            _ => (),
         }
     };
     .Some(std.text.from_utf8_lossy(out.view_of()))
@@ -299,7 +310,7 @@ pub fn parse_conflict_file(path: str, bytes: [u8]) -> pdiff_core.model.LoadedFil
         hunks.push(pdiff_core.model.HunkAnchor { row_idx: start_row, split_row_idx: split_start, header: "Conflict ${bi + 1}: ${sp.ours_label} vs ${sp.theirs_label}", old_start: sp.start_line, new_start: sp.start_line })
     }
     push_context_until(bytes, mut pos, mut line_no, bytes.len, mut rows, mut split_rows)
-    pdiff_core.model.LoadedFileDiff { path: path.clone(), is_binary: false, added: theirs_total, deleted: ours_total, rows, split_rows, hunks, conflicts }
+    pdiff_core.model.LoadedFileDiff { path: path.clone(), is_binary: false, added: theirs_total, deleted: ours_total, max_line: line_no, rows, split_rows, hunks, conflicts }
 }
 
 /// Resolves ONLY conflict block `block_idx` in `content` using `choice` (`Ours`, `Theirs`, `Both`).

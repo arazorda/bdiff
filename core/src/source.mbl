@@ -75,15 +75,6 @@ def status_from_delta(kind : gdiff.DeltaKind) -> FileStatus =
     gdiff.DeltaKind.Modified    -> .Modified
     gdiff.DeltaKind.TypeChanged -> .TypeChanged
 
-def status_from_worktree(wt : gstatus.WorktreeState) -> FileStatus =
-  case wt of
-    gstatus.WorktreeState.Added -> .Added
-    gstatus.WorktreeState.Deleted -> .Deleted
-    gstatus.WorktreeState.Modified -> .Modified
-    gstatus.WorktreeState.TypeChanged -> .TypeChanged
-    gstatus.WorktreeState.Untracked | gstatus.WorktreeState.Ignored -> .Untracked
-    gstatus.WorktreeState.Unchanged -> .Modified
-
 def stat_optional(path : str) -> Option Stat
   needs Fs
   fails IoError =
@@ -134,7 +125,7 @@ def resolve_head_tree(repo : grepo.Repo, mut store : gobj.Store) -> Option grepo
     .Some(hid) -> .Some(store.peel_to_tree(hid)?)
 
 -- ---------------------------------------------------------------------------
--- Rename detection (Pass 1: exact OID, Pass 2: bounded line-hash similarity)
+-- Rename detection (Pass 1: exact OID, Pass 2: bounded on-read line-hash similarity)
 -- ---------------------------------------------------------------------------
 
 @overflow(wrap)
@@ -213,27 +204,57 @@ def make_renamed(del_f, add_f : FileSummary, similarity : u8) -> FileSummary =
     similarity,
   }
 
-def collect_rename_sides(files : Vec FileSummary, worktree_mode : bool) -> (Vec u64, Vec u64) =
+def read_blob_line_hashes(mut store : gobj.Store, oid_opt : Option grepo.Oid, mode : u32) -> Vec u64
+  needs Fs
+  fails grepo.Error, IoError =
+  if (mode & MODE_KIND_MASK) == MODE_GITLINK then return []
+  case oid_opt of
+    .None -> []
+    .Some(oid) ->
+      try
+        let hdr = store.read_header(oid)?
+        if not (hdr.kind is grepo.ObjectKind.Blob) or hdr.size > RENAME_MAX_BYTES then return []
+        let data = store.read_blob(oid)?
+        if is_binary(data.view_of()) then [] else hash_lines_sorted(data.view_of())
+      catch
+        grepo.Error.ObjectNotFound | grepo.Error.ObjectTooLarge { .. } | grepo.Error.BadObject { .. } | grepo.Error.InvalidOid | grepo.Error.DecompressFailed ->
+          []
+        _ -> rethrow
+
+def read_disk_line_hashes(repo_root, rel_path : str) -> Vec u64
+  needs Fs =
+  if repo_root.is_empty() or rel_path.is_empty() or rel_path.byte(rel_path.len() - 1) == '/' then return []
+  let abs = join_in(host_flavor(), repo_root, rel_path)
+  try
+    let st = Fs.lstat(abs)?
+    if not (st.kind is FileKind.File) or st.len > RENAME_MAX_BYTES then return []
+    let raw = Fs.read_regular_bounded(abs, RENAME_MAX_BYTES)?
+    if is_binary(raw.view_of()) then [] else hash_lines_sorted(raw.view_of())
+  catch IoError { .. } -> []
+
+def detect_renames(repo : grepo.Repo, mut store : gobj.Store, mut files : Vec FileSummary, worktree_mode : bool)
+  needs Fs
+  fails grepo.Error, IoError =
   let del_idxs : Vec u64 = []
   let add_idxs : Vec u64 = []
   for i in 0u64..files.len()
     let st = files[i].status
     if st == FileStatus.Deleted and files[i].old_oid is .Some(_) then del_idxs.push(i)
     else if st == FileStatus.Added or (worktree_mode and st == FileStatus.Untracked) then add_idxs.push(i)
-  (del_idxs, add_idxs)
-
-def run_exact_rename_pass(
-  files : Vec FileSummary,
-  del_idxs, add_idxs : Vec u64,
-  mut del_used, mut add_used, mut consumed : Vec bool,
-  mut renamed : Vec FileSummary,
-) -> (u64, u64) =
-  let rem_del = del_idxs.len()
-  let rem_add = add_idxs.len()
-  for di in 0u64..del_idxs.len()
+  let dn = del_idxs.len()
+  let an = add_idxs.len()
+  if dn == 0 or an == 0 then return
+  let del_used : Vec bool = Vec.filled @bool(dn, false)
+  let add_used : Vec bool = Vec.filled @bool(an, false)
+  let consumed : Vec bool = Vec.filled @bool(files.len(), false)
+  let renamed : Vec FileSummary = []
+  let rem_del = dn
+  let rem_add = an
+  -- Pass 1: exact OID match (100%, zero blob reads)
+  for di in 0u64..dn
     let df = del_idxs[di]
     if files[df].old_oid is .Some(d_oid) then
-      for ai in 0u64..add_idxs.len()
+      for ai in 0u64..an
         if not add_used[ai] and files[add_idxs[ai]].new_oid == .Some(d_oid) then
           let af = add_idxs[ai]
           del_used[di] = true
@@ -244,33 +265,21 @@ def run_exact_rename_pass(
           rem_del -= 1
           rem_add -= 1
           break
-  (rem_del, rem_add)
-
-def finish_rename_passes(
-  mut files : Vec FileSummary,
-  del_idxs, add_idxs : Vec u64,
-  del_texts, add_texts : Vec (Option (Vec u8)),
-  mut del_used, mut add_used, mut consumed : Vec bool,
-  mut renamed : Vec FileSummary,
-  rem_del, rem_add : u64,
-) =
-  let dn = del_idxs.len()
-  let an = add_idxs.len()
+  -- Pass 2: bounded line-hash similarity (hashes computed on read, raw bytes immediately dropped)
   if rem_del > 0 and rem_add > 0 and rem_del <= RENAME_MAX_CANDIDATES and rem_add <= RENAME_MAX_CANDIDATES then
     let del_hashes : Vec (Vec u64) = Vec.with_capacity @(Vec u64)(dn)
     for di in 0u64..dn
-      if del_used[di] or di >= del_texts.len() then del_hashes.push([])
+      if del_used[di] then del_hashes.push([])
       else
-        case del_texts[di] of
-          .Some(bytes) -> del_hashes.push(hash_lines_sorted(bytes.view_of()))
-          .None        -> del_hashes.push([])
+        let f = files[del_idxs[di]]
+        del_hashes.push(read_blob_line_hashes(mut store, f.old_oid, f.old_mode)?)
     let add_hashes : Vec (Vec u64) = Vec.with_capacity @(Vec u64)(an)
     for ai in 0u64..an
-      if add_used[ai] or ai >= add_texts.len() then add_hashes.push([])
+      if add_used[ai] then add_hashes.push([])
       else
-        case add_texts[ai] of
-          .Some(bytes) -> add_hashes.push(hash_lines_sorted(bytes.view_of()))
-          .None        -> add_hashes.push([])
+        let f = files[add_idxs[ai]]
+        if worktree_mode and not repo.bare then add_hashes.push(read_disk_line_hashes(repo.root, f.path))
+        else add_hashes.push(read_blob_line_hashes(mut store, f.new_oid, f.new_mode)?)
     let pairs : Vec RenamePair = []
     for di in 0u64..dn
       if del_used[di] or del_hashes[di].is_empty() then continue
@@ -298,71 +307,6 @@ def finish_rename_passes(
     merged.push(rf.clone())
   merged.sort_by \(a, b : FileSummary) : std.Ordering -> a.path.cmp(b.path)
   files = merged
-
---- Pure Pass-1 + Pass-2 rename pairing over `files` given pre-loaded text bytes per candidate.
-pub def pair_renames_pure(mut files : Vec FileSummary, del_texts, add_texts : Vec (Option (Vec u8)), worktree_mode : bool) =
-  let (del_idxs, add_idxs) = collect_rename_sides(files, worktree_mode)
-  if del_idxs.is_empty() or add_idxs.is_empty() then return
-  let del_used : Vec bool = Vec.filled @bool(del_idxs.len(), false)
-  let add_used : Vec bool = Vec.filled @bool(add_idxs.len(), false)
-  let consumed : Vec bool = Vec.filled @bool(files.len(), false)
-  let renamed : Vec FileSummary = []
-  let (rem_del, rem_add) = run_exact_rename_pass(files, del_idxs, add_idxs, mut del_used, mut add_used, mut consumed, mut renamed)
-  finish_rename_passes(mut files, del_idxs, add_idxs, del_texts, add_texts, mut del_used, mut add_used, mut consumed, mut renamed, rem_del, rem_add)
-
-def try_read_rename_blob(mut store : gobj.Store, oid_opt : Option grepo.Oid, mode : u32) -> Option (Vec u8)
-  needs Fs
-  fails grepo.Error, IoError =
-  if (mode & MODE_KIND_MASK) == MODE_GITLINK then return .None
-  case oid_opt of
-    .None -> .None
-    .Some(oid) ->
-      try
-        let hdr = store.read_header(oid)?
-        if not (hdr.kind is grepo.ObjectKind.Blob) or hdr.size > RENAME_MAX_BYTES then return .None
-        let data = store.read_blob(oid)?
-        if is_binary(data.view_of()) then .None else .Some(data)
-      catch
-        grepo.Error.ObjectNotFound | grepo.Error.ObjectTooLarge { .. } | grepo.Error.BadObject { .. } | grepo.Error.InvalidOid | grepo.Error.DecompressFailed ->
-          .None
-        _ -> rethrow
-
-def try_read_rename_disk(repo_root, rel_path : str) -> Option (Vec u8)
-  needs Fs =
-  if repo_root.is_empty() or rel_path.is_empty() or rel_path.byte(rel_path.len() - 1) == '/' then return .None
-  let abs = join_in(host_flavor(), repo_root, rel_path)
-  try
-    let st = Fs.lstat(abs)?
-    if not (st.kind is FileKind.File) or st.len > RENAME_MAX_BYTES then return .None
-    let raw = Fs.read_regular_bounded(abs, RENAME_MAX_BYTES)?
-    if is_binary(raw.view_of()) then .None else .Some(raw.into_vec())
-  catch IoError { .. } -> .None
-
-def detect_renames(repo : grepo.Repo, mut store : gobj.Store, mut files : Vec FileSummary, worktree_mode : bool)
-  needs Fs
-  fails grepo.Error, IoError =
-  let (del_idxs, add_idxs) = collect_rename_sides(files, worktree_mode)
-  if del_idxs.is_empty() or add_idxs.is_empty() then return
-  let del_used : Vec bool = Vec.filled @bool(del_idxs.len(), false)
-  let add_used : Vec bool = Vec.filled @bool(add_idxs.len(), false)
-  let consumed : Vec bool = Vec.filled @bool(files.len(), false)
-  let renamed : Vec FileSummary = []
-  let (rem_del, rem_add) = run_exact_rename_pass(files, del_idxs, add_idxs, mut del_used, mut add_used, mut consumed, mut renamed)
-  let del_texts : Vec (Option (Vec u8)) = []
-  let add_texts : Vec (Option (Vec u8)) = []
-  if rem_del > 0 and rem_add > 0 and rem_del <= RENAME_MAX_CANDIDATES and rem_add <= RENAME_MAX_CANDIDATES then
-    for di in 0u64..del_idxs.len()
-      if del_used[di] then del_texts.push(.None)
-      else
-        let f = files[del_idxs[di]]
-        del_texts.push(try_read_rename_blob(mut store, f.old_oid, f.old_mode)?)
-    for ai in 0u64..add_idxs.len()
-      if add_used[ai] then add_texts.push(.None)
-      else
-        let f = files[add_idxs[ai]]
-        if worktree_mode and not repo.bare then add_texts.push(try_read_rename_disk(repo.root, f.path))
-        else add_texts.push(try_read_rename_blob(mut store, f.new_oid, f.new_mode)?)
-  finish_rename_passes(mut files, del_idxs, add_idxs, del_texts, add_texts, mut del_used, mut add_used, mut consumed, mut renamed, rem_del, rem_add)
 
 -- ---------------------------------------------------------------------------
 -- Session loaders
@@ -425,7 +369,28 @@ def load_file_pair_session(cwd, old_path, new_path : str) -> DiffSession
     files = [FileSummary { path = display_path, status }],
   }
 
-def load_working_tree_tracked_inner(cwd : str, move target : DiffTarget) -> DiffSession
+def load_untracked_from_repo(repo : grepo.Repo) -> Vec FileSummary
+  needs Fs
+  fails grepo.Error, IoError =
+  if repo.bare then return []
+  let out : Vec FileSummary = []
+  for se in gstatus.status(repo, gstatus.Options.default())?
+    if se.worktree is gstatus.WorktreeState.Untracked and se.index is gstatus.IndexState.Unchanged then
+      out.push(FileSummary { path = se.path.clone(), status = .Untracked })
+  out.sort_by \(a, b : FileSummary) : std.Ordering -> a.path.cmp(b.path)
+  out
+
+--- Discovers `.gitignore`-filtered untracked files under `repo_root` for async background merge.
+pub def load_untracked_files(repo_root : str) -> Vec FileSummary
+  needs Fs
+  fails SourceError =
+  try load_untracked_from_repo(grepo.open(repo_root)?)?
+  catch
+    grepo.Error.NotARepo -> fail SourceError.NotAGitRepo { path = repo_root.clone() }
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail SourceError.Git { message = "${e}" }
+
+def load_working_tree(cwd : str, include_untracked : bool, move target : DiffTarget) -> DiffSession
   needs Fs
   fails SourceError, grepo.Error, IoError =
   let repo = grepo.open(cwd)?
@@ -460,8 +425,7 @@ def load_working_tree_tracked_inner(cwd : str, move target : DiffTarget) -> Diff
   let staged_map : std.Map str gdiff.FileDiff = std.Map.new()
   for fd in staged_deltas
     staged_map.insert(fd.path.clone(), fd.clone())
-  let unstaged_deltas = gdiff.diff_index_to_worktree(repo, ix, gdiff.TreeDiffOptions.default())?
-  for ufd in unstaged_deltas
+  for ufd in gdiff.diff_index_to_worktree(repo, ix, gdiff.TreeDiffOptions.default())?
     if seen.get_view(ufd.path) is .Some(_) then continue
     seen.insert(ufd.path.clone(), true)
     case staged_map.get_view(ufd.path) of
@@ -481,6 +445,7 @@ def load_working_tree_tracked_inner(cwd : str, move target : DiffTarget) -> Diff
         files.push(FileSummary { path = ufd.path.clone(), status = status_from_delta(ufd.kind), old_mode, old_oid })
   for sfd in staged_deltas
     if seen.get_view(sfd.path) is .Some(_) then continue
+    seen.insert(sfd.path.clone(), true)
     files.push(FileSummary {
       path = sfd.path.clone(),
       status = status_from_delta(sfd.kind),
@@ -489,6 +454,9 @@ def load_working_tree_tracked_inner(cwd : str, move target : DiffTarget) -> Diff
       old_oid = sfd.old_oid,
       new_oid = sfd.new_oid,
     })
+  if include_untracked then
+    for uf in load_untracked_from_repo(repo)?
+      if seen.get_view(uf.path) is .None then files.push(uf.clone())
   files.sort_by \(a, b : FileSummary) : std.Ordering -> a.path.cmp(b.path)
   detect_renames(repo, mut store, mut files, true)?
   let title = case head_branch_opt(repo)? of
@@ -500,100 +468,15 @@ def load_working_tree_tracked_inner(cwd : str, move target : DiffTarget) -> Diff
 pub def load_working_tree_tracked(cwd : str) -> DiffSession
   needs Fs
   fails SourceError =
-  try load_working_tree_tracked_inner(cwd, .WorkingTreeTracked)?
-  catch
-    SourceError.NotAGitRepo { path } -> fail SourceError.NotAGitRepo { path }
-    SourceError.BadRevision { rev } -> fail SourceError.BadRevision { rev }
-    SourceError.Io { message } -> fail SourceError.Io { message }
-    SourceError.Git { message } -> fail SourceError.Git { message }
-    grepo.Error.NotARepo -> fail SourceError.NotAGitRepo { path = cwd.clone() }
-    IoError { kind, path } -> fail io_err(IoError { kind, path })
-    e -> fail SourceError.Git { message = "${e}" }
-
-def load_untracked_inner(repo_root : str) -> Vec FileSummary
-  needs Fs
-  fails grepo.Error, IoError =
-  let repo = grepo.open(repo_root)?
-  if repo.bare then return []
-  let out : Vec FileSummary = []
-  for se in gstatus.status(repo, gstatus.Options.default())?
-    if se.worktree is gstatus.WorktreeState.Untracked and se.index is gstatus.IndexState.Unchanged then
-      out.push(FileSummary { path = se.path.clone(), status = .Untracked })
-  out.sort_by \(a, b : FileSummary) : std.Ordering -> a.path.cmp(b.path)
-  out
-
---- Discovers `.gitignore`-filtered untracked files under `repo_root` for async background merge.
-pub def load_untracked_files(repo_root : str) -> Vec FileSummary
-  needs Fs
-  fails SourceError =
-  try load_untracked_inner(repo_root)?
-  catch
-    grepo.Error.NotARepo -> fail SourceError.NotAGitRepo { path = repo_root.clone() }
-    IoError { kind, path } -> fail io_err(IoError { kind, path })
-    e -> fail SourceError.Git { message = "${e}" }
-
-def load_working_tree_session(cwd : str) -> DiffSession
-  needs Fs
-  fails SourceError, grepo.Error, IoError =
-  let repo = grepo.open(cwd)?
-  if repo.bare then
-    return DiffSession { title = "Working tree (bare)", repo_root = repo.git_dir.clone(), target = .WorkingTree, files = [] }
-  let store = gobj.Store.open(repo)?
-  let head_tree = resolve_head_tree(repo, mut store)?
-  let ix = read_index(repo.git_dir, gindex.Options.with_oids())?
-  let staged_map : std.Map str gdiff.FileDiff = std.Map.new()
-  for fd in gdiff.diff_tree_to_index(mut store, head_tree, ix, gdiff.TreeDiffOptions.default())?
-    staged_map.insert(fd.path.clone(), fd.clone())
-  let status_entries = gstatus.status(repo, gstatus.Options.default())?
-  let files : Vec FileSummary = Vec.with_capacity @FileSummary(status_entries.len())
-  for se in status_entries
-    if not (se.conflict is gstatus.ConflictState.None) then
-      let head_ent : Option gobj.TreeEntry = case head_tree of
-        .None -> .None
-        .Some(tid) ->
-          try .Some(store.read_tree_path(tid, se.path)?)
-          catch
-            grepo.Error.PathNotFound -> .None
-            _ -> rethrow
-      let old_oid : Option grepo.Oid = case head_ent of
-        .Some(ent) -> .Some(ent.oid)
-        .None      -> .None
-      let old_mode = case head_ent of
-        .Some(ent) -> ent.mode
-        .None      -> 0u32
-      files.push(FileSummary { path = se.path.clone(), status = .Conflicted, old_mode, old_oid })
-    else if se.worktree is gstatus.WorktreeState.Untracked and se.index is gstatus.IndexState.Unchanged then
-      files.push(FileSummary { path = se.path.clone(), status = .Untracked })
-    else
-      case staged_map.get_view(se.path) of
-        .Some(sfd) ->
-          let status = case se.worktree of
-            gstatus.WorktreeState.Deleted -> FileStatus.Deleted
-            gstatus.WorktreeState.TypeChanged -> FileStatus.TypeChanged
-            _ -> status_from_delta(sfd.kind)
-          let new_oid = if se.worktree is gstatus.WorktreeState.Deleted then Option.None @grepo.Oid else sfd.new_oid
-          files.push(FileSummary { path = se.path.clone(), status, old_mode = sfd.old_mode, new_mode = sfd.new_mode, old_oid = sfd.old_oid, new_oid })
-        .None ->
-          let old_oid : Option grepo.Oid = .None
-          let old_mode : u32 = 0
-          if ix.find(se.path) is .Some(idx) then
-            old_oid = ix.entry_oid(idx)
-            if ix.entry(idx) is .Some(ent) then old_mode = ent.mode
-          files.push(FileSummary { path = se.path.clone(), status = status_from_worktree(se.worktree), old_mode, old_oid })
-  files.sort_by \(a, b : FileSummary) : std.Ordering -> a.path.cmp(b.path)
-  detect_renames(repo, mut store, mut files, true)?
-  let title = case head_branch_opt(repo)? of
-    .Some(branch) -> "Working tree (${branch})"
-    .None         -> "Working tree"
-  DiffSession { title, repo_root = repo.root.clone(), target = .WorkingTree, files }
+  load_session(cwd, .WorkingTreeTracked)?
 
 def load_session_inner(cwd : str, target : DiffTarget) -> DiffSession
   needs Fs
   fails SourceError, grepo.Error, IoError =
   case target of
     .FilePair { old_path, new_path } -> load_file_pair_session(cwd, old_path, new_path)?
-    .WorkingTree -> load_working_tree_session(cwd)?
-    .WorkingTreeTracked -> load_working_tree_tracked_inner(cwd, .WorkingTreeTracked)?
+    .WorkingTree -> load_working_tree(cwd, true, .WorkingTree)?
+    .WorkingTreeTracked -> load_working_tree(cwd, false, .WorkingTreeTracked)?
     .Staged ->
       let repo = grepo.open(cwd)?
       let store = gobj.Store.open(repo)?
@@ -674,7 +557,6 @@ def read_object_bytes(mut store : gobj.Store, oid_opt : Option grepo.Oid, mode :
         return buf.into_vec()
       store.read_blob(oid)?
 
---- Reads a local file into bytes, or returns `Err(notice_message)` for dirs / special files.
 def read_disk_file(path : str) -> Result (Vec u8) str
   needs Fs
   fails IoError =

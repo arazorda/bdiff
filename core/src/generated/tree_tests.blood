@@ -72,11 +72,11 @@ test "search_diff finds case-insensitive matches across unified and split rows" 
     assert matches[2].start == 5 && matches[2].end == 8
     assert matches[3].row_idx == 4 && matches[3].split_row_idx == 3
     assert matches[3].start == 0 && matches[3].end == 3
-    assert pdiff_core.diff_view.row_matches(matches, 0).is_empty()
-    assert pdiff_core.diff_view.row_matches(matches, 1) == [0, 1]
-    assert pdiff_core.diff_view.row_matches(matches, 2).is_empty()
-    assert pdiff_core.diff_view.row_matches(matches, 3) == [2]
-    assert pdiff_core.diff_view.row_matches(matches, 4) == [3]
+    assert pdiff_core.diff_view.row_matches_range(matches, 0) == (0, 0)
+    assert pdiff_core.diff_view.row_matches_range(matches, 1) == (0, 2)
+    assert pdiff_core.diff_view.row_matches_range(matches, 2) == (2, 2)
+    assert pdiff_core.diff_view.row_matches_range(matches, 3) == (2, 3)
+    assert pdiff_core.diff_view.row_matches_range(matches, 4) == (3, 4)
 }
 
 test "FileTree.build_filtered hides viewed files while preserving original file_idx" {

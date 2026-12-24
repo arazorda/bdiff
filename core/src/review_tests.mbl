@@ -69,3 +69,22 @@ test "resolve_conflict_block resolves only targeted block for Ours, Theirs, and 
   let r_both = resolve_conflict_block(content, 0, ConflictChoice.Both) ?? ""
   assert r_both == "head\nours1\ntheirs1\nmid\n<<<<<<< HEAD\nours2\n||||||| base\nbase2\n=======\ntheirs2\n>>>>>>> feat\ntail\n"
   assert resolve_conflict_block(content, 9, ConflictChoice.Ours) == .None
+
+test "build_hunk_patch preserves CRLF and missing final newline for clean apply" =
+  let crlf_old = "one\r\ntwo\r\nthree\r\n"
+  let crlf_new = "one\r\nTWO\r\nthree\r\n"
+  let crlf_diff = build_file_diff("win.txt", crlf_old, crlf_new, 3)
+  let crlf_sum = FileSummary { path = "win.txt", status = .Modified }
+  let crlf_patch = build_hunk_patch(crlf_sum, crlf_diff, 0, false) ?? ""
+  assert crlf_patch.contains("-two\r\n+TWO\r\n")
+  let applied_crlf = apply_unified(crlf_old, crlf_patch)?
+  assert applied_crlf.into_str_lossy() == crlf_new
+  -- Missing trailing newline emits `\ No newline at end of file` and applies cleanly
+  let no_nl_old = "alpha\nbeta"
+  let no_nl_new = "alpha\nBETA"
+  let no_nl_diff = build_file_diff("nonl.txt", no_nl_old, no_nl_new, 3)
+  let no_nl_sum = FileSummary { path = "nonl.txt", status = .Modified }
+  let no_nl_patch = build_hunk_patch(no_nl_sum, no_nl_diff, 0, false) ?? ""
+  assert no_nl_patch.contains("-beta\n\\ No newline at end of file\n+BETA\n\\ No newline at end of file\n")
+  let applied_nonl = apply_unified(no_nl_old, no_nl_patch)?
+  assert applied_nonl.into_str_lossy() == no_nl_new

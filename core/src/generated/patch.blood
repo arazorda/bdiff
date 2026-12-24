@@ -136,6 +136,7 @@ priv struct FileAcc {
     priv new_mode: u32 = 0
     priv added: u64 = 0
     priv deleted: u64 = 0
+    priv max_line: u64 = 0
     priv rows: Vec<pdiff_core.model.DiffRow> = []
     priv hunks: Vec<pdiff_core.model.HunkAnchor> = []
 }
@@ -161,7 +162,7 @@ priv fn flush_file(move acc: FileAcc, mut summaries: Vec<pdiff_core.model.FileSu
             let rows = acc.rows
             let hunks = acc.hunks
             let split_rows = pdiff_core.diff_view.build_split_rows(mut rows, mut hunks)
-            pdiff_core.model.LoadedFileDiff { path: path.clone(), is_binary: false, added: acc.added, deleted: acc.deleted, rows, split_rows, hunks }
+            pdiff_core.model.LoadedFileDiff { path: path.clone(), is_binary: false, added: acc.added, deleted: acc.deleted, max_line: acc.max_line, rows, split_rows, hunks }
         }
     }
     summaries.push(pdiff_core.model.FileSummary { path, status, added: acc.added, deleted: acc.deleted, is_binary: acc.is_binary, old_mode: acc.old_mode, new_mode: acc.new_mode, old_path, similarity: acc.similarity })
@@ -234,18 +235,22 @@ pub fn parse_patch(title: str, raw: [u8]) -> pdiff_core.model.ParsedPatch {
             }
             diff.PatchRow.Context { old_line, new_line, text, .. } => {
                 if acc.active {
+                    if old_line > acc.max_line { acc.max_line = old_line }
+                    if new_line > acc.max_line { acc.max_line = new_line }
                     acc.rows.push(pdiff_core.model.DiffRow { kind: .Context, old_line: .Some(old_line), new_line: .Some(new_line), text: std.text.from_utf8_lossy(text.slice(raw)) })
                 }
             }
             diff.PatchRow.Delete { old_line, text, .. } => {
                 if acc.active {
                     acc.deleted += 1
+                    if old_line > acc.max_line { acc.max_line = old_line }
                     acc.rows.push(pdiff_core.model.DiffRow { kind: .Deleted, old_line: .Some(old_line), text: std.text.from_utf8_lossy(text.slice(raw)) })
                 }
             }
             diff.PatchRow.Add { new_line, text, .. } => {
                 if acc.active {
                     acc.added += 1
+                    if new_line > acc.max_line { acc.max_line = new_line }
                     acc.rows.push(pdiff_core.model.DiffRow { kind: .Added, new_line: .Some(new_line), text: std.text.from_utf8_lossy(text.slice(raw)) })
                 }
             }
