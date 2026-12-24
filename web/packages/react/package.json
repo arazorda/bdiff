@@ -1,0 +1,30 @@
+{
+  "name": "@bdiff/react",
+  "version": "0.3.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./styles.css": "./dist/styles.css"
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": [
+    "*.css"
+  ],
+  "dependencies": {
+    "@bdiff/core": "^0.3.0"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "scripts": {
+    "build": "tsc && cp src/styles.css dist/",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  }
+}
