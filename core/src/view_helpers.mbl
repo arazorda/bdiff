@@ -1,0 +1,199 @@
+--- Pure, renderer-agnostic view helpers shared by both `pdiff_tui` and `pdiff_gui`.
+module pdiff_core.view_helpers
+
+import pdiff_core.highlight (Theme)
+import pdiff_core.model (DiffRowKind, SearchMatch, SpanStyle, StyledSpan)
+
+--- Gutter sign string for a diff row kind.
+pub def row_sign(kind : DiffRowKind) -> str =
+  case kind of
+    .Added -> "+"
+    .Deleted -> "-"
+    .ConflictOurs -> "<"
+    .ConflictTheirs -> ">"
+    .HunkHeader -> "⋮"
+    .ConflictMarker -> "!"
+    .Context | .Notice -> " "
+
+--- Packed `0xRRGGBBAA` row background color for `kind` under `th`.
+pub def row_bg_color(kind : DiffRowKind, th : Theme) -> u32 =
+  case kind of
+    .Added -> th.add_bg
+    .Deleted -> th.del_bg
+    .HunkHeader -> th.hunk_bg
+    .ConflictMarker -> th.conflict_marker_bg
+    .ConflictOurs -> th.conflict_ours_bg
+    .ConflictTheirs -> th.conflict_theirs_bg
+    .Context | .Notice -> th.bg
+
+--- Centered/clamped `[start, end)` visible window over `total` items around `cursor`.
+pub def window_range(total, cursor, max_rows : u64) -> (u64, u64) =
+  if total == 0 or max_rows == 0 then (0, 0)
+  else if total <= max_rows then (0, total)
+  else
+    let half = max_rows / 2
+    let start = if cursor > half then cursor - half else 0
+    let max_start = total - max_rows
+    let clamped = if start > max_start then max_start else start
+    (clamped, clamped + max_rows)
+
+--- Layers contiguous `matches[match_lo..match_hi]` search highlights over `base_spans`.
+pub def overlay_search_spans(
+  base_spans : Vec StyledSpan,
+  text_len : u64,
+  matches : Vec SearchMatch,
+  match_lo,
+  match_hi : u64,
+  active_match : Option u64,
+  th : Theme,
+) -> Vec StyledSpan =
+  if match_lo >= match_hi or text_len == 0 then return base_spans.clone()
+  let m_count = match_hi - match_lo
+  let cover : Vec StyledSpan = Vec.with_capacity @StyledSpan(base_spans.len() + m_count * 2 + 2)
+  let plain_st = SpanStyle { fg = th.plain }
+  let cur : u64 = 0
+  for sp in base_spans
+    if sp.end <= sp.start or sp.start >= text_len then continue
+    let s0 = if sp.start > cur then sp.start else cur
+    let e0 = if sp.end <= text_len then sp.end else text_len
+    if s0 > cur then cover.push(StyledSpan { start = cur, end = s0, style = plain_st })
+    if e0 > s0 then
+      cover.push(StyledSpan { start = s0, end = e0, style = sp.style })
+      cur = e0
+  if cur < text_len then cover.push(StyledSpan { start = cur, end = text_len, style = plain_st })
+  let out : Vec StyledSpan = Vec.with_capacity @StyledSpan(cover.len() + m_count * 2)
+  let mi = match_lo
+  for sp in cover
+    let pos = sp.start
+    while mi < match_hi and matches[mi].end <= pos
+      mi += 1
+    let k = mi
+    while k < match_hi and pos < sp.end
+      let m = matches[k]
+      if m.start >= sp.end then break
+      let ms = if m.start > pos then m.start else pos
+      let me = if m.end < sp.end then m.end else sp.end
+      if ms > pos then out.push(StyledSpan { start = pos, end = ms, style = sp.style })
+      if me > ms then
+        let mst = if active_match == .Some(k) then
+          SpanStyle { fg = th.search_active_fg, bg = th.search_active_bg, bold = true, italic = sp.style.italic }
+        else
+          SpanStyle { fg = sp.style.fg, bg = th.search_match_bg, bold = sp.style.bold, dim = sp.style.dim, italic = sp.style.italic }
+        out.push(StyledSpan { start = ms, end = me, style = mst })
+        pos = me
+      if m.end <= sp.end then k += 1 else break
+    if pos < sp.end then out.push(StyledSpan { start = pos, end = sp.end, style = sp.style })
+  out
+
+--- Expands `\t` to 4 spaces inside `text[start_b..end_b]` without copying intermediate slices.
+pub def expand_tabs_slice(text : str, start_b, end_b : u64) -> str =
+  let n = text.len()
+  let lo = if start_b < n then start_b else n
+  let hi = if end_b < n then end_b else n
+  if lo >= hi then return ""
+  let out = std.text.with_capacity(hi - lo + 16)
+  let run = lo
+  let i = lo
+  while i < hi
+    if text.byte(i) == 9 then
+      if i > run then out.push(text[run..i])
+      out.push("    ")
+      run = i + 1
+    i += 1
+  if run < hi then out.push(text[run..hi])
+  out
+
+--- Expands `\t` to 4 spaces across `text` and remaps every `StyledSpan` byte range.
+pub def expand_tabs_with_spans(text : str, spans : Vec StyledSpan) -> (str, Vec StyledSpan) =
+  let n = text.len()
+  let out = std.text.with_capacity(n + 16)
+  let byte_map : Vec u64 = Vec.with_capacity @u64(n + 1)
+  let i : u64 = 0
+  while i < n
+    byte_map.push(out.len())
+    if text.byte(i) == 9 then
+      out.push("    ")
+      i += 1
+    else
+      let cl = std.text.cluster_bounded(text, i, n)
+      let end = if cl.end > i then cl.end else i + 1
+      let k = i + 1
+      while k < end
+        byte_map.push(out.len())
+        k += 1
+      out.push(text[i..end])
+      i = end
+  byte_map.push(out.len())
+  let mapped : Vec StyledSpan = Vec.with_capacity @StyledSpan(spans.len())
+  for sp in spans
+    if sp.start < sp.end and sp.end <= n then
+      let ns = byte_map[sp.start]
+      let ne = byte_map[sp.end]
+      if ne > ns then mapped.push(StyledSpan { start = ns, end = ne, style = sp.style })
+  (move out, move mapped)
+
+--- Returns `(byte_offset, leading_pad_spaces)` after skipping `skip_cols` terminal display columns.
+pub def col_skip_byte(text : str, skip_cols : u64) -> (u64, u64) =
+  let n = text.len()
+  if skip_cols == 0 or n == 0 then return (0, 0)
+  let pos : u64 = 0
+  let col : u64 = 0
+  while pos < n and col < skip_cols
+    let b = text.byte(pos)
+    if b >= 0x20 and b < 0x7f then
+      pos += 1
+      col += 1
+    else
+      let cl = std.text.cluster_bounded(text, pos, n)
+      let next = if cl.end > pos then cl.end else pos + 1
+      col += cl.width
+      pos = next
+  (pos, if col > skip_cols then col - skip_cols else 0)
+
+--- Splits `text` into soft-wrapped `[start, end)` byte segments fitting within `max_cols` columns.
+pub def wrap_line_segments(text : str, max_cols : u64) -> Vec (u64, u64) =
+  let n = text.len()
+  let cols = if max_cols > 0 then max_cols else 1
+  if n == 0 then return [(0, 0)]
+  if n <= cols then
+    let all_ascii =
+      for i in 0u64..n
+        let b = text.byte(i)
+        if b < 0x20 or b >= 0x7f then break false
+      else true
+    if all_ascii then return [(0, n)]
+  let segs : Vec (u64, u64) = []
+  let pos : u64 = 0
+  while pos < n
+    let cur = pos
+    let col : u64 = 0
+    let last_break_end : u64 = pos
+    let last_break_next : u64 = pos
+    let overflowed = false
+    while cur < n
+      let b = text.byte(cur)
+      let (next, w) : (u64, u64) =
+        if b >= 0x20 and b < 0x7f then (cur + 1, 1)
+        else
+          let cl = std.text.cluster_bounded(text, cur, n)
+          (if cl.end > cur then cl.end else cur + 1, cl.width)
+      if col + w > cols and cur > pos then
+        if b == ' ' then
+          last_break_end = cur
+          last_break_next = cur + 1
+        overflowed = true
+        break
+      col += w
+      cur = next
+      if b == ' ' then
+        last_break_end = cur - 1
+        last_break_next = cur
+    if overflowed and last_break_next > pos then
+      segs.push((pos, last_break_end))
+      pos = last_break_next
+    else
+      segs.push((pos, cur))
+      if cur <= pos then break
+      pos = cur
+  if segs.is_empty() then segs.push((0, 0))
+  segs

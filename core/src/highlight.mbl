@@ -2,6 +2,7 @@
 module pdiff_core.highlight
 
 import color (Rgba, from_rgba_u32, parse_hex, to_rgba_u32)
+import pdiff_core.diff_view (display_line_at)
 import pdiff_core.lex (LexState, detect_lang_with_shebang, lang_name as lex_lang_name, lex_line as lex_lang_line)
 import pdiff_core.model (FileStatus, IntralineSpan, LoadedFileDiff, SpanStyle, StyledSpan, rgba_a)
 import std.json (Bad, Cursor, Kind)
@@ -22,7 +23,7 @@ pub def ThemeError.describe(err : ThemeError) -> str =
     .InvalidJson { message } -> "invalid theme JSON: ${message}"
     .EmptyTheme -> "theme defines neither colors nor tokenColors"
 
---- Color palette in packed `0xRRGGBBAA` (`0` = inherit/unset).
+--- Color palette in packed `0xRRGGBBAA` (`0` = inherit/unset). Defaults to Pierre Dark.
 pub record Theme
   pub name : str = "pierre-dark"
   pub is_light : bool = false
@@ -162,24 +163,30 @@ pub def Theme.from_preset(preset : ThemePreset) -> Theme =
 pub def builtin_theme_names() -> Vec str =
   ["pierre-dark", "pierre-light", "github-dark", "catppuccin-mocha"]
 
-pub def builtin_theme(name : str) -> Option Theme =
+def preset_by_name(name : str) -> Option ThemePreset =
   let key = name.trim()
   if eq_ignore_ascii_case(key, "pierre-dark") or eq_ignore_ascii_case(key, "dark") or eq_ignore_ascii_case(key, "pierre") then
-    .Some(Theme.pierre_dark())
+    .Some(.PierreDark)
   else if eq_ignore_ascii_case(key, "pierre-light") or eq_ignore_ascii_case(key, "light") then
-    .Some(Theme.pierre_light())
+    .Some(.PierreLight)
   else if eq_ignore_ascii_case(key, "github-dark") or eq_ignore_ascii_case(key, "github") then
-    .Some(Theme.github_dark())
+    .Some(.GithubDark)
   else if eq_ignore_ascii_case(key, "catppuccin-mocha") or eq_ignore_ascii_case(key, "catppuccin") or eq_ignore_ascii_case(key, "mocha") then
-    .Some(Theme.catppuccin_mocha())
+    .Some(.CatppuccinMocha)
   else .None
 
+pub def builtin_theme(name : str) -> Option Theme =
+  case preset_by_name(name) of
+    .Some(p) -> .Some(Theme.from_preset(p))
+    .None    -> .None
+
 pub def next_builtin_theme(current_name : str) -> Theme =
-  let key = current_name.trim()
-  if eq_ignore_ascii_case(key, "pierre-dark") then Theme.pierre_light()
-  else if eq_ignore_ascii_case(key, "pierre-light") then Theme.github_dark()
-  else if eq_ignore_ascii_case(key, "github-dark") then Theme.catppuccin_mocha()
-  else Theme.pierre_dark()
+  let next : ThemePreset = case preset_by_name(current_name) of
+    .Some(.PierreDark) -> .PierreLight
+    .Some(.PierreLight) -> .GithubDark
+    .Some(.GithubDark) -> .CatppuccinMocha
+    _ -> .PierreDark
+  Theme.from_preset(next)
 
 pub def status_color(status : FileStatus, theme : Theme) -> u32 =
   case status of
@@ -207,10 +214,30 @@ pub def is_light_color(rgba : u32) -> bool =
   let c = from_rgba_u32(rgba)
   0.2126f32 * c.r + 0.7152f32 * c.g + 0.0722f32 * c.b > 0.22f32
 
+def skip_comment(raw : str, i : u64, preserve_nl : bool, mut out : std.bytes.Bytes) -> u64 =
+  let n = raw.len()
+  if i + 1 >= n or raw.byte(i) != '/' then return i
+  let b1 = raw.byte(i + 1)
+  if b1 == '/' then
+    let j = i + 2
+    while j < n and raw.byte(j) != '\n'
+      j += 1
+    j
+  else if b1 == '*' then
+    let j = i + 2
+    while j < n
+      let cb = raw.byte(j)
+      if cb == '*' and j + 1 < n and raw.byte(j + 1) == '/' then return j + 2
+      if preserve_nl and cb == '\n' then out.push_byte('\n')
+      j += 1
+    n
+  else i
+
 --- Single-pass JSONC stripper removing `//`, `/* */`, and trailing commas while preserving strings.
 pub def strip_jsonc(raw : str) -> str =
   let n = raw.len()
   let out = std.bytes.Bytes.with_capacity(n)
+  let dummy = std.bytes.Bytes.new()
   let i : u64 = 0
   let in_str = false
   let escaped = false
@@ -226,21 +253,16 @@ pub def strip_jsonc(raw : str) -> str =
       in_str = true
       out.push_byte(b)
       i += 1
-    else if b == '/' and i + 1 < n and raw.byte(i + 1) == '/' then
-      i += 2
-      while i < n and raw.byte(i) != '\n'
-        i += 1
-    else if b == '/' and i + 1 < n and raw.byte(i + 1) == '*' then
-      i += 2
-      while i < n
-        let cb = raw.byte(i)
-        if cb == '*' and i + 1 < n and raw.byte(i + 1) == '/' then
-          i += 2
-          break
-        if cb == '\n' then out.push_byte('\n')
-        i += 1
+    else if b == '/' and i + 1 < n and (raw.byte(i + 1) == '/' or raw.byte(i + 1) == '*') then
+      i = skip_comment(raw, i, true, mut out)
     else if b == ',' then
-      let j = skip_ws_and_comments(raw, i + 1)
+      let j = i + 1
+      while j < n
+        let nb = raw.byte(j)
+        if nb == ' ' or nb == '\t' or nb == '\n' or nb == '\r' then j += 1
+        else
+          let after = skip_comment(raw, j, false, mut dummy)
+          if after > j then j = after else break
       if j < n and (raw.byte(j) == '}' or raw.byte(j) == ']') then i += 1
       else
         out.push_byte(b)
@@ -249,26 +271,6 @@ pub def strip_jsonc(raw : str) -> str =
       out.push_byte(b)
       i += 1
   std.text.from_utf8_lossy(out.view_of())
-
-def skip_ws_and_comments(raw : str, start : u64) -> u64 =
-  let n = raw.len()
-  let j = start
-  while j < n
-    let b = raw.byte(j)
-    if b == ' ' or b == '\t' or b == '\n' or b == '\r' then j += 1
-    else if b == '/' and j + 1 < n and raw.byte(j + 1) == '/' then
-      j += 2
-      while j < n and raw.byte(j) != '\n'
-        j += 1
-    else if b == '/' and j + 1 < n and raw.byte(j + 1) == '*' then
-      j += 2
-      while j < n
-        if raw.byte(j) == '*' and j + 1 < n and raw.byte(j + 1) == '/' then
-          j += 2
-          break
-        j += 1
-    else return j
-  n
 
 --- Parses a VS Code / TextMate JSONC theme string into a complete `Theme`.
 pub def parse_vscode_theme(raw : str, fallback_name : str) -> Theme
@@ -289,8 +291,7 @@ def parse_vscode_json(cleaned : str, fallback_name : str) -> Theme
     fail ThemeError.InvalidJson { message = "root JSON value must be an object" }
   let colors_opt = root.opt_field("colors")?
   let tokens_opt = root.opt_field("tokenColors")?
-  if colors_opt.is_none() and tokens_opt.is_none() then
-    fail ThemeError.EmptyTheme
+  if colors_opt.is_none() and tokens_opt.is_none() then fail ThemeError.EmptyTheme
   let raw_name = root.opt_str("name")? ?? ""
   let theme_name =
     if not raw_name.trim().is_empty() then raw_name.trim().clone()
@@ -317,10 +318,8 @@ def parse_vscode_json(cleaned : str, fallback_name : str) -> Theme
   t.name = theme_name
   t.is_light = light
   if explicit_bg is .Some(bg_c) then t.bg = bg_c | 0xffu32
-  if colors_opt is .Some(c) and c.kind()? == Kind.Object then
-    apply_vscode_colors(c, mut t)?
-  if tokens_opt is .Some(tk) and tk.kind()? == Kind.Array then
-    apply_vscode_token_colors(tk, mut t)?
+  if colors_opt is .Some(c) and c.kind()? == Kind.Object then apply_vscode_colors(c, mut t)?
+  if tokens_opt is .Some(tk) and tk.kind()? == Kind.Array then apply_vscode_token_colors(tk, mut t)?
   t
 
 def apply_vscode_colors(colors_cur : Cursor, mut t : Theme)
@@ -331,8 +330,7 @@ def apply_vscode_colors(colors_cur : Cursor, mut t : Theme)
   let del_word_raw : Option u32 = .None
   while c.next_field()? is .Some(f)
     if f.value.kind()? != Kind.Str then continue
-    let val = f.value.as_str()?
-    let parsed = case parse_hex(val.trim()) of
+    let parsed = case parse_hex(f.value.as_str()?.trim()) of
       .Some(col) -> col
       .None      -> continue
     if f.key_eq("list.activeSelectionBackground") then sel_raw = .Some(parsed)
@@ -475,8 +473,7 @@ pub def merge_intraline_spans(
       merge_range(prev_end, start, plain_style, intraline, mut j, text_len, word_bg, mut out)
     if start < end then
       let lo = if start > prev_end then start else prev_end
-      if lo < end then
-        merge_range(lo, end, sp.style, intraline, mut j, text_len, word_bg, mut out)
+      if lo < end then merge_range(lo, end, sp.style, intraline, mut j, text_len, word_bg, mut out)
       if end > prev_end then prev_end = end
   if prev_end < text_len then
     merge_range(prev_end, text_len, plain_style, intraline, mut j, text_len, word_bg, mut out)
@@ -541,16 +538,13 @@ pub def highlight_file_diff(mut loaded : LoadedFileDiff, theme : Theme) =
       .HunkHeader ->
         old_state.reset()
         new_state.reset()
-        if row.text.len() > 0 then
-          row.spans.push(StyledSpan { start = 0, end = row.text.len(), style = hunk_style })
+        set_whole_span(row.text.len(), hunk_style, mut row.spans)
       .Notice ->
-        if row.text.len() > 0 then
-          row.spans.push(StyledSpan { start = 0, end = row.text.len(), style = notice_style })
+        set_whole_span(row.text.len(), notice_style, mut row.spans)
       .ConflictMarker ->
         old_state.reset()
         new_state.reset()
-        if row.text.len() > 0 then
-          row.spans.push(StyledSpan { start = 0, end = row.text.len(), style = conflict_style })
+        set_whole_span(row.text.len(), conflict_style, mut row.spans)
       .Context ->
         if old_state == new_state then
           lex_lang_line(lang, mut new_state, row.text, mut raw)
@@ -559,28 +553,27 @@ pub def highlight_file_diff(mut loaded : LoadedFileDiff, theme : Theme) =
           lex_lang_line(lang, mut old_state, row.text, mut scratch)
           lex_lang_line(lang, mut new_state, row.text, mut raw)
         push_styled(raw, theme, mut row.spans)
-      .Deleted ->
+      .Deleted | .ConflictOurs ->
         lex_lang_line(lang, mut old_state, row.text, mut raw)
         push_styled(raw, theme, mut row.spans)
         if not row.intraline.is_empty() then
           row.spans = merge_intraline_spans(row.spans, row.intraline, row.text.len(), theme.del_word_bg, theme.plain)
-      .Added ->
+      .Added | .ConflictTheirs ->
         lex_lang_line(lang, mut new_state, row.text, mut raw)
         push_styled(raw, theme, mut row.spans)
         if not row.intraline.is_empty() then
           row.spans = merge_intraline_spans(row.spans, row.intraline, row.text.len(), theme.add_word_bg, theme.plain)
-      .ConflictOurs ->
-        lex_lang_line(lang, mut old_state, row.text, mut raw)
-        push_styled(raw, theme, mut row.spans)
-      .ConflictTheirs ->
-        lex_lang_line(lang, mut new_state, row.text, mut raw)
-        push_styled(raw, theme, mut row.spans)
+
+def set_whole_span(text_len : u64, style : SpanStyle, mut out : Vec StyledSpan) =
+  if text_len > 0 then out.push(StyledSpan { start = 0, end = text_len, style })
 
 def first_code_line(loaded : LoadedFileDiff) -> str =
-  if not loaded.new_lines.is_empty() and not loaded.new_lines[0].is_empty() then
-    return loaded.new_lines[0].clone()
-  if not loaded.old_lines.is_empty() and not loaded.old_lines[0].is_empty() then
-    return loaded.old_lines[0].clone()
+  if not loaded.new_offsets.is_empty() then
+    let line = display_line_at(loaded.raw_new.view_of(), loaded.new_offsets, 0)
+    if not line.is_empty() then return line
+  if not loaded.old_offsets.is_empty() then
+    let line = display_line_at(loaded.raw_old.view_of(), loaded.old_offsets, 0)
+    if not line.is_empty() then return line
   for row in loaded.rows
     case row.kind of
       .Context | .Added | .Deleted | .ConflictOurs | .ConflictTheirs ->
@@ -591,4 +584,9 @@ def first_code_line(loaded : LoadedFileDiff) -> str =
 def push_styled(raw : Vec Span, theme : Theme, mut out : Vec StyledSpan) =
   for sp in raw
     if sp.end > sp.start then
-      out.push(StyledSpan { start = sp.start, end = sp.end, style = tone_style(sp.tone, theme) })
+      let style = tone_style(sp.tone, theme)
+      let k = out.len()
+      if k > 0 and out[k - 1].end == sp.start and out[k - 1].style == style then
+        out[k - 1].end = sp.end
+      else
+        out.push(StyledSpan { start = sp.start, end = sp.end, style })

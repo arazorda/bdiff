@@ -1,19 +1,23 @@
 --- High-signal unit tests for syntax highlighting and the pure application state machine.
 module pdiff_core.state_tests
 
-import pdiff_core.diff_view (build_file_diff)
+import pdiff_core.diff_view (build_file_diff, row_matches_range)
 import pdiff_core.highlight (Theme, highlight_file_diff, merge_intraline_spans)
 
 import pdiff_core.model (
   AlgoMode, DiffOpts, DiffRow, DiffSession, FileSummary, HunkAnchor, IntralineSpan, LoadedFileDiff,
-  SpaceMode, SplitRow, ViewMode,
+  PickerKind, SpaceMode, SplitRow, ViewMode,
 )
 
 import pdiff_core.state (
-  AppState, Overlay, active_hunk_header, apply_loaded_diff, apply_session, current_hunk_index,
-  has_active_diff, max_scroll, merge_untracked_files, note_at_row, notes_count_for_file,
-  selected_summary, set_theme, sidebar_visible_rows, sticky_hunk_needed, total_rows, update,
-  viewed_count, visual_range,
+  AppState, Overlay, active_diff, active_hunk_header, apply_loaded_diff, apply_session,
+  current_hunk_index, effective_view_mode, has_active_diff, has_note_at_row, max_scroll,
+  merge_untracked_files, note_at_row, notes_count_for_file, selected_summary, set_theme,
+  sidebar_visible_rows, sticky_hunk_needed, total_rows, update, viewed_count, visual_range,
+)
+
+import pdiff_core.view_helpers (
+  col_skip_byte, expand_tabs_with_spans, overlay_search_spans, wrap_line_segments,
 )
 
 def span_fg_for(row : DiffRow, needle : str) -> Option u32 =
@@ -420,15 +424,16 @@ test "state inline review notes add, edit, delete, and export Markdown" =
   assert update(mut s, .ExportNotesMarkdown) == .None
   assert update(mut s, .ScrollBy { delta = 2 }) == .None
   assert update(mut s, .OpenNoteEditor) == .None
-  assert s.overlay == Overlay.NoteEditor { row_idx = 2, end_row_idx = .None, body = "" }
+  assert s.overlay == Overlay.NoteEditor { old_line = .Some(2), new_line = .None, end_line = .None, body = "" }
   type_ascii(mut s, "Check boundary")
   assert update(mut s, .OverlayConfirm) == .None
   assert s.overlay == Overlay.None and notes_count_for_file(s, "src/main.rs") == 1
 
   assert update(mut s, .OpenNoteEditor) == .None
-  assert s.overlay == Overlay.NoteEditor { row_idx = 2, end_row_idx = .None, body = "Check boundary" }
+  assert s.overlay == Overlay.NoteEditor { old_line = .Some(2), new_line = .None, end_line = .None, body = "Check boundary" }
   type_ascii(mut s, "!")
   assert update(mut s, .OverlayConfirm) == .None
+  assert has_note_at_row(s, "src/main.rs", 2)
   case note_at_row(s, "src/main.rs", 2) of
     .Some(n) -> assert n.body == "Check boundary!" and n.old_line == .Some(2)
     .None    -> assert false
@@ -440,7 +445,7 @@ test "state inline review notes add, edit, delete, and export Markdown" =
     _ -> assert false
 
   assert update(mut s, .OpenNoteEditor) == .None
-  s.overlay = .NoteEditor { row_idx = 2, end_row_idx = .None, body = "" }
+  assert update(mut s, .SetOverlayText { text = "" }) == .None
   assert update(mut s, .OverlayConfirm) == .None
   assert notes_count_for_file(s, "src/main.rs") == 0
 
@@ -556,8 +561,8 @@ test "state visual selection CopySelection and ranged NoteEditor Markdown export
   assert update(mut s, .ToggleVisual) == .None
   assert update(mut s, .MoveCursor { delta = 1 }) == .None
   assert update(mut s, .OpenNoteEditor) == .None
-  assert s.overlay == Overlay.NoteEditor { row_idx = 4, end_row_idx = .Some(5), body = "" }
-  type_ascii(mut s, "Check range")
+  assert s.overlay == Overlay.NoteEditor { old_line = .None, new_line = .Some(2), end_line = .Some(3), body = "" }
+  assert update(mut s, .SetOverlayText { text = "Check range" }) == .None
   assert update(mut s, .OverlayConfirm) == .None
   assert s.visual_anchor is .None
   case move update(mut s, .ExportNotesMarkdown) of
@@ -575,7 +580,8 @@ test "state merge_untracked_files preserves cache/scroll and ToggleUnviewedFilte
   ]
   assert merge_untracked_files(mut s, move incoming)
   assert s.session.files.len() == 4 and s.diffs.len() == 4
-  assert s.selected_file == 0 and s.cursor_row == 3 and has_active_diff(s)
+  assert s.cursor_row == 3 and has_active_diff(s)
+  assert selected_summary(s).map(\(move f) -> f.path) == .Some("src/main.rs")
   assert not merge_untracked_files(mut s, [FileSummary { path = "notes/todo.md", status = .Untracked }])
 
   assert update(mut s, .ResizeSidebar { delta = 100 }) == .None
@@ -592,3 +598,75 @@ test "state merge_untracked_files preserves cache/scroll and ToggleUnviewedFilte
   assert s.overlay == Overlay.Help
   assert update(mut s, .CloseOverlay) == .None
   assert s.overlay == Overlay.None
+
+test "state P0 regressions: notes survive ExpandAllGaps, reload defers under modal, narrow split stays aligned, Y uses cursor hunk" =
+  let o : Vec str = []
+  let n : Vec str = []
+  for i in 1u64..121u64
+    o.push("line ${i}")
+    n.push(if i == 40 or i == 100 then "LINE ${i} changed" else "line ${i}")
+  let d = build_file_diff("a.txt", "${std.text.join(o, "\n")}\n", "${std.text.join(n, "\n")}\n", 3)
+  let s = AppState.new(DiffSession {
+    title = "t",
+    repo_root = "/r",
+    target = .WorkingTree,
+    files = [FileSummary { path = "a.txt", status = .Modified }],
+  })
+  apply_loaded_diff(mut s, 0, move d)
+
+  let row_100 : u64 = 0
+  case active_diff(s) of
+    .Some(ad) ->
+      for i in 0u64..ad.rows.len()
+        if ad.rows[i].text == "LINE 100 changed" then row_100 = i
+    .None -> assert false
+  assert update(mut s, .ClickDiffRow { display_row = row_100 }) == .None
+  case move update(mut s, .CopyCurrentHunk) of
+    .CopyText { text, .. } -> assert text.contains("LINE 100 changed")
+    _ -> assert false
+
+  assert update(mut s, .OpenNoteEditor) == .None
+  assert update(mut s, .SetOverlayText { text = "keep on 100" }) == .None
+  assert update(mut s, .Reload) == .None
+  assert s.pending_reload and s.overlay is Overlay.NoteEditor { .. }
+  assert update(mut s, .OverlayConfirm) == .Reload
+  assert not s.pending_reload
+
+  assert update(mut s, .ExpandAllGaps) == .None
+  let matched_text = ""
+  case active_diff(s) of
+    .Some(ad) ->
+      for i in 0u64..ad.rows.len()
+        if has_note_at_row(s, "a.txt", i) then matched_text = ad.rows[i].text.clone()
+    .None -> assert false
+  assert matched_text == "LINE 100 changed"
+
+  assert update(mut s, .SetViewMode { mode = .Split }) == .None
+  assert update(mut s, .SetViewport { rows = 20, cols = 60 }) == .None
+  assert effective_view_mode(s) == ViewMode.Unified
+  case active_diff(s) of
+    .Some(ad) -> assert total_rows(s) == ad.rows.len()
+    .None     -> assert false
+
+  let cli_s = AppState.from_patch(
+    DiffSession {
+      title = "git-cli",
+      repo_root = "/r",
+      target = .WorkingTree,
+      files = [FileSummary { path = "a.txt", status = .Modified }],
+    },
+    [make_split_diff("a.txt")],
+  )
+  assert update(mut cli_s, .Reload) == .Reload
+
+  let (lo, hi) = row_matches_range(s.search_matches, 0)
+  assert lo == 0 and hi == 0
+  let (exp, _) = expand_tabs_with_spans("\tlet x = 1", [])
+  assert exp == "    let x = 1"
+  let (skip_b, pad) = col_skip_byte("abcdef", 3)
+  assert skip_b == 3 and pad == 0
+  let segs = wrap_line_segments("hello world again", 11)
+  assert segs.len() == 2 and segs[0] == (0, 11) and segs[1] == (12, 17)
+  let _ = overlay_search_spans([], 0, [], 0, 0, .None, Theme.pierre_dark())
+  assert update(mut s, .OpenFilePicker) == .None
+  assert s.overlay is Overlay.Picker { kind = PickerKind.Files, .. }

@@ -324,14 +324,15 @@ test "state inline review notes add, edit, delete, and export Markdown" {
     assert pdiff_core.state.update(mut s, .ExportNotesMarkdown) == .None
     assert (pdiff_core.state.update(mut s, .ScrollBy { delta: 2 }) == .None)
     assert pdiff_core.state.update(mut s, .OpenNoteEditor) == .None
-    assert (s.overlay == pdiff_core.state.Overlay.NoteEditor { row_idx: 2, end_row_idx: .None, body: "" })
+    assert (s.overlay == pdiff_core.state.Overlay.NoteEditor { old_line: .Some(2), new_line: .None, end_line: .None, body: "" })
     type_ascii(mut s, "Check boundary")
     assert pdiff_core.state.update(mut s, .OverlayConfirm) == .None
     assert s.overlay == pdiff_core.state.Overlay.None && pdiff_core.state.notes_count_for_file(s, "src/main.rs") == 1
     assert pdiff_core.state.update(mut s, .OpenNoteEditor) == .None
-    assert (s.overlay == pdiff_core.state.Overlay.NoteEditor { row_idx: 2, end_row_idx: .None, body: "Check boundary" })
+    assert (s.overlay == pdiff_core.state.Overlay.NoteEditor { old_line: .Some(2), new_line: .None, end_line: .None, body: "Check boundary" })
     type_ascii(mut s, "!")
     assert pdiff_core.state.update(mut s, .OverlayConfirm) == .None
+    assert pdiff_core.state.has_note_at_row(s, "src/main.rs", 2)
     match pdiff_core.state.note_at_row(s, "src/main.rs", 2) {
         .Some(n) => { assert n.body == "Check boundary!" && n.old_line == .Some(2) }
         .None => { assert false }
@@ -344,7 +345,7 @@ test "state inline review notes add, edit, delete, and export Markdown" {
         _ => { assert false }
     }
     assert pdiff_core.state.update(mut s, .OpenNoteEditor) == .None
-    s.overlay = .NoteEditor { row_idx: 2, end_row_idx: .None, body: "" }
+    assert (pdiff_core.state.update(mut s, .SetOverlayText { text: "" }) == .None)
     assert pdiff_core.state.update(mut s, .OverlayConfirm) == .None
     assert pdiff_core.state.notes_count_for_file(s, "src/main.rs") == 0
 }
@@ -443,8 +444,8 @@ test "state visual selection CopySelection and ranged NoteEditor Markdown export
     assert pdiff_core.state.update(mut s, .ToggleVisual) == .None
     assert (pdiff_core.state.update(mut s, .MoveCursor { delta: 1 }) == .None)
     assert pdiff_core.state.update(mut s, .OpenNoteEditor) == .None
-    assert (s.overlay == pdiff_core.state.Overlay.NoteEditor { row_idx: 4, end_row_idx: .Some(5), body: "" })
-    type_ascii(mut s, "Check range")
+    assert (s.overlay == pdiff_core.state.Overlay.NoteEditor { old_line: .None, new_line: .Some(2), end_line: .Some(3), body: "" })
+    assert (pdiff_core.state.update(mut s, .SetOverlayText { text: "Check range" }) == .None)
     assert pdiff_core.state.update(mut s, .OverlayConfirm) == .None
     assert s.visual_anchor is .None
     match move pdiff_core.state.update(mut s, .ExportNotesMarkdown) {
@@ -460,7 +461,8 @@ test "state merge_untracked_files preserves cache/scroll and ToggleUnviewedFilte
     let incoming: Vec<pdiff_core.model.FileSummary> = [pdiff_core.model.FileSummary { path: "src/main.rs", status: .Untracked }, pdiff_core.model.FileSummary { path: "notes/todo.md", status: .Untracked }]
     assert pdiff_core.state.merge_untracked_files(mut s, move incoming)
     assert s.session.files.len() == 4 && s.diffs.len() == 4
-    assert s.selected_file == 0 && s.cursor_row == 3 && pdiff_core.state.has_active_diff(s)
+    assert s.cursor_row == 3 && pdiff_core.state.has_active_diff(s)
+    assert (pdiff_core.state.selected_summary(s).map({ move f => f.path }) == .Some("src/main.rs"))
     assert (!pdiff_core.state.merge_untracked_files(mut s, [pdiff_core.model.FileSummary { path: "notes/todo.md", status: .Untracked }]))
     assert (pdiff_core.state.update(mut s, .ResizeSidebar { delta: 100 }) == .None)
     assert s.sidebar_width == 60
@@ -475,4 +477,67 @@ test "state merge_untracked_files preserves cache/scroll and ToggleUnviewedFilte
     assert s.overlay == pdiff_core.state.Overlay.Help
     assert pdiff_core.state.update(mut s, .CloseOverlay) == .None
     assert s.overlay == pdiff_core.state.Overlay.None
+}
+
+test "state P0 regressions: notes survive ExpandAllGaps, reload defers under modal, narrow split stays aligned, Y uses cursor hunk" {
+    let o: Vec<str> = []
+    let n: Vec<str> = []
+    for i in 1u64..121u64 {
+        o.push("line ${i}")
+        n.push(if i == 40 || i == 100 { "LINE ${i} changed" } else { "line ${i}" })
+    }
+    let d = pdiff_core.diff_view.build_file_diff("a.txt", "${std.text.join(o, "\n")}\n", "${std.text.join(n, "\n")}\n", 3)
+    let s = pdiff_core.state.AppState.new(pdiff_core.model.DiffSession { title: "t", repo_root: "/r", target: .WorkingTree, files: [pdiff_core.model.FileSummary { path: "a.txt", status: .Modified }] })
+    pdiff_core.state.apply_loaded_diff(mut s, 0, move d)
+    let row_100: u64 = 0
+    match pdiff_core.state.active_diff(s) {
+        .Some(ad) => {
+            for i in 0u64..ad.rows.len() {
+                if ad.rows[i].text == "LINE 100 changed" { row_100 = i }
+            }
+        }
+        .None => { assert false }
+    }
+    assert (pdiff_core.state.update(mut s, .ClickDiffRow { display_row: row_100 }) == .None)
+    match move pdiff_core.state.update(mut s, .CopyCurrentHunk) {
+        .CopyText { text, .. } => { assert text.contains("LINE 100 changed") }
+        _ => { assert false }
+    }
+    assert pdiff_core.state.update(mut s, .OpenNoteEditor) == .None
+    assert (pdiff_core.state.update(mut s, .SetOverlayText { text: "keep on 100" }) == .None)
+    assert pdiff_core.state.update(mut s, .Reload) == .None
+    assert (s.pending_reload && (s.overlay is pdiff_core.state.Overlay.NoteEditor { .. }))
+    assert pdiff_core.state.update(mut s, .OverlayConfirm) == .Reload
+    assert !s.pending_reload
+    assert pdiff_core.state.update(mut s, .ExpandAllGaps) == .None
+    let matched_text = ""
+    match pdiff_core.state.active_diff(s) {
+        .Some(ad) => {
+            for i in 0u64..ad.rows.len() {
+                if pdiff_core.state.has_note_at_row(s, "a.txt", i) { matched_text = ad.rows[i].text.clone() }
+            }
+        }
+        .None => { assert false }
+    }
+    assert matched_text == "LINE 100 changed"
+    assert (pdiff_core.state.update(mut s, .SetViewMode { mode: .Split }) == .None)
+    assert (pdiff_core.state.update(mut s, .SetViewport { rows: 20, cols: 60 }) == .None)
+    assert pdiff_core.state.effective_view_mode(s) == pdiff_core.model.ViewMode.Unified
+    match pdiff_core.state.active_diff(s) {
+        .Some(ad) => { assert pdiff_core.state.total_rows(s) == ad.rows.len() }
+        .None => { assert false }
+    }
+    let cli_s = pdiff_core.state.AppState.from_patch(pdiff_core.model.DiffSession { title: "git-cli", repo_root: "/r", target: .WorkingTree, files: [pdiff_core.model.FileSummary { path: "a.txt", status: .Modified }] }, [make_split_diff("a.txt")])
+    assert pdiff_core.state.update(mut cli_s, .Reload) == .Reload
+    let (lo, hi) = pdiff_core.diff_view.row_matches_range(s.search_matches, 0)
+    assert lo == 0 && hi == 0
+    let (exp, _) = pdiff_core.view_helpers.expand_tabs_with_spans("\tlet x = 1", [])
+    assert exp == "    let x = 1"
+    let (skip_b, pad) = pdiff_core.view_helpers.col_skip_byte("abcdef", 3)
+    assert skip_b == 3 && pad == 0
+    let segs = pdiff_core.view_helpers.wrap_line_segments("hello world again", 11)
+    assert segs.len() == 2 && segs[0] == (0, 11) && segs[1] == (12, 17)
+    let _ = pdiff_core.view_helpers.overlay_search_spans([], 0, [], 0, 0, .None, pdiff_core.highlight.Theme.pierre_dark())
+    assert pdiff_core.state.update(mut s, .OpenFilePicker) == .None
+    assert (s.overlay is pdiff_core.state.Overlay.Picker { kind: pdiff_core.model.PickerKind.Files, .. })
 }
