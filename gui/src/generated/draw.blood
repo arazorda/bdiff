@@ -553,7 +553,7 @@ priv fn draw_unified_row(row: pdiff_core.model.DiffRow, row_idx: u64, disp_row: 
         .Some(g) if g < diff.gaps.len() => diff.gaps[g].hidden_lines() > 0,
         _ => false,
     }
-    v.row_ix(row_idx, ui.Box { w: .Fill, h: .fixed(total_h), gap: 6.0, align: .Center, style: row_st }, { mut v =>
+    v.row_ix(row_idx, ui.Box { w: .Fill, h: .fixed(total_h), gap: 6.0, align: if wrap_active { .Start } else { .Center }, style: row_st }, { mut v =>
         if !has_gap && !(row.kind is .ConflictMarker) {
             v.on_click(.Act { action: .ClickDiffRow { display_row: disp_row } })
         }
@@ -587,9 +587,17 @@ priv fn draw_unified_row(row: pdiff_core.model.DiffRow, row_idx: u64, disp_row: 
                 }
             }
         } else {
-            v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
-            v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
-            v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
+            if wrap_active {
+                v.row("gut", ui.Box { w: .Hug, h: .fixed(row_h), gap: 6.0, align: .Center }, { mut v =>
+                    v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
+                    v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
+                    v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
+                })
+            } else {
+                v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
+                v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
+                v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
+            }
             draw_code_tokens(row, row_idx, s, fs, default_fg, scroll_x, wrap_active, wrap_cols, row_h, clip_st, mut v)
         }
     })
@@ -614,17 +622,31 @@ priv fn draw_split_side(diff: pdiff_core.model.LoadedFileDiff, row_opt: Option<u
             let bar_st = v.style(ui.Style { bg: .Some(if is_left && is_cursor { c(th.cursor_gutter_fg) } else { row_bg }) })
             let gut_st = v.style(ui.Style { color: .Some(gutter_fg), font: ui.Font.sized(fs - 1.0, ui.FACE_TABULAR_MONO) })
             let sign_st = v.style(ui.Style { color: .Some(gutter_fg), font: ui.Font.sized(fs, ui.FACE_MONO) })
-            v.row(key, ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Center, style: row_st }, { mut v =>
+            v.row(key, ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: if s.wrap_lines { .Start } else { .Center }, style: row_st }, { mut v =>
                 if is_left { v.rect("cur", ui.Box { w: .fixed(3.0), h: .Fill, style: bar_st }) } else { v.spacer("sp", .fixed(4.0), .fixed(1.0)) }
-                v.text_box("ln", fmt_line(if is_left { row.old_line } else { row.new_line }), .fixed(fs * 3.0), .Hug, gut_st)
-                v.text_box("sg", row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
+                if s.wrap_lines {
+                    v.row("gut", ui.Box { w: .Hug, h: .fixed(row_h), gap: 5.0, align: .Center }, { mut v =>
+                        v.text_box("ln", fmt_line(if is_left { row.old_line } else { row.new_line }), .fixed(fs * 3.0), .Hug, gut_st)
+                        v.text_box("sg", row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
+                    })
+                } else {
+                    v.text_box("ln", fmt_line(if is_left { row.old_line } else { row.new_line }), .fixed(fs * 3.0), .Hug, gut_st)
+                    v.text_box("sg", row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
+                }
                 draw_code_tokens(row, ri, s, fs, default_fg, s.scroll_x, s.wrap_lines, wrap_cols, row_h, clip_st, mut v)
             })
         }
         _ => {
             let fil_bg = if in_visual { c(th.visual_bg) } else { c(th.filler_bg) }
             let fil_st = v.style(ui.Style { bg: .Some(fil_bg) })
-            v.rect(key, ui.Box { w: .Fill, h: .Fill, style: fil_st })
+            if is_left && is_cursor {
+                let bar_st = v.style(ui.Style { bg: .Some(c(th.cursor_gutter_fg)) })
+                v.row(key, ui.Box { w: .Fill, h: .Fill, style: fil_st }, { mut v =>
+                    v.rect("cur", ui.Box { w: .fixed(3.0), h: .Fill, style: bar_st })
+                })
+            } else {
+                v.rect(key, ui.Box { w: .Fill, h: .Fill, style: fil_st })
+            }
         }
     }
 }
@@ -731,7 +753,7 @@ priv fn draw_code_tokens(row: pdiff_core.model.DiffRow, row_idx: u64, s: pdiff_c
         let disp = expand_tabs_str(text)
         let segs = compute_wrap_segs(disp, wrap_cols)
         if segs.len() > 1 {
-            v.col("code_wrap", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.Center, style: clip_st }, { mut v =>
+            v.col("code_wrap", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.Start, style: clip_st }, { mut v =>
                 let k: u64 = 0
                 while k < segs.len() {
                     let (sb, eb) = segs[k]
@@ -751,7 +773,7 @@ priv fn draw_code_tokens(row: pdiff_core.model.DiffRow, row_idx: u64, s: pdiff_c
             return
         }
     }
-    v.col("code_clip", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.Center, style: clip_st }, { mut v =>
+    v.col("code_clip", ui.Box { w: .Fill, h: if wrap_active { .fixed(row_h) } else { .Fill }, justify: ui.Justify.Center, style: clip_st }, { mut v =>
         v.row("code", ui.Box { w: .fixed(16000.0), h: .Hug, gap: 0.0, align: .Center }, { mut v =>
             let n = text.len()
             let start_b = if scroll_x < n && text.is_char_boundary(scroll_x) { scroll_x } else if scroll_x >= n { n } else { 0 }

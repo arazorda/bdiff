@@ -66,6 +66,7 @@ pub struct GuiState {
     pub backend: ReloadBackend = .Native
     pub prefs: pdiff_gui.draw.ViewPrefs = pdiff_gui.draw.ViewPrefs {}
     pub watching: bool = false
+    pub watch_fp: u64 = 0
     pub wheel_x: f32 = 0.0
     pub sidebar_wheel_y: f32 = 0.0
 }
@@ -438,6 +439,68 @@ priv fn load_file_into_state(mut st: GuiState, idx: u64) needs { std.sys.Fs } {
     }
 }
 
+priv fn mix_u64(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) ^ (h >> 17);
+    (((x << 13) | (x >> 51)) ^ (v << 7)) ^ (v >> 3)
+}
+
+priv fn mix_stat_path(h: u64, path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(meta) => {
+            let h1 = mix_u64(h, meta.len)
+            let h2 = mix_u64(h1, meta.modified.ns.to_u64())
+            mix_u64(h2, meta.inode)
+        }
+        .Err(_) => mix_u64(h, 0x9e3779b97f4a7c15u64),
+    }
+}
+
+/// Computes a lightweight stat-based change fingerprint for `--watch` ticks without touching Git or diff caches.
+pub fn watch_fingerprint(st: GuiState) -> u64 needs { std.sys.Fs } {
+    let h: u64 = 0xcbf29ce484222325u64
+    let root = st.app.session.repo_root
+    if !root.is_empty() {
+        h = mix_stat_path(h, "${root}/.git/index")
+        h = mix_stat_path(h, "${root}/.git/HEAD")
+        h = mix_stat_path(h, root)
+        match pdiff_core.source.worktree_file_path(st.app.session, st.app.selected_file) {
+            .Some(active) => { h = mix_stat_path(h, active) }
+            .None => (),
+        }
+        let limit = if st.app.session.files.len() < 64 { st.app.session.files.len() } else { 64 }
+        let i: u64 = 0
+        while i < limit {
+            match pdiff_core.source.worktree_file_path(st.app.session, i) {
+                .Some(p) => { h = mix_stat_path(h, p) }
+                .None => (),
+            }
+            i += 1
+        }
+    } else { match st.app.session.target {
+        .FilePair { old_path, new_path } => {
+            h = mix_stat_path(h, old_path)
+            h = mix_stat_path(h, new_path)
+        }
+        _ => (),
+    } }
+    if h == 0 { 1u64 } else { h }
+}
+
+/// Returns `true` only when `--watch` is active, no modal or visual selection is open, and disk metadata changed.
+pub fn should_watch_reload(mut st: GuiState) -> bool needs { std.sys.Fs } {
+    if !st.watching { return false }
+    if !(st.app.overlay is .None) { return false }
+    if st.app.visual_anchor is .Some(_) { return false }
+    let fp = watch_fingerprint(st)
+    if st.watch_fp == 0 {
+        st.watch_fp = fp
+        return false
+    }
+    if fp == st.watch_fp { return false }
+    st.watch_fp = fp
+    true
+}
+
 priv fn reload_session(mut st: GuiState, ok_msg: str) needs { std.sys.Fs, std.sys.Process } {
     match st.backend {
         .StaticPatch => (),
@@ -452,6 +515,7 @@ priv fn reload_session(mut st: GuiState, ok_msg: str) needs { std.sys.Fs, std.sy
                     next_app.wrap_lines = wr
                     next_app.status_msg = ok_msg.clone()
                     st.app = move next_app
+                    st.watch_fp = watch_fingerprint(st)
                 }
                 .Err(msg) => { st.app.status_msg = "Reload failed: ${msg}" }
             }
@@ -464,6 +528,7 @@ priv fn reload_session(mut st: GuiState, ok_msg: str) needs { std.sys.Fs, std.sy
                         _ => (),
                     }
                     st.app.status_msg = ok_msg.clone()
+                    st.watch_fp = watch_fingerprint(st)
                 }
                 .Err(err) => { st.app.status_msg = "Reload failed: ${err.describe()}" }
             }
@@ -614,7 +679,7 @@ pub fn handle_msg(mut st: GuiState, move msg: pdiff_gui.keys.UiMsg, mut cmds: ui
         .ZoomOut => apply_zoom(mut st, -1.0, false),
         .ZoomReset => apply_zoom(mut st, 0.0, true),
         .WatchTick => {
-            if st.watching { reload_session(mut st, "") }
+            if should_watch_reload(mut st) { reload_session(mut st, "") }
         }
         .PickFile { idx } => {
             st.prefs.sub_scroll_y = 0.0
@@ -654,6 +719,7 @@ priv fn launch_window(move st: GuiState, options: CliOptions) -> u8 needs { std.
     st.app.watching = watch_ok
     let title = "pdiff — ${st.app.session.title}"
     if watch_ok {
+        st.watch_fp = watch_fingerprint(st)
         let r = ui.app.Runner.open<ui.app.Main, pdiff_gui.keys.UiMsg>()
         defer r.close()
         while (r.next(mut st, { s, mut sh =>

@@ -89,6 +89,7 @@ pub record GuiState
   pub backend : ReloadBackend = .Native
   pub prefs : ViewPrefs = ViewPrefs {}
   pub watching : bool = false
+  pub watch_fp : u64 = 0
   pub wheel_x : f32 = 0.0
   pub sidebar_wheel_y : f32 = 0.0
 
@@ -406,6 +407,59 @@ def load_file_into_state(mut st : GuiState, idx : u64)
       apply_loaded_diff(mut st.app, idx, LoadedFileDiff.notice(path, msg))
       st.app.status_msg = msg
 
+def mix_u64(h, v : u64) -> u64 =
+  let x = h ^ v ^ (h >> 17)
+  ((x << 13) | (x >> 51)) ^ (v << 7) ^ (v >> 3)
+
+def mix_stat_path(h : u64, path : str) -> u64
+  needs Fs =
+  case try Fs.stat(path) of
+    .Ok(meta) ->
+      let h1 = mix_u64(h, meta.len)
+      let h2 = mix_u64(h1, meta.modified.ns.to_u64())
+      mix_u64(h2, meta.inode)
+    .Err(_) -> mix_u64(h, 0x9e3779b97f4a7c15u64)
+
+--- Computes a lightweight stat-based change fingerprint for `--watch` ticks without touching Git or diff caches.
+pub def watch_fingerprint(st : GuiState) -> u64
+  needs Fs =
+  let h : u64 = 0xcbf29ce484222325u64
+  let root = st.app.session.repo_root
+  if not root.is_empty() then
+    h = mix_stat_path(h, "${root}/.git/index")
+    h = mix_stat_path(h, "${root}/.git/HEAD")
+    h = mix_stat_path(h, root)
+    case worktree_file_path(st.app.session, st.app.selected_file) of
+      .Some(active) -> h = mix_stat_path(h, active)
+      .None         -> ()
+    let limit = if st.app.session.files.len() < 64 then st.app.session.files.len() else 64
+    let i : u64 = 0
+    while i < limit
+      case worktree_file_path(st.app.session, i) of
+        .Some(p) -> h = mix_stat_path(h, p)
+        .None    -> ()
+      i += 1
+  else case st.app.session.target of
+    .FilePair { old_path, new_path } ->
+      h = mix_stat_path(h, old_path)
+      h = mix_stat_path(h, new_path)
+    _ -> ()
+  if h == 0 then 1u64 else h
+
+--- Returns `true` only when `--watch` is active, no modal or visual selection is open, and disk metadata changed.
+pub def should_watch_reload(mut st : GuiState) -> bool
+  needs Fs =
+  if not st.watching then return false
+  if not (st.app.overlay is .None) then return false
+  if st.app.visual_anchor is .Some(_) then return false
+  let fp = watch_fingerprint(st)
+  if st.watch_fp == 0 then
+    st.watch_fp = fp
+    return false
+  if fp == st.watch_fp then return false
+  st.watch_fp = fp
+  true
+
 def reload_session(mut st : GuiState, ok_msg : str)
   needs Fs, Process =
   case st.backend of
@@ -421,6 +475,7 @@ def reload_session(mut st : GuiState, ok_msg : str)
           next_app.wrap_lines = wr
           next_app.status_msg = ok_msg.clone()
           st.app = move next_app
+          st.watch_fp = watch_fingerprint(st)
         .Err(msg) -> st.app.status_msg = "Reload failed: ${msg}"
     .Native ->
       case try load_session(st.cwd, st.app.session.target) of
@@ -429,6 +484,7 @@ def reload_session(mut st : GuiState, ok_msg : str)
             .LoadFile { idx } -> load_file_into_state(mut st, idx)
             _ -> ()
           st.app.status_msg = ok_msg.clone()
+          st.watch_fp = watch_fingerprint(st)
         .Err(err) -> st.app.status_msg = "Reload failed: ${err.describe()}"
 
 def run_effect(mut st : GuiState, move eff : Effect, mut cmds : Cmds UiMsg)
@@ -548,7 +604,7 @@ pub def handle_msg(mut st : GuiState, move msg : UiMsg, mut cmds : Cmds UiMsg)
     .ZoomOut -> apply_zoom(mut st, -1.0, false)
     .ZoomReset -> apply_zoom(mut st, 0.0, true)
     .WatchTick ->
-      if st.watching then reload_session(mut st, "")
+      if should_watch_reload(mut st) then reload_session(mut st, "")
     .PickFile { idx } ->
       st.prefs.sub_scroll_y = 0.0
       st.wheel_x = 0.0
@@ -581,6 +637,7 @@ def launch_window(move st : GuiState, options : CliOptions) -> u8
   st.app.watching = watch_ok
   let title = "pdiff — ${st.app.session.title}"
   if watch_ok then
+    st.watch_fp = watch_fingerprint(st)
     let r = ui.app.Runner.open @ui.app.Main @UiMsg()
     defer r.close()
     while r.next(

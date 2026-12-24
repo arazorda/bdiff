@@ -612,7 +612,7 @@ def draw_unified_row(
   let has_gap = case row.gap_idx of
     .Some(g) if g < diff.gaps.len() -> diff.gaps[g].hidden_lines() > 0
     _ -> false
-  v.row_ix(row_idx, Box { w = .Fill, h = .fixed(total_h), gap = 6.0, align = .Center, style = row_st }) \(mut v) ->
+  v.row_ix(row_idx, Box { w = .Fill, h = .fixed(total_h), gap = 6.0, align = if wrap_active then .Start else .Center, style = row_st }) \(mut v) ->
     if not has_gap and not (row.kind is .ConflictMarker) then
       v.on_click(.Act { action = .ClickDiffRow { display_row = disp_row } })
     v.rect("cur", Box { w = .fixed(3.0), h = .Fill, style = bar_st })
@@ -649,9 +649,15 @@ def draw_unified_row(
             draw_pill_btn(mut v, "c_both", "Both", false, th, .Act { action = .ResolveActiveConflict { choice = ConflictChoice.Both } })
             break
     else
-      v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
-      v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
-      v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
+      if wrap_active then
+        v.row("gut", Box { w = .Hug, h = .fixed(row_h), gap = 6.0, align = .Center }) \(mut v) ->
+          v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
+          v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
+          v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
+      else
+        v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
+        v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
+        v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
       draw_code_tokens(row, row_idx, s, fs, default_fg, scroll_x, wrap_active, wrap_cols, row_h, clip_st, mut v)
 
 def draw_split_side(
@@ -682,16 +688,26 @@ def draw_split_side(
       let bar_st = v.style(Style { bg = .Some(if is_left and is_cursor then c(th.cursor_gutter_fg) else row_bg) })
       let gut_st = v.style(Style { color = .Some(gutter_fg), font = Font.sized(fs - 1.0, FACE_TABULAR_MONO) })
       let sign_st = v.style(Style { color = .Some(gutter_fg), font = Font.sized(fs, FACE_MONO) })
-      v.row(key, Box { w = .Fill, h = .Fill, gap = 5.0, align = .Center, style = row_st }) \(mut v) ->
+      v.row(key, Box { w = .Fill, h = .Fill, gap = 5.0, align = if s.wrap_lines then .Start else .Center, style = row_st }) \(mut v) ->
         if is_left then v.rect("cur", Box { w = .fixed(3.0), h = .Fill, style = bar_st })
         else v.spacer("sp", .fixed(4.0), .fixed(1.0))
-        v.text_box("ln", fmt_line(if is_left then row.old_line else row.new_line), .fixed(fs * 3.0), .Hug, gut_st)
-        v.text_box("sg", row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
+        if s.wrap_lines then
+          v.row("gut", Box { w = .Hug, h = .fixed(row_h), gap = 5.0, align = .Center }) \(mut v) ->
+            v.text_box("ln", fmt_line(if is_left then row.old_line else row.new_line), .fixed(fs * 3.0), .Hug, gut_st)
+            v.text_box("sg", row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
+        else
+          v.text_box("ln", fmt_line(if is_left then row.old_line else row.new_line), .fixed(fs * 3.0), .Hug, gut_st)
+          v.text_box("sg", row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
         draw_code_tokens(row, ri, s, fs, default_fg, s.scroll_x, s.wrap_lines, wrap_cols, row_h, clip_st, mut v)
     _ ->
       let fil_bg = if in_visual then c(th.visual_bg) else c(th.filler_bg)
       let fil_st = v.style(Style { bg = .Some(fil_bg) })
-      v.rect(key, Box { w = .Fill, h = .Fill, style = fil_st })
+      if is_left and is_cursor then
+        let bar_st = v.style(Style { bg = .Some(c(th.cursor_gutter_fg)) })
+        v.row(key, Box { w = .Fill, h = .Fill, style = fil_st }) \(mut v) ->
+          v.rect("cur", Box { w = .fixed(3.0), h = .Fill, style = bar_st })
+      else
+        v.rect(key, Box { w = .Fill, h = .Fill, style = fil_st })
 
 def draw_inline_note(note : ReviewNote, idx : u64, th : Theme, mut v : View UiMsg) =
   let card_st = v.style(Style { bg = .Some(c(th.note_bg)), pad = Insets.xy(12.0, 2.0) })
@@ -799,7 +815,7 @@ def draw_code_tokens(
     let disp = expand_tabs_str(text)
     let segs = compute_wrap_segs(disp, wrap_cols)
     if segs.len() > 1 then
-      v.col("code_wrap", Box { w = .Fill, h = .Fill, justify = Justify.Center, style = clip_st }) \(mut v) ->
+      v.col("code_wrap", Box { w = .Fill, h = .Fill, justify = Justify.Start, style = clip_st }) \(mut v) ->
         let k : u64 = 0
         while k < segs.len()
           let (sb, eb) = segs[k]
@@ -812,7 +828,7 @@ def draw_code_tokens(
               emit_token_range(text, spans_ref, sb, eb, false, default_fg, mono, base_st, mut v)
           k += 1
       return
-  v.col("code_clip", Box { w = .Fill, h = .Fill, justify = Justify.Center, style = clip_st }) \(mut v) ->
+  v.col("code_clip", Box { w = .Fill, h = if wrap_active then .fixed(row_h) else .Fill, justify = Justify.Center, style = clip_st }) \(mut v) ->
     v.row("code", Box { w = .fixed(16000.0), h = .Hug, gap = 0.0, align = .Center }) \(mut v) ->
       let n = text.len()
       let start_b = if scroll_x < n and text.is_char_boundary(scroll_x) then scroll_x else if scroll_x >= n then n else 0

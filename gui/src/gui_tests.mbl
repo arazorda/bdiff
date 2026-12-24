@@ -5,9 +5,22 @@ import pdiff_core.diff_view (build_file_diff)
 import pdiff_core.highlight (Theme)
 import pdiff_core.model (DiffRow, DiffSession, FileSummary, LoadedFileDiff, ViewMode)
 import pdiff_core.state (AppState, Overlay, apply_loaded_diff, set_theme, sticky_hunk_needed, update)
-import pdiff_gui (CliOptions, GuiState, VERSION, apply_overlay_text, apply_wheel_diff, apply_wheel_sidebar, apply_zoom, parse_args)
+
+import pdiff_gui (
+  CliOptions,
+  GuiState,
+  VERSION,
+  apply_overlay_text,
+  apply_wheel_diff,
+  apply_wheel_sidebar,
+  apply_zoom,
+  parse_args,
+  should_watch_reload,
+)
+
 import pdiff_gui.draw (FONT_DEFAULT, FONT_MAX, FONT_MIN, ViewPrefs, draw)
 import pdiff_gui.keys (UiMsg)
+import std.sys (Fs, MemFs, write_text)
 import ui (Cmds, FakeShell, OutlineText, Scene, View)
 
 def draw_default(s : AppState, mut v : View UiMsg) =
@@ -166,3 +179,75 @@ test "gui wheel scrolling, sidebar wheel, font zoom bounds, and 10k-row v.list v
   let _ = scene.step_with(st, mut sh, OutlineText {}) \(gs, mut v) -> draw(gs.app, gs.prefs, mut v)
   assert st.app.overlay == Overlay.Help
   assert scene.node_count() > 20
+
+test "gui watch tick skips idle ticks, modals, and visual mode, and reloads only on disk change" =
+  provide MemFs
+    let _ = try Fs.make_dir_all("/repo/.git")
+    let _ = try Fs.make_dir_all("/repo/src")
+    let _ = try write_text("/repo/.git/index", "idx-v1")
+    let _ = try write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")
+    let _ = try write_text("/repo/src/app.mbl", "let x = 1\n")
+    let app = multi_file_state()
+    app.status_msg = "keep me"
+    let st = GuiState { cwd = "/repo", app, watching = true }
+    -- First tick seeds baseline fingerprint without reloading or wiping status/cache.
+    assert not should_watch_reload(mut st)
+    assert st.watch_fp != 0
+    assert st.app.status_msg == "keep me"
+    -- Idle tick with no on-disk edits is a no-op.
+    assert not should_watch_reload(mut st)
+    -- Modify active file on disk while Help modal is open: reload must be deferred.
+    let _ = try write_text("/repo/src/app.mbl", "let x = 2 -- modified content\n")
+    let _ = update(mut st.app, .OpenHelp)
+    assert not should_watch_reload(mut st)
+    assert st.app.overlay == Overlay.Help
+    -- Close Help modal, enter Visual selection: reload must still be deferred.
+    let _ = update(mut st.app, .CloseOverlay)
+    let _ = update(mut st.app, .ToggleVisual)
+    assert not should_watch_reload(mut st)
+    assert st.app.visual_anchor is .Some(_)
+    -- Clear Visual selection: pending disk change now triggers exactly one reload.
+    let _ = update(mut st.app, .ClearVisual)
+    assert should_watch_reload(mut st)
+    assert not should_watch_reload(mut st)
+
+test "gui split view keeps cursor bar on added-only filler row and top-aligns wrapped rows" =
+  let old_txt = "short line\n"
+  let new_txt = "short line\nlet very_long_added_line = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
+  let d = build_file_diff("src/wrap.mbl", old_txt, new_txt, 2)
+  let app = AppState.from_patch(
+    DiffSession {
+      title = "Split wrap",
+      repo_root = "/repo",
+      target = .WorkingTree,
+      files = [FileSummary { path = "src/wrap.mbl", status = .Modified, added = d.added, deleted = d.deleted }],
+    },
+    [move d],
+  )
+  let _ = update(mut app, .SetViewMode { mode = .Split })
+  let _ = update(mut app, .ToggleWrap)
+  -- Move cursor onto the Added-only split row (`left = .None, right = .Some(_)`).
+  app.cursor_row = 2
+  let scene = Scene.open @UiMsg(256, 1280.0, 600.0)
+  let sh = FakeShell {}
+  let _ = scene.step_with(app, mut sh, OutlineText {}, draw_default)
+  assert scene.node_count() > 15
+  let row2 = ui.key("root").child("chrome").child("body").child("diff_pane").child("diff_rows").index(2u64)
+  -- Cursor bar (`cur`) must be present inside the left filler cell spanning full wrapped row height.
+  let row_r = case scene.rect_of(row2) of
+    .Some(r) -> r
+    .None    -> assert false
+  assert row_r.h > 30.0
+  let cur_r = case scene.rect_of(row2.child("left").child("cur")) of
+    .Some(r) -> r
+    .None    -> assert false
+  assert cur_r.w >= 2.5 and cur_r.h >= row_r.h - 1.0
+  -- Right-side gutter (`gut`) and wrapped code (`code_wrap`) must be top-aligned with `row2`.
+  let gut_r = case scene.rect_of(row2.child("right").child("gut")) of
+    .Some(r) -> r
+    .None    -> assert false
+  assert gut_r.y <= row_r.y + 1.0
+  let wrap_r = case scene.rect_of(row2.child("right").child("code_wrap")) of
+    .Some(r) -> r
+    .None    -> assert false
+  assert wrap_r.y <= row_r.y + 1.0
