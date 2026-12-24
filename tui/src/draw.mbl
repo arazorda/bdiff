@@ -66,7 +66,7 @@ pub def rgba_to_tui(v : u32) -> Color =
 
 def c(v : u32) -> Color = rgba_to_tui(v)
 
---- Renders the full `pdiff` v0.0.7 interface using a cached `VListState` for O(1) warm scroll frames.
+--- Renders the full `pdiff` v0.0.8 interface using a cached `VListState` for O(1) warm scroll frames.
 pub def draw_with_vlist(mut s : AppState, mut vls : VListState, chord : KeyBuffer, mut v : View UiMsg) =
   let term_cols = v.width().to_u64()
   let term_rows = v.height().to_u64()
@@ -97,7 +97,7 @@ def draw_header(s : AppState, term_cols : u64, mut v : View UiMsg) =
   v.row_keyed("header", width = .Fill, height = .fixed(1), background = hbg, padding = Insets.x(1), gap = 1) \(mut v) ->
     v.rich(TextOptions { foreground = c(th.fg), background = hbg }) \(mut v) ->
       v.span("pdiff", Style { foreground = c(th.accent), bold = true })
-      v.span(" v0.0.7", Style { foreground = muted })
+      v.span(" v0.0.8", Style { foreground = muted })
     if term_cols >= 60 and not s.session.title.is_empty() then
       v.text("·", foreground = muted)
       v.text(fit(sanitize_single_line(s.session.title), 24, .Right), foreground = muted)

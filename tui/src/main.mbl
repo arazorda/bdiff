@@ -30,10 +30,10 @@ import terminal (Event, HostSys, Mux, TermWakeCtlSys, TermWakeSys, WakeChannel, 
 import tui (Action as TuiAction, RunConfig, Runtime, run as tui_run)
 import ui.tokens (Theme as TokenTheme)
 
-pub const VERSION : str = "0.0.7"
+pub const VERSION : str = "0.0.8"
 
 const USAGE : str = """
-  pdiff — terminal diff viewer (v0.0.7)
+  pdiff — terminal diff viewer (v0.0.8)
 
   usage:
     pdiff [OPTIONS]                   diff working tree (or read piped diff on stdin)

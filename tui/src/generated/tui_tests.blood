@@ -63,7 +63,7 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" {
     assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
     assert tui.audit_focus(app.rt).is_empty()
     let screen = app.text()
-    assert screen.contains("pdiff v0.0.7")
+    assert screen.contains("pdiff v0.0.8")
     assert screen.contains("src/greet.mbl")
     assert screen.contains("+3")
     assert screen.contains("-1")
@@ -311,8 +311,8 @@ test "terminal hazard escapes are sanitized across unified, split, scrolled, wra
     assert (pdiff_tui.draw.sanitize_code_line("\t\u{1b}[31mhi\u{1b}[0m") == "    hi")
 }
 
-test "cli argument parser handles v0.0.7 flags, completions, git-cli, theme, patch/pipe, and merge-base targets" {
-    assert pdiff_tui.VERSION == "0.0.7"
+test "cli argument parser handles v0.0.8 flags, completions, git-cli, theme, patch/pipe, and merge-base targets" {
+    assert pdiff_tui.VERSION == "0.0.8"
     assert (pdiff_tui.parse_args(["--completions", "zsh"]) == .Completions { shell: "zsh" })
     assert (pdiff_tui.parse_args(["--completions=bash"]) == .Completions { shell: "bash" })
     assert (pdiff_tui.parse_args(["--completions", "fish"]) == .Completions { shell: "fish" })
