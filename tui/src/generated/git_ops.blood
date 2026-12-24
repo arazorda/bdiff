@@ -122,7 +122,7 @@ priv fn build_git_args(cwd: str, subcmd: str, opts: pdiff_core.model.DiffOpts, e
 /// Falls back to host `git diff`/`show --no-color -M` for unsupported repo extensions or `--git-cli`.
 pub fn fallback_git_diff(cwd: str, target: pdiff_core.model.DiffTarget, opts: pdiff_core.model.DiffOpts) -> pdiff_core.model.ParsedPatch needs { std.sys.Process } fails { GitOpError } {
     let (title, subcmd, extra): (str, str, Vec<str>) = match target {
-        .WorkingTree => ("Working tree", "diff", ["HEAD"]),
+        .WorkingTree | .WorkingTreeTracked => ("Working tree", "diff", ["HEAD"]),
         .Staged => ("Staged changes", "diff", ["--cached"]),
         .Commit { rev } => {
             reject_flag_ref(rev)?;
@@ -140,7 +140,7 @@ pub fn fallback_git_diff(cwd: str, target: pdiff_core.model.DiffTarget, opts: pd
             let spec = "${from}...${to}";
             (spec.clone(), "diff", [spec])
         }
-        .FilePair { .. } | .PatchFile { .. } | .PatchStdin => {
+        .FilePair { .. } | .PatchFile { .. } | .PatchStdin | .PullRequest { .. } => {
             fail GitOpError.Failed { message: "git CLI fallback only supports Git diff targets" }
         }
     }

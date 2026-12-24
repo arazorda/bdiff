@@ -473,7 +473,7 @@ priv fn load_working_tree_session(cwd: str) -> pdiff_core.model.DiffSession need
 priv fn load_session_inner(cwd: str, target: pdiff_core.model.DiffTarget) -> pdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError, git.Error, std.sys.IoError } {
     match target {
         .FilePair { old_path, new_path } => load_file_pair_session(cwd, old_path, new_path)?,
-        .WorkingTree => load_working_tree_session(cwd)?,
+        .WorkingTree | .WorkingTreeTracked => load_working_tree_session(cwd)?,
         .Staged => {
             let repo = git.open(cwd)?
             let store = git.object.Store.open(repo)?
@@ -529,6 +529,7 @@ priv fn load_session_inner(cwd: str, target: pdiff_core.model.DiffTarget) -> pdi
         }
         .PatchFile { path } => load_patch_file(resolve_local_path(cwd, path))?.session,
         .PatchStdin => fail SourceError.Io { message: "use pdiff_core.patch.parse_patch for stdin patches" },
+        .PullRequest { .. } => fail SourceError.Io { message: "pull requests are loaded via gh CLI" },
     }
 }
 
@@ -629,7 +630,7 @@ priv fn load_file_diff_inner(session: pdiff_core.model.DiffSession, summary: pdi
             }
             pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
         }
-        .WorkingTree => {
+        .WorkingTree | .WorkingTreeTracked => {
             if summary.path.len() > 0 && summary.path.byte(summary.path.len() - 1) == '/' {
                 return pdiff_core.model.LoadedFileDiff.notice(summary.path, "Nested repository or directory: ${summary.path}")
             }
@@ -662,7 +663,7 @@ priv fn load_file_diff_inner(session: pdiff_core.model.DiffSession, summary: pdi
             let new_bytes = read_object_bytes(mut store, summary.new_oid, summary.new_mode)?
             pdiff_core.diff_view.build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
         }
-        .PatchFile { .. } | .PatchStdin => pdiff_core.model.LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed"),
+        .PatchFile { .. } | .PatchStdin | .PullRequest { .. } => pdiff_core.model.LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed"),
     }
 }
 
@@ -687,7 +688,7 @@ pub fn load_file_diff_with(session: pdiff_core.model.DiffSession, file_idx: u64,
 pub fn worktree_file_path(session: pdiff_core.model.DiffSession, file_idx: u64) -> Option<str> {
     if file_idx >= session.files.len() || session.repo_root.is_empty() { return .None }
     match session.target {
-        .WorkingTree => .Some(std.path.join_in(std.path.host_flavor(), session.repo_root, session.files[file_idx].path)),
+        .WorkingTree | .WorkingTreeTracked => .Some(std.path.join_in(std.path.host_flavor(), session.repo_root, session.files[file_idx].path)),
         _ => .None,
     }
 }

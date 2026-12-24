@@ -152,8 +152,8 @@ pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> Pa
   needs Process
   fails GitOpError =
   let (title, subcmd, extra) : (str, str, Vec str) = case target of
-    .WorkingTree -> ("Working tree", "diff", ["HEAD"])
-    .Staged      -> ("Staged changes", "diff", ["--cached"])
+    .WorkingTree | .WorkingTreeTracked -> ("Working tree", "diff", ["HEAD"])
+    .Staged -> ("Staged changes", "diff", ["--cached"])
     .Commit { rev } ->
       reject_flag_ref(rev)?
       (rev.clone(), "show", [rev.clone()])
@@ -167,7 +167,7 @@ pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> Pa
       reject_flag_ref(to)?
       let spec = "${from}...${to}"
       (spec.clone(), "diff", [spec])
-    .FilePair { .. } | .PatchFile { .. } | .PatchStdin ->
+    .FilePair { .. } | .PatchFile { .. } | .PatchStdin | .PullRequest { .. } ->
       fail GitOpError.Failed { message = "git CLI fallback only supports Git diff targets" }
   let out = run_git_bytes(cwd, build_git_args(cwd, subcmd, opts, extra))?
   if git_exit_ok(out.status) then return parse_patch(title, out.stdout)

@@ -9,6 +9,7 @@ pub data ViewMode = Unified | Split deriving Copy, Eq, Show
 --- What diff source a session inspects.
 pub data DiffTarget
   = WorkingTree
+  | WorkingTreeTracked
   | Staged
   | Commit { rev : str }
   | Range { from : str, to : str }
@@ -16,6 +17,7 @@ pub data DiffTarget
   | FilePair { old_path : str, new_path : str }
   | PatchFile { path : str }
   | PatchStdin
+  | PullRequest { reference : str }
   deriving Eq, Show
 
 --- Per-file change kind shown in the sidebar and file header.
@@ -169,13 +171,15 @@ pub record ConflictBlock
   pub end_row   : u64
   deriving Copy, Eq, Show
 
---- An inline review note attached to a file and diff row/line.
+--- An inline review note attached to a file and single diff row/line or multi-line visual range.
 pub record ReviewNote
-  pub file_path : str
-  pub old_line  : Option u64 = .None
-  pub new_line  : Option u64 = .None
-  pub row_idx   : u64 = 0
-  pub body      : str
+  pub file_path   : str
+  pub old_line    : Option u64 = .None
+  pub new_line    : Option u64 = .None
+  pub row_idx     : u64 = 0
+  pub end_row_idx : Option u64 = .None
+  pub end_line    : Option u64 = .None
+  pub body        : str
   deriving Eq, Show
 
 --- Index entry pointing to a hunk header row inside `LoadedFileDiff.rows` and `split_rows`.
