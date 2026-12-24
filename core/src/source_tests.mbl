@@ -13,9 +13,11 @@ import pdiff_core.model (
   IntralineSpan, SpaceMode, SplitRow,
 )
 
+import pdiff_core.patch (format_pr_title)
+
 import pdiff_core.source (
   DEFAULT_CONTEXT, SourceError, line_similarity_pct, load_file_diff_with, load_session,
-  pair_renames_pure,
+  load_untracked_files, load_working_tree_tracked, pair_renames_pure,
 )
 
 import std.sys (Fs, MemFs, write_text)
@@ -326,3 +328,25 @@ test "load_session and load_file_diff support /dev/null FilePair for git difftoo
       .Err(SourceError.Io { .. }) -> true
       .Err(_) -> false
     assert both_null
+
+test "load_working_tree_tracked skips untracked files while load_untracked_files discovers them" =
+  provide MemFs
+    Fs.make_dir_all("/repo/.git/objects")?
+    Fs.make_dir_all("/repo/.git/refs/heads")?
+    write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+    write_text("/repo/.gitignore", "ignored.log\n")?
+    write_text("/repo/new_file.mbl", "def x() = 1\n")?
+    write_text("/repo/ignored.log", "noise\n")?
+    let tracked = load_working_tree_tracked("/repo")?
+    assert tracked.target == DiffTarget.WorkingTreeTracked
+    assert tracked.files.is_empty()
+    let untracked = load_untracked_files("/repo")?
+    assert untracked.len() == 2
+    assert untracked[0].path == ".gitignore" and untracked[0].status == FileStatus.Untracked
+    assert untracked[1].path == "new_file.mbl" and untracked[1].status == FileStatus.Untracked
+
+test "format_pr_title parses gh pr view JSON and falls back cleanly on invalid input" =
+  let json = "{\"number\":42,\"title\":\"Fast tracked status\",\"headRefName\":\"feat/fast\",\"baseRefName\":\"main\"}"
+  assert format_pr_title(json, "42") == "PR #42: Fast tracked status (feat/fast → main)"
+  assert format_pr_title("not json at all", "99") == "PR 99"
+  assert format_pr_title("{}", "https://github.com/a/b/pull/7") == "PR https://github.com/a/b/pull/7"

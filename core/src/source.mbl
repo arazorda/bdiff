@@ -425,6 +425,113 @@ def load_file_pair_session(cwd, old_path, new_path : str) -> DiffSession
     files = [FileSummary { path = display_path, status }],
   }
 
+def load_working_tree_tracked_inner(cwd : str, move target : DiffTarget) -> DiffSession
+  needs Fs
+  fails SourceError, grepo.Error, IoError =
+  let repo = grepo.open(cwd)?
+  if repo.bare then
+    return DiffSession { title = "Working tree (bare)", repo_root = repo.git_dir.clone(), target, files = [] }
+  let store = gobj.Store.open(repo)?
+  let head_tree = resolve_head_tree(repo, mut store)?
+  let ix = read_index(repo.git_dir, gindex.Options.all_with_oids())?
+  let files : Vec FileSummary = []
+  let seen : std.Map str bool = std.Map.new()
+  if ix.has_conflicts() then
+    for i in 0u64..ix.len()
+      if ix.entry(i) is .Some(e) and e.stage != 0u8 then
+        let p = from_utf8_lossy(e.path(ix))
+        if seen.get_view(p) is .None then
+          seen.insert(p.clone(), true)
+          let head_ent : Option gobj.TreeEntry = case head_tree of
+            .None -> .None
+            .Some(tid) ->
+              try .Some(store.read_tree_path(tid, p)?)
+              catch
+                grepo.Error.PathNotFound -> .None
+                _ -> rethrow
+          let old_oid : Option grepo.Oid = case head_ent of
+            .Some(ent) -> .Some(ent.oid)
+            .None      -> .None
+          let old_mode = case head_ent of
+            .Some(ent) -> ent.mode
+            .None      -> 0u32
+          files.push(FileSummary { path = p, status = .Conflicted, old_mode, old_oid })
+  let staged_deltas = gdiff.diff_tree_to_index(mut store, head_tree, ix, gdiff.TreeDiffOptions.default())?
+  let staged_map : std.Map str gdiff.FileDiff = std.Map.new()
+  for fd in staged_deltas
+    staged_map.insert(fd.path.clone(), fd.clone())
+  let unstaged_deltas = gdiff.diff_index_to_worktree(repo, ix, gdiff.TreeDiffOptions.default())?
+  for ufd in unstaged_deltas
+    if seen.get_view(ufd.path) is .Some(_) then continue
+    seen.insert(ufd.path.clone(), true)
+    case staged_map.get_view(ufd.path) of
+      .Some(sfd) ->
+        let status = case ufd.kind of
+          gdiff.DeltaKind.Deleted -> FileStatus.Deleted
+          gdiff.DeltaKind.TypeChanged -> FileStatus.TypeChanged
+          _ -> status_from_delta(sfd.kind)
+        let new_oid = if ufd.kind is gdiff.DeltaKind.Deleted then Option.None @grepo.Oid else sfd.new_oid
+        files.push(FileSummary { path = ufd.path.clone(), status, old_mode = sfd.old_mode, new_mode = sfd.new_mode, old_oid = sfd.old_oid, new_oid })
+      .None ->
+        let old_oid : Option grepo.Oid = .None
+        let old_mode : u32 = 0
+        if ix.find(ufd.path) is .Some(idx) then
+          old_oid = ix.entry_oid(idx)
+          if ix.entry(idx) is .Some(ent) then old_mode = ent.mode
+        files.push(FileSummary { path = ufd.path.clone(), status = status_from_delta(ufd.kind), old_mode, old_oid })
+  for sfd in staged_deltas
+    if seen.get_view(sfd.path) is .Some(_) then continue
+    files.push(FileSummary {
+      path = sfd.path.clone(),
+      status = status_from_delta(sfd.kind),
+      old_mode = sfd.old_mode,
+      new_mode = sfd.new_mode,
+      old_oid = sfd.old_oid,
+      new_oid = sfd.new_oid,
+    })
+  files.sort_by \(a, b : FileSummary) : std.Ordering -> a.path.cmp(b.path)
+  detect_renames(repo, mut store, mut files, true)?
+  let title = case head_branch_opt(repo)? of
+    .Some(branch) -> "Working tree (${branch})"
+    .None         -> "Working tree"
+  DiffSession { title, repo_root = repo.root.clone(), target, files }
+
+--- Fast tracked-only working-tree loader (staged + unstaged + conflicts, zero directory walk).
+pub def load_working_tree_tracked(cwd : str) -> DiffSession
+  needs Fs
+  fails SourceError =
+  try load_working_tree_tracked_inner(cwd, .WorkingTreeTracked)?
+  catch
+    SourceError.NotAGitRepo { path } -> fail SourceError.NotAGitRepo { path }
+    SourceError.BadRevision { rev } -> fail SourceError.BadRevision { rev }
+    SourceError.Io { message } -> fail SourceError.Io { message }
+    SourceError.Git { message } -> fail SourceError.Git { message }
+    grepo.Error.NotARepo -> fail SourceError.NotAGitRepo { path = cwd.clone() }
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail SourceError.Git { message = "${e}" }
+
+def load_untracked_inner(repo_root : str) -> Vec FileSummary
+  needs Fs
+  fails grepo.Error, IoError =
+  let repo = grepo.open(repo_root)?
+  if repo.bare then return []
+  let out : Vec FileSummary = []
+  for se in gstatus.status(repo, gstatus.Options.default())?
+    if se.worktree is gstatus.WorktreeState.Untracked and se.index is gstatus.IndexState.Unchanged then
+      out.push(FileSummary { path = se.path.clone(), status = .Untracked })
+  out.sort_by \(a, b : FileSummary) : std.Ordering -> a.path.cmp(b.path)
+  out
+
+--- Discovers `.gitignore`-filtered untracked files under `repo_root` for async background merge.
+pub def load_untracked_files(repo_root : str) -> Vec FileSummary
+  needs Fs
+  fails SourceError =
+  try load_untracked_inner(repo_root)?
+  catch
+    grepo.Error.NotARepo -> fail SourceError.NotAGitRepo { path = repo_root.clone() }
+    IoError { kind, path } -> fail io_err(IoError { kind, path })
+    e -> fail SourceError.Git { message = "${e}" }
+
 def load_working_tree_session(cwd : str) -> DiffSession
   needs Fs
   fails SourceError, grepo.Error, IoError =
@@ -484,8 +591,9 @@ def load_session_inner(cwd : str, target : DiffTarget) -> DiffSession
   needs Fs
   fails SourceError, grepo.Error, IoError =
   case target of
-    .FilePair { old_path, new_path }   -> load_file_pair_session(cwd, old_path, new_path)?
-    .WorkingTree | .WorkingTreeTracked -> load_working_tree_session(cwd)?
+    .FilePair { old_path, new_path } -> load_file_pair_session(cwd, old_path, new_path)?
+    .WorkingTree -> load_working_tree_session(cwd)?
+    .WorkingTreeTracked -> load_working_tree_tracked_inner(cwd, .WorkingTreeTracked)?
     .Staged ->
       let repo = grepo.open(cwd)?
       let store = gobj.Store.open(repo)?

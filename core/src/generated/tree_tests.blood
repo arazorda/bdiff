@@ -78,3 +78,16 @@ test "search_diff finds case-insensitive matches across unified and split rows" 
     assert pdiff_core.diff_view.row_matches(matches, 3) == [2]
     assert pdiff_core.diff_view.row_matches(matches, 4) == [3]
 }
+
+test "FileTree.build_filtered hides viewed files while preserving original file_idx" {
+    let files: Vec<pdiff_core.model.FileSummary> = [pdiff_core.model.FileSummary { path: "a/done.mbl", status: .Modified, viewed: true }, pdiff_core.model.FileSummary { path: "b/pending.mbl", status: .Added, viewed: false }, pdiff_core.model.FileSummary { path: "README.md", status: .Modified, viewed: true }, pdiff_core.model.FileSummary { path: "b/also_pending.mbl", status: .Modified, viewed: false }]
+    let filtered = pdiff_core.tree.FileTree.build_filtered(files, true)
+    assert filtered.visible_len() == 3
+    assert filtered.label[filtered.visible[0]] == "b" && filtered.is_dir[filtered.visible[0]]
+    assert filtered.label[filtered.visible[1]] == "also_pending.mbl"
+    assert filtered.file_idx[filtered.visible[1]] == .Some(3)
+    assert filtered.label[filtered.visible[2]] == "pending.mbl"
+    assert filtered.file_idx[filtered.visible[2]] == .Some(1)
+    let all_viewed: Vec<pdiff_core.model.FileSummary> = [pdiff_core.model.FileSummary { path: "x.mbl", status: .Modified, viewed: true }]
+    assert pdiff_core.tree.FileTree.build_filtered(all_viewed, true).visible_len() == 0
+}

@@ -10,6 +10,7 @@ import pdiff_core.model (
 )
 
 import std.bytes (Bytes, eq as bytes_eq, find_byte)
+import std.json (Bad, Cursor, Kind)
 import std.text (from_utf8_lossy)
 
 const MODE_KIND_MASK : u32 = 0xF000
@@ -247,3 +248,24 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
     session = DiffSession { title = title.clone(), repo_root = "", target, files = summaries },
     diffs,
   }
+
+def parse_pr_title_inner(json_text, fallback_ref : str) -> str
+  fails Bad =
+  let root = Cursor.new(json_text)
+  if root.kind()? != Kind.Object then return "PR ${fallback_ref}"
+  let title = (root.opt_str("title")? ?? "").trim().clone()
+  let head = (root.opt_str("headRefName")? ?? "").trim().clone()
+  let base = (root.opt_str("baseRefName")? ?? "").trim().clone()
+  let num_str = case root.opt_field("number")? of
+    .Some(nc) -> if nc.kind()? == Kind.Number then from_utf8_lossy(nc.raw()?).trim().clone() else ""
+    .None     -> ""
+  let prefix = if not num_str.is_empty() then "PR #${num_str}" else "PR ${fallback_ref}"
+  let branches = if not head.is_empty() and not base.is_empty() then " (${head} → ${base})" else ""
+  if not title.is_empty() then "${prefix}: ${title}${branches}"
+  else "${prefix}${branches}"
+
+--- Formats `gh pr view --json number,title,headRefName,baseRefName` output into a session title,
+--- falling back cleanly to `"PR ${fallback_ref}"` on invalid or partial JSON.
+pub def format_pr_title(json_text, fallback_ref : str) -> str =
+  try parse_pr_title_inner(json_text, fallback_ref)?
+  catch Bad { .. } -> "PR ${fallback_ref}"

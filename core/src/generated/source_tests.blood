@@ -313,3 +313,28 @@ test "load_session and load_file_diff support /dev/null FilePair for git difftoo
         assert both_null
     }
 }
+
+test "load_working_tree_tracked skips untracked files while load_untracked_files discovers them" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git/objects")?
+        std.sys.Fs.make_dir_all("/repo/.git/refs/heads")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.gitignore", "ignored.log\n")?
+        std.sys.write_text("/repo/new_file.mbl", "def x() = 1\n")?
+        std.sys.write_text("/repo/ignored.log", "noise\n")?
+        let tracked = pdiff_core.source.load_working_tree_tracked("/repo")?
+        assert tracked.target == pdiff_core.model.DiffTarget.WorkingTreeTracked
+        assert tracked.files.is_empty()
+        let untracked = pdiff_core.source.load_untracked_files("/repo")?
+        assert untracked.len() == 2
+        assert untracked[0].path == ".gitignore" && untracked[0].status == pdiff_core.model.FileStatus.Untracked
+        assert untracked[1].path == "new_file.mbl" && untracked[1].status == pdiff_core.model.FileStatus.Untracked
+    }
+}
+
+test "format_pr_title parses gh pr view JSON and falls back cleanly on invalid input" {
+    let json = "{\"number\":42,\"title\":\"Fast tracked status\",\"headRefName\":\"feat/fast\",\"baseRefName\":\"main\"}"
+    assert pdiff_core.patch.format_pr_title(json, "42") == "PR #42: Fast tracked status (feat/fast → main)"
+    assert pdiff_core.patch.format_pr_title("not json at all", "99") == "PR 99"
+    assert (pdiff_core.patch.format_pr_title("{}", "https://github.com/a/b/pull/7") == "PR https://github.com/a/b/pull/7")
+}

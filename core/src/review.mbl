@@ -89,11 +89,17 @@ pub def build_hunk_patch(summary : FileSummary, loaded : LoadedFileDiff, hunk_id
 
 def format_note_line(note : ReviewNote) -> str =
   case note.new_line of
-    .Some(nl) -> "L${nl}"
+    .Some(nl) ->
+      case note.end_line of
+        .Some(el) -> if el != nl then "L${nl}–L${el}" else "L${nl}"
+        .None     -> "L${nl}"
     .None ->
       case note.old_line of
-        .Some(ol) -> "L${ol} (old)"
-        .None     -> "Row ${note.row_idx + 1}"
+        .Some(ol) ->
+          case note.end_line of
+            .Some(el) -> if el != ol then "L${ol}–L${el} (old)" else "L${ol} (old)"
+            .None     -> "L${ol} (old)"
+        .None -> "Row ${note.row_idx + 1}"
 
 --- Formats `notes` grouped by `file_path` (preserving first-seen order) as Markdown.
 pub def format_notes_markdown(notes : Vec ReviewNote, session_title : str) -> str =

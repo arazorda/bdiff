@@ -78,10 +78,20 @@ pub fn build_hunk_patch(summary: pdiff_core.model.FileSummary, loaded: pdiff_cor
 
 priv fn format_note_line(note: pdiff_core.model.ReviewNote) -> str {
     match note.new_line {
-        .Some(nl) => "L${nl}",
+        .Some(nl) => {
+            match note.end_line {
+                .Some(el) => if el != nl { "L${nl}–L${el}" } else { "L${nl}" },
+                .None => "L${nl}",
+            }
+        }
         .None => {
             match note.old_line {
-                .Some(ol) => "L${ol} (old)",
+                .Some(ol) => {
+                    match note.end_line {
+                        .Some(el) => if el != ol { "L${ol}–L${el} (old)" } else { "L${ol} (old)" },
+                        .None => "L${ol} (old)",
+                    }
+                }
                 .None => "Row ${note.row_idx + 1}",
             }
         }

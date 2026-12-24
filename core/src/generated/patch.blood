@@ -256,3 +256,26 @@ pub fn parse_patch(title: str, raw: [u8]) -> pdiff_core.model.ParsedPatch {
     let target: pdiff_core.model.DiffTarget = if title == "stdin" { .PatchStdin } else { .PatchFile { path: title.clone() } }
     pdiff_core.model.ParsedPatch { session: pdiff_core.model.DiffSession { title: title.clone(), repo_root: "", target, files: summaries }, diffs }
 }
+
+priv fn parse_pr_title_inner(json_text: str, fallback_ref: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json_text)
+    if root.kind()? != std.json.Kind.Object { return "PR ${fallback_ref}" }
+    let title = (root.opt_str("title")? ?? "").trim().clone()
+    let head = (root.opt_str("headRefName")? ?? "").trim().clone()
+    let base = (root.opt_str("baseRefName")? ?? "").trim().clone()
+    let num_str = match root.opt_field("number")? {
+        .Some(nc) => if nc.kind()? == std.json.Kind.Number { std.text.from_utf8_lossy(nc.raw()?).trim().clone() } else { "" },
+        .None => "",
+    }
+    let prefix = if !num_str.is_empty() { "PR #${num_str}" } else { "PR ${fallback_ref}" }
+    let branches = if !head.is_empty() && !base.is_empty() { " (${head} → ${base})" } else { "" }
+    if !title.is_empty() { "${prefix}: ${title}${branches}" } else { "${prefix}${branches}" }
+}
+
+/// Formats `gh pr view --json number,title,headRefName,baseRefName` output into a session title,
+/// falling back cleanly to `"PR ${fallback_ref}"` on invalid or partial JSON.
+pub fn format_pr_title(json_text: str, fallback_ref: str) -> str {
+    try { parse_pr_title_inner(json_text, fallback_ref)? } catch {
+        std.json.Bad { .. } => "PR ${fallback_ref}",
+    }
+}

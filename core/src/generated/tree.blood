@@ -153,14 +153,15 @@ priv fn rebuild_visible(mut t: FileTree) {
     }
 }
 
-/// Builds a compacted SoA `FileTree` from `files`, sorting directories before files alphabetically
-/// and aggregating `+added`/`-deleted` counts up into ancestor directories.
-pub fn FileTree.build(files: Vec<pdiff_core.model.FileSummary>) -> FileTree {
+/// Builds a compacted SoA `FileTree` from `files`, optionally hiding viewed files while preserving
+/// each surviving node's original index in `files`.
+pub fn FileTree.build_filtered(files: Vec<pdiff_core.model.FileSummary>, only_unviewed: bool) -> FileTree {
     let tree = FileTree {}
     if files.is_empty() { return tree }
     let nodes: Vec<BuildNode> = [BuildNode { label: "", is_dir: true }]
     for fidx in 0u64..files.len() {
         let f = files[fidx]
+        if only_unviewed && f.viewed { continue }
         let (dirs, leaf) = split_path_parts(f.path)
         let cur: u64 = 0
         for seg in dirs {
@@ -178,6 +179,7 @@ pub fn FileTree.build(files: Vec<pdiff_core.model.FileSummary>) -> FileTree {
         nodes.push(BuildNode { label: leaf, is_dir: false, file_idx: .Some(fidx), status: f.status, added: f.added, deleted: f.deleted })
         nodes[cur].children.push(leaf_id)
     }
+    if nodes[0].children.is_empty() { return tree }
     sort_and_aggregate(mut nodes, 0)
     for cid in nodes[0].children.clone() {
         if nodes[cid].is_dir { compact_dirs(mut nodes, cid) }
@@ -191,6 +193,12 @@ pub fn FileTree.build(files: Vec<pdiff_core.model.FileSummary>) -> FileTree {
     }
     rebuild_visible(mut tree)
     tree
+}
+
+/// Builds a compacted SoA `FileTree` from `files`, sorting directories before files alphabetically
+/// and aggregating `+added`/`-deleted` counts up into ancestor directories.
+pub fn FileTree.build(files: Vec<pdiff_core.model.FileSummary>) -> FileTree {
+    FileTree.build_filtered(files, false)
 }
 
 /// Number of currently visible rows (respecting collapsed directories).
