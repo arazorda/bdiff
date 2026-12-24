@@ -2,9 +2,13 @@
 
 A fast, Pierre-inspired terminal & native GPU diff viewer written in [blood-ml](https://github.com/anomalyco/blood) with a strict `core` + `tui` + `gui` architecture so the terminal frontend (`pkg/tui`) and native GPU desktop window (`pkg/ui`) share 100% of `pdiff_core`.
 
+| `pdiff-gui` Dark (`pierre-dark`, split view) | `pdiff-gui` Light (`pierre-light`, split view) |
+|---|---|
+| ![pdiff-gui dark split view](docs/screenshots/pdiff-gui-dark.png) | ![pdiff-gui light split view](docs/screenshots/pdiff-gui-light.png) |
+
 ## Features
 
-- **Native GPU desktop window (`v0.0.8`, `pdiff-gui`)** — hardware-accelerated Metal/Vulkan/D3D12 window over Blood's `pkg/ui` + `pkg/ui.app`, reusing 100% of `pdiff_core` untouched (compacted file tree, unified & split diff views, syntax/intraline/search highlighting, clickable gap expanders, review notes, 3-way conflict resolution, and floating overlays)
+- **Native GPU desktop window (`v0.0.8`, `pdiff-gui`)** — hardware-accelerated Metal/Vulkan/D3D12 window over Blood's `pkg/ui` + `pkg/ui.app`, reusing 100% of `pdiff_core` untouched: native vertical + horizontal trackpad/wheel scrolling, `Cmd+=`/`Cmd+-`/`Cmd+0` font zoom, compacted file tree, unified & split diff views, syntax/intraline/search highlighting, clickable gap expanders, review notes, 3-way conflict resolution, and floating overlays
 - **Scale & monorepo hardening (`v0.0.7`)**:
   - **O(viewport) virtualized sidebar & diff rendering** — both the compacted file tree and diff viewport render strictly visible rows for instant navigation across 1,000-file / 10,000-line diffs
   - **Transparent `git` CLI fallback** — automatically falls back to `git diff` on unsupported repository extensions (`reftable`, `multi-pack-index`, split-index, sparse-checkout), or force it anytime with `--git-cli`
@@ -64,6 +68,24 @@ pdiff --minimal               # Use minimal diff algorithm
 pdiff --git-cli               # Force `git diff` CLI fallback
 pdiff --completions zsh       # Print shell completions (zsh | bash | fish)
 ```
+
+## Native GPU desktop window (`pdiff-gui`)
+
+`pdiff-gui` builds from the same workspace and shares 100% of `pdiff_core` with zero duplicated diff, Git, lexer, or state logic:
+
+```sh
+blood build --release pdiff_gui.main -o pdiff-gui
+
+# Same target & theme flags as the CLI
+pdiff-gui                             # Working tree
+pdiff-gui --split HEAD~1..HEAD        # Side-by-side split view
+pdiff-gui --theme pierre-light HEAD   # Daylight theme
+pdiff-gui changes.patch               # Multi-file patch file
+```
+
+- **Scrolling:** native vertical & horizontal trackpad/wheel scrolling in both unified and split views
+- **Font zoom:** `Cmd+=` / `Cmd+-` to zoom code font size, `Cmd+0` to reset
+- **Shortcuts:** `Cmd+P` / `f` file picker, `Cmd+K` / `Space` command palette, `Cmd+F` / `/` search, `Cmd+B` / `b` toggle sidebar, `s` split view, `w` wrap, `t` cycle theme, `v` viewed, `c` note, `q` / `Cmd+W` quit
 
 ## Release build & install
 
