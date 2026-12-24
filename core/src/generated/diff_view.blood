@@ -362,7 +362,7 @@ pub fn display_line_at(raw: [u8], offsets: Vec<u64>, idx: u64) -> str {
 /// Keep the same context on both sides as Blood's unified diff. Normalized
 /// comparisons still need the full input to align whitespace-only changes.
 priv fn compare_lines(a: [u8], b: [u8], opts: diff.Options, context: u64) -> (u64, diff.Comparison) {
-    if a.len + b.len < 4096 || opts.normalizes() {
+    if a.len + b.len < 4096 || opts.normalizes() || opts.ignore_blank {
         (0u64, diff.compare(a, b, opts, context))
     } else {
         let w = diff.window(a, b, diff.context_gap(context));
@@ -496,19 +496,50 @@ priv fn rebuild_with_gaps(mut loaded: bdiff_core.model.LoadedFileDiff, move next
     loaded.split_rows = split_rows
 }
 
-/// Computes line-level diff rows, intraline spans, split rows, hunk anchors, and expandable
-/// context gaps using configurable whitespace and algorithm `opts`.
-pub fn build_file_diff_with(path: str, old_bytes: [u8], new_bytes: [u8], context: u64, opts: bdiff_core.model.DiffOpts) -> bdiff_core.model.LoadedFileDiff {
-    if diff.is_binary(old_bytes) || diff.is_binary(new_bytes) { return bdiff_core.model.LoadedFileDiff.binary(path) }
-    let lib_opts = diff.Options { space: match opts.space {
+/// Shared comparison settings for interactive rows and scriptable output.
+pub fn comparison_options(opts: bdiff_core.model.DiffOpts) -> diff.Options {
+    diff.Options { space: match opts.space {
         bdiff_core.model.SpaceMode.Exact => diff.Space.Exact,
+        bdiff_core.model.SpaceMode.IgnoreTrailing => diff.Space.Trailing,
+        bdiff_core.model.SpaceMode.IgnoreChange => diff.Space.Change,
         bdiff_core.model.SpaceMode.IgnoreAll => diff.Space.All,
-    }, algorithm: match opts.algo {
+    }, ignore_case: opts.ignore_case, ignore_blank: opts.ignore_blank, algorithm: match opts.algo {
         bdiff_core.model.AlgoMode.Standard => diff.Algorithm.Standard,
         bdiff_core.model.AlgoMode.Minimal => diff.Algorithm.Minimal,
     } }
+}
+
+/// Blank-only changes outside visible hunks may hide unequal numbers of lines.
+priv fn visible_gaps(cmp: diff.Comparison, a: [u8], b: [u8], context: u64) -> Vec<bdiff_core.model.ContextGap> {
+    let gaps: Vec<bdiff_core.model.ContextGap> = []
+    let at: u64 = 0
+    let ai: u64 = 0
+    let bi: u64 = 0
+    while cmp.next(a, b, context, mut at) is .Some(h) {
+        if ai < h.a0 || bi < h.b0 {
+            gaps.push(bdiff_core.model.ContextGap { old_start: ai, old_end: h.a0, new_start: bi, new_end: h.b0 })
+        }
+        ai = h.a1
+        bi = h.b1
+    }
+    let an = offset_line_count(cmp.left)
+    let bn = offset_line_count(cmp.right)
+    if ai < an || bi < bn {
+        gaps.push(bdiff_core.model.ContextGap { old_start: ai, old_end: an, new_start: bi, new_end: bn })
+    }
+    gaps
+}
+
+/// Computes line-level diff rows, intraline word spans, split rows, hunk anchors, and expandable
+/// context gaps using configurable whitespace and algorithm `opts`.
+pub fn build_file_diff_with(path: str, old_bytes: [u8], new_bytes: [u8], context: u64, opts: bdiff_core.model.DiffOpts) -> bdiff_core.model.LoadedFileDiff {
+    if diff.is_binary(old_bytes) || diff.is_binary(new_bytes) {
+        if std.bytes.eq(old_bytes, new_bytes) { return bdiff_core.model.LoadedFileDiff.notice(path, "No text differences") }
+        return bdiff_core.model.LoadedFileDiff.binary(path)
+    }
+    let lib_opts = comparison_options(opts)
     let (base, cmp) = compare_lines(old_bytes, new_bytes, lib_opts, context)
-    let st = diff.stats(cmp.edits.view_of())
+    let st = if opts.ignore_blank { cmp.visible_stats(old_bytes, new_bytes) } else { diff.stats(cmp.edits.view_of()) }
     if st.added == 0 && st.deleted == 0 { return bdiff_core.model.LoadedFileDiff.notice(path, "No text differences") }
     let old_offsets = compute_line_offsets(old_bytes)
     let new_offsets = compute_line_offsets(new_bytes)
@@ -517,7 +548,7 @@ pub fn build_file_diff_with(path: str, old_bytes: [u8], new_bytes: [u8], context
     let max_line = if old_n > new_n { old_n } else { new_n }
     let tail = old_n - base - offset_line_count(cmp.left)
     let raw_edits = convert_edits(cmp.edits, base, tail, old_n, new_n)
-    let gaps = initial_gaps(raw_edits, context)
+    let gaps = if opts.ignore_blank { visible_gaps(cmp, old_bytes, new_bytes, context) } else { initial_gaps(raw_edits, context) }
     let (rows, hunks, split_rows) = materialize_from_gaps(old_bytes, new_bytes, old_offsets, new_offsets, raw_edits, gaps, opts.intraline_mode)
     bdiff_core.model.LoadedFileDiff { path: path.clone(), intraline_mode: opts.intraline_mode, is_binary: false, added: st.added, deleted: st.deleted, max_line, rows, split_rows, hunks, raw_old: to_owned_vec(old_bytes), raw_new: to_owned_vec(new_bytes), old_offsets, new_offsets, gaps, raw_edits }
 }
@@ -540,7 +571,7 @@ pub fn expand_gap(mut loaded: bdiff_core.model.LoadedFileDiff, gap_idx: u64, ste
     let is_bottom = g.old_end == offset_line_count(loaded.old_offsets) && g.new_end == offset_line_count(loaded.new_offsets)
     let next_gaps: Vec<bdiff_core.model.ContextGap> = []
     for i in 0u64..loaded.gaps.len() {
-        if i != gap_idx { next_gaps.push(loaded.gaps[i]) } else if hidden > step {
+        if i != gap_idx { next_gaps.push(loaded.gaps[i]) } else if hidden > step && g.old_end - g.old_start == g.new_end - g.new_start {
             let top_r = if is_top { 0u64 } else if is_bottom { step } else if step == 1 { 1u64 } else { step / 2 }
             let bot_r = step - top_r
             next_gaps.push(bdiff_core.model.ContextGap { old_start: g.old_start + top_r, old_end: g.old_end - bot_r, new_start: g.new_start + top_r, new_end: g.new_end - bot_r })

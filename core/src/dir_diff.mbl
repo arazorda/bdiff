@@ -133,18 +133,33 @@ def read_side(root, path : str, follow : bool) -> Bytes
   let st = Fs.lstat(actual)?
   contents(Entry { path = actual, kind = .Some(st.kind) })?
 
+def bytes_to_vec(b : Bytes) -> Vec u8 =
+  let out : Vec u8 = Vec.with_capacity @u8(b.len())
+  for byte in b.view_of()
+    out.push(byte)
+  out
+
+--- Reads both sides of a selected directory entry as raw blobs or returns a display notice.
+pub def load_dir_blobs(
+  old_dir, new_dir : str, follow : bool, file : FileSummary,
+) -> Result (Vec u8, Vec u8) LoadedFileDiff
+  needs Fs =
+  if not file.notice.is_empty() then
+    let notice = LoadedFileDiff.notice(file.path, file.notice)
+    notice.is_binary = file.is_binary
+    return .Err(move notice)
+  try
+    let x = if file.status is .Added then Bytes.new() else read_side(old_dir, file.path, follow)?
+    let y = if file.status is .Deleted then Bytes.new() else read_side(new_dir, file.path, follow)?
+    .Ok((bytes_to_vec(x), bytes_to_vec(y)))
+  catch
+    err -> .Err(LoadedFileDiff.notice(file.path, unreadable(err)))
+
 --- Rereads both sides of a selected entry, tolerating changes since the scan.
 pub def load_dir_diff(
   old_dir, new_dir : str, follow : bool, file : FileSummary, context : u64, opts : DiffOpts,
 ) -> LoadedFileDiff
   needs Fs =
-  if not file.notice.is_empty() then
-    let notice = LoadedFileDiff.notice(file.path, file.notice)
-    notice.is_binary = file.is_binary
-    return notice
-  try
-    let x = if file.status is .Added then Bytes.new() else read_side(old_dir, file.path, follow)?
-    let y = if file.status is .Deleted then Bytes.new() else read_side(new_dir, file.path, follow)?
-    build_file_diff_with(file.path, x.view_of(), y.view_of(), context, opts)
-  catch
-    err -> LoadedFileDiff.notice(file.path, unreadable(err))
+  case load_dir_blobs(old_dir, new_dir, follow, file) of
+    .Err(notice) -> move notice
+    .Ok((x, y))  -> build_file_diff_with(file.path, x.view_of(), y.view_of(), context, opts)

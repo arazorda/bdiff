@@ -95,6 +95,42 @@ pub fn resolve_conflict_file(session: bdiff_core.model.DiffSession, file_idx: u6
     if wrote { "Resolved conflict #${block_idx + 1}" } else { "Conflict unchanged" }
 }
 
+priv fn git_text(cwd: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { GitOpError } {
+    let cmd = std.sys.Command { program: "git", args, cwd: cwd.clone(), stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: 30_000_000_000u64 }
+    let result = try { std.sys.run_bytes(cmd, 0)? } catch {
+        std.sys.IoError { kind, path } => fail GitOpError.Failed { message: "git CLI failed (${path}): ${kind.message()}" },
+    }
+    if (result.status != std.sys.Exit.Code { code: 0 }) {
+        fail GitOpError.Failed { message: std.text.from_utf8_lossy(result.stderr).trim().clone() }
+    }
+    std.text.from_utf8_lossy(result.stdout)
+}
+
+/// Git diff omits untracked paths. Ask Git for the same ignore-filtered set
+/// even when the native repo reader is unavailable (e.g. reftable).
+pub fn git_untracked_session(cwd: str) -> bdiff_core.model.DiffSession needs { std.sys.Process } fails { GitOpError } {
+    let root = git_text(cwd, ["rev-parse", "--show-toplevel"])?
+    if root.ends_with("\n") { root = root[0..(root.len() - 1)].clone() }
+    let paths = git_text(root, ["ls-files", "--others", "--exclude-standard", "-z"])?
+    let files: Vec<bdiff_core.model.FileSummary> = []
+    for path in (paths.split("\u{0}")) {
+        if !path.is_empty() { files.push(bdiff_core.model.FileSummary { path: path.clone(), status: .Untracked }) }
+    }
+    bdiff_core.model.DiffSession { title: "Untracked files", repo_root: root, target: .WorkingTree, files }
+}
+
+priv fn git_diff_flags(mut args: Vec<str>, opts: bdiff_core.model.DiffOpts) {
+    args.push("--unified=${opts.context}")
+    match opts.space {
+        .Exact => (),
+        .IgnoreTrailing => args.push("--ignore-space-at-eol"),
+        .IgnoreChange => args.push("-b"),
+        .IgnoreAll => args.push("-w"),
+    }
+    if opts.ignore_blank { args.push("--ignore-blank-lines") }
+    if opts.algo == .Minimal { args.push("--minimal") }
+}
+
 /// Fallback diff loader invoking the system `git` CLI (for `--git-cli`, reftable, or unborn repos).
 pub fn fallback_git_diff(cwd: str, target: bdiff_core.model.DiffTarget, opts: bdiff_core.model.DiffOpts) -> bdiff_core.model.ParsedPatch needs { std.sys.Process } fails { GitOpError } {
     let (title, subcmd, extra): (str, str, Vec<str>) = match target {
@@ -129,8 +165,7 @@ pub fn fallback_git_diff(cwd: str, target: bdiff_core.model.DiffTarget, opts: bd
     }
     args.push("--no-color")
     args.push("-M")
-    if opts.space == .IgnoreAll { args.push("-w") }
-    if opts.algo == .Minimal { args.push("--minimal") }
+    git_diff_flags(mut args, opts)
     for e in extra {
         args.push(e.clone())
     }
@@ -148,8 +183,7 @@ pub fn fallback_git_diff(cwd: str, target: bdiff_core.model.DiffTarget, opts: bd
     let detail = std.text.from_utf8_lossy(out.stderr).trim()
     if subcmd == "diff" && (target is .WorkingTree | .WorkingTreeTracked) {
         let retry_args: Vec<str> = ["-C", cwd.clone(), "diff", "--no-color", "-M"]
-        if opts.space == .IgnoreAll { retry_args.push("-w") }
-        if opts.algo == .Minimal { retry_args.push("--minimal") }
+        git_diff_flags(mut retry_args, opts)
         let retry_cmd = std.sys.Command { program: "git", args: retry_args, cwd: cwd.clone(), stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: 30_000_000_000u64 }
         let out2 = {
             try { std.sys.run_bytes(retry_cmd, 0)? } catch {
@@ -229,8 +263,8 @@ pub fn open_initial_session(cwd: str, target: bdiff_core.model.DiffTarget, optio
             .Err(GitOpError.Failed { message }) => .Err(message),
         }
     }
-    let async_untracked = target is .WorkingTree
-    let load_res = if target is .WorkingTree | .WorkingTreeTracked {
+    let async_untracked = (target is .WorkingTree) && options.output_mode == .Interactive
+    let load_res = if async_untracked || (target is .WorkingTreeTracked) {
         try bdiff_core.source.load_working_tree_tracked(cwd)
     } else {
         try bdiff_core.source.load_session(cwd, target)
@@ -267,7 +301,7 @@ pub fn open_initial_session(cwd: str, target: bdiff_core.model.DiffTarget, optio
 
 /// Loads file `idx` into `app` (catching source errors cleanly into an inline notice row).
 pub fn load_file_into_app(mut app: bdiff_core.state.AppState, idx: u64) needs { std.sys.Fs } {
-    match (try bdiff_core.source.load_file_diff_with(app.session, idx, bdiff_core.source.DEFAULT_CONTEXT, app.diff_opts)) {
+    match (try bdiff_core.source.load_file_diff_with(app.session, idx, app.diff_opts.context, app.diff_opts)) {
         .Ok(loaded) => bdiff_core.state.apply_loaded_diff(mut app, idx, move loaded),
         .Err(err) => {
             let path = if idx < app.session.files.len() { app.session.files[idx].path.clone() } else { "" }

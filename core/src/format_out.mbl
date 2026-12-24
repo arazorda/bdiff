@@ -1,0 +1,283 @@
+--- Byte-preserving diff output. Callers own file loading, color policy and stdout.
+module bdiff_core.format_out
+
+import bdiff_core.diff_view (comparison_options, format_hunk_header)
+import bdiff_core.model (DiffOpts, DiffTarget, FileSummary, LoadedFileDiff, ParsedPatch)
+import diff (Comparison, EditOp, Ink, Presentation, Rows, Section, compare, end_ink, is_binary, push_title, start_ink)
+import git.diff (format_octal_mode)
+import std.bytes (Bytes, eq as bytes_eq)
+import std.text (fmt_quoted)
+
+pub data OutputFormat = Unified | Context | Ed | Rcs deriving Copy, Eq, Show
+
+pub data CliOutputMode
+  = Interactive
+  | Patch { format : OutputFormat }
+  | Stat
+  | NumStat
+  | Brief
+  deriving Copy, Eq, Show
+
+--- A session can flush its buffer after each file and keep just these totals.
+pub record Output
+  pub mode    : CliOutputMode
+  pub color   : bool = false
+  pub bytes   : Bytes = Bytes.new()
+  pub files   : u64 = 0
+  pub added   : u64 = 0
+  pub deleted : u64 = 0
+
+record Changes
+  added   : u64 = 0
+  deleted : u64 = 0
+  binary  : bool = false
+  body    : Bytes = Bytes.new()
+
+record Base
+  old : u64 = 0
+  new : u64 = 0
+  deriving Copy
+
+def line_start(lo, hi : u64) -> u64 = if lo == hi then lo else lo + 1
+
+def line_range(lo, hi : u64) -> str =
+  if hi == lo then "${lo}"
+  else if hi == lo + 1 then "${hi}"
+  else "${lo + 1},${hi}"
+
+def rows(mut out : Bytes, data : [u8], starts : Vec u64, lo, n : u64, prefix : str, ink : Ink, color : bool) =
+  let writer = Rows.new()
+  let _ = writer.push(mut out, data, starts.view_of(), lo, lo + n, prefix, ink, Presentation { color }, std.u64.MAX)
+
+def unified(mut out : Bytes, a, b : [u8], cmp : Comparison, h : Section, base : Base, color : bool) =
+  let start_a = base.old + line_start(h.a0, h.a1)
+  let start_b = base.new + line_start(h.b0, h.b1)
+  if color then start_ink(mut out, .Range)
+  out.push_str(format_hunk_header(start_a, h.a1 - h.a0, start_b, h.b1 - h.b0))
+  if color then end_ink(mut out, .Range)
+  out.push_byte('\n')
+  for k in 0u64..h.parts()
+    let e = h.part(cmp.edits.view_of(), k)
+    case e.op of
+      .Equal  -> rows(mut out, a, cmp.left, e.a_start, e.a_len, " ", .Plain, color)
+      .Delete -> rows(mut out, a, cmp.left, e.a_start, e.a_len, "-", .Removed, color)
+      .Insert -> rows(mut out, b, cmp.right, e.b_start, e.b_len, "+", .Added, color)
+
+--- POSIX omits the body on a side containing only context (pure add or delete).
+def context_side(mut out : Bytes, data : [u8], cmp : Comparison, h : Section, base : u64, old, color : bool) =
+  let lo = base + (if old then h.a0 else h.b0)
+  let hi = base + (if old then h.a1 else h.b1)
+  let range = line_range(lo, hi)
+  out.push_str(if old then "*** ${range} ****\n" else "--- ${range} ----\n")
+  let op = if old then EditOp.Delete else EditOp.Insert
+  let changed = false
+  for i in h.from..h.to
+    if cmp.edits[i].op == op then changed = true
+  if not changed then return
+  for k in 0u64..h.parts()
+    let e = h.part(cmp.edits.view_of(), k)
+    if e.op != .Equal and e.op != op then continue
+    let replace = (k > 0 and h.part(cmp.edits.view_of(), k - 1).op != .Equal)
+      or (k + 1 < h.parts() and h.part(cmp.edits.view_of(), k + 1).op != .Equal)
+    let prefix = if e.op == .Equal then "  " else if replace then "! " else if old then "- " else "+ "
+    let ink = if e.op == .Equal then Ink.Plain else if old then Ink.Removed else Ink.Added
+    if old then rows(mut out, data, cmp.left, e.a_start, e.a_len, prefix, ink, color)
+    else rows(mut out, data, cmp.right, e.b_start, e.b_len, prefix, ink, color)
+
+def ed(mut out : Bytes, b : [u8], cmp : Comparison, h : Section, base : u64) =
+  out.push_str(line_range(base + h.a0, base + h.a1))
+  if h.b0 == h.b1 then
+    out.push_str("d\n")
+    return
+  out.push_str(if h.a0 == h.a1 then "a\n" else "c\n")
+  for i in h.b0..h.b1
+    let line = b[cmp.right[i]..cmp.right[i + 1]]
+    -- A literal dot would terminate input. Insert two dots, fix the current
+    -- line, and resume appending if this change has more lines.
+    if bytes_eq(line, b".\n") or bytes_eq(line, b".") then
+      out.push_str("..\n.\ns/^\\.\\././\n")
+      if i + 1 == h.b1 then return
+      out.push_str("a\n")
+    else
+      out.push_bytes(line)
+      if line[line.len - 1] != '\n' then out.push_byte('\n')
+  out.push_str(".\n")
+
+def rcs(mut out : Bytes, b : [u8], cmp : Comparison, h : Section, base : u64) =
+  if h.a1 > h.a0 then out.push_str("d${base + h.a0 + 1} ${h.a1 - h.a0}\n")
+  if h.b1 > h.b0 then
+    out.push_str("a${base + h.a1} ${h.b1 - h.b0}\n")
+    out.push_bytes(b[cmp.right[h.b0]..cmp.right[h.b1]])
+
+def compare_part(mut changes : Changes, a, b : [u8], base : Base, opts : DiffOpts, mode : CliOutputMode, color : bool) =
+  let cmp = compare(a, b, comparison_options(opts), opts.context)
+  let st = cmp.visible_stats(a, b)
+  changes.added += st.added
+  changes.deleted += st.deleted
+  if st.added == 0 and st.deleted == 0 then return
+  if mode is .Patch { format } then
+    let context = if format is .Ed | .Rcs then 0u64 else opts.context
+    let at : u64 = 0
+    let reverse : Vec Section = []
+    while cmp.next(a, b, context, mut at) is .Some(h)
+      case format of
+        .Unified -> unified(mut changes.body, a, b, cmp, h, base, color)
+        .Context ->
+          changes.body.push_str("***************\n")
+          context_side(mut changes.body, a, cmp, h, base.old, true, color)
+          context_side(mut changes.body, b, cmp, h, base.new, false, color)
+        .Ed  -> reverse.push(h)
+        .Rcs -> rcs(mut changes.body, b, cmp, h, base.old)
+    let i = reverse.len()
+    while i > 0
+      i -= 1
+      ed(mut changes.body, b, cmp, reverse[i], base.old)
+
+def bar(mut out : Bytes, n : u64, byte : u8, ink : Ink, color : bool) =
+  if n == 0 then return
+  if color then start_ink(mut out, ink)
+  for _ in 0u64..n
+    out.push_byte(byte)
+  if color then end_ink(mut out, ink)
+
+def stat(mut out : Bytes, path : str, changes : Changes, color : bool) =
+  if changes.binary then
+    out.push_str(" ${path} | Bin\n")
+    return
+  let total = changes.added + changes.deleted
+  out.push_str(" ${path} | ${total}")
+  if total > 0 then
+    out.push_byte(' ')
+    let plus = changes.added
+    let minus = changes.deleted
+    if total > 50 then
+      plus = (plus * 50 + total / 2) / total
+      if plus == 0 and changes.added > 0 then plus = 1
+      if plus == 50 and changes.deleted > 0 then plus = 49
+      minus = 50 - plus
+    bar(mut out, plus, '+', .Added, color)
+    bar(mut out, minus, '-', .Removed, color)
+  out.push_byte('\n')
+
+def plural(n : u64) -> str = if n == 1 then "" else "s"
+
+pub def Output.finish(mut out : Output) =
+  if out.mode == .Stat and out.files > 0 then
+    out.bytes.push_str(" ${out.files} file${plural(out.files)} changed, ${out.added} insertion${plural(out.added)}(+), ${out.deleted} deletion${plural(out.deleted)}(-)\n")
+
+--- Keep filenames with tabs or newlines inside one machine-readable field.
+def safe_name(name : str) -> str =
+  if name.contains("\t") or name.contains("\n") or name.contains("\r") or name.contains("\u{1b}") then fmt_quoted(name)
+  else name.clone()
+
+def git_metadata(mut out : Bytes, f : FileSummary, mode_change : bool) =
+  let old = f.old_path ?? f.path
+  out.push_str("diff --git ${safe_name("a/${old}")} ${safe_name("b/${f.path}")}\n")
+  case f.status of
+    .Added | .Untracked ->
+      let mode = if f.new_mode == 0 then 0o100644u32 else f.new_mode
+      out.push_str("new file mode ${format_octal_mode(mode)}\n")
+    .Deleted ->
+      let mode = if f.old_mode == 0 then 0o100644u32 else f.old_mode
+      out.push_str("deleted file mode ${format_octal_mode(mode)}\n")
+    .Renamed -> out.push_str("rename from ${safe_name(old)}\nrename to ${safe_name(f.path)}\n")
+    .Copied  -> out.push_str("copy from ${safe_name(old)}\ncopy to ${safe_name(f.path)}\n")
+    _        -> ()
+  if mode_change then
+    out.push_str("old mode ${format_octal_mode(f.old_mode)}\nnew mode ${format_octal_mode(f.new_mode)}\n")
+
+def emit(mut out : Output, f : FileSummary, old, new : str, metadata : bool, opts : DiffOpts, changes : Changes) =
+  let mode_change = f.old_mode != 0 and f.new_mode != 0 and f.old_mode != f.new_mode
+  let structural = metadata and (f.status != .Modified or mode_change)
+  if not structural and not changes.binary and changes.added == 0 and changes.deleted == 0 then return
+  out.files += 1
+  out.added += changes.added
+  out.deleted += changes.deleted
+  let left = safe_name(opts.label_old ?? old)
+  let right = safe_name(opts.label_new ?? new)
+  case out.mode of
+    .Interactive -> ()
+    .Brief       -> out.bytes.push_str("Files ${left} and ${right} differ\n")
+    .NumStat ->
+      if changes.binary then out.bytes.push_str("-\t-\t${safe_name(f.path)}\n")
+      else out.bytes.push_str("${changes.added}\t${changes.deleted}\t${safe_name(f.path)}\n")
+    .Stat -> stat(mut out.bytes, safe_name(f.path), changes, out.color)
+    .Patch { format } ->
+      -- A mode-only change needs a boundary before the next file's ---/+++
+      -- pair, or patch readers attach its mode to that following file.
+      if metadata and format == .Unified then git_metadata(mut out.bytes, f, mode_change)
+      if changes.binary then
+        out.bytes.push_str("Binary files ${left} and ${right} differ\n")
+        return
+      if changes.body.is_empty() then return
+      if format == .Unified then
+        push_title(mut out.bytes, "--- ", left, out.color)
+        push_title(mut out.bytes, "+++ ", right, out.color)
+      else if format == .Context then
+        push_title(mut out.bytes, "*** ", left, out.color)
+        push_title(mut out.bytes, "--- ", right, out.color)
+      out.bytes.push_bytes(changes.body.view_of())
+
+def git_labels(f : FileSummary) -> (str, str) =
+  let old = f.old_path ?? f.path
+  let left = if f.status is .Added | .Untracked then "/dev/null" else "a/${old}"
+  let right = if f.status == .Deleted then "/dev/null" else "b/${f.path}"
+  (left, right)
+
+--- Append one native file without building display rows or intraline spans.
+pub def Output.append_file(mut out : Output, target : DiffTarget, f : FileSummary, a, b : [u8], opts : DiffOpts) =
+  let changes = Changes {}
+  if is_binary(a) or is_binary(b) then changes.binary = not bytes_eq(a, b)
+  else compare_part(mut changes, a, b, Base {}, opts, out.mode, out.color)
+  case target of
+    .FilePair { old_path, new_path } -> emit(mut out, f, old_path, new_path, false, opts, changes)
+    .DirPair { old_dir, new_dir, .. } ->
+      let left = if f.status == .Added then "/dev/null" else "${old_dir}/${f.path}"
+      let right = if f.status == .Deleted then "/dev/null" else "${new_dir}/${f.path}"
+      emit(mut out, f, left, right, false, opts, changes)
+    _ ->
+      let (left, right) = git_labels(f)
+      emit(mut out, f, left, right, true, opts, changes)
+
+--- Standalone file-pair API. Output bytes preserve non-UTF-8 text and CRLF.
+pub def format_file(old_label, new_label : str, a, b : [u8], opts : DiffOpts, mode : CliOutputMode, color : bool) -> Bytes =
+  let out = Output { mode, color }
+  let target = DiffTarget.FilePair { old_path = old_label.clone(), new_path = new_label.clone() }
+  let f = FileSummary { path = new_label.clone(), status = .Modified }
+  out.append_file(target, f, a, b, opts)
+  out.finish()
+  move out.bytes
+
+--- Recompare only the lines supplied by each patch hunk. Missing context
+--- cannot be inferred, and coordinates on each side may have different bases.
+def patch_changes(d : LoadedFileDiff, opts : DiffOpts, mode : CliOutputMode, color : bool) -> Changes =
+  let changes = Changes { binary = d.is_binary }
+  let count = d.hunks.len()
+  for i in 0u64..count
+    let idx = if mode == .Patch { format = .Ed } then count - 1 - i else i
+    let h = d.hunks[idx]
+    let end = if idx + 1 < count then d.hunks[idx + 1].row_idx else d.rows.len()
+    let a = Bytes.new()
+    let b = Bytes.new()
+    for j in (h.row_idx + 1)..end
+      let row = d.rows[j]
+      if row.old_line is .Some(_) then
+        a.push_str(row.text)
+        if not row.no_newline then a.push_byte('\n')
+      if row.new_line is .Some(_) then
+        b.push_str(row.text)
+        if not row.no_newline then b.push_byte('\n')
+    let base = Base {
+      old = if a.is_empty() or h.old_start == 0 then h.old_start else h.old_start - 1,
+      new = if b.is_empty() or h.new_start == 0 then h.new_start else h.new_start - 1,
+    }
+    compare_part(mut changes, a.view_of(), b.view_of(), base, opts, mode, color)
+  changes
+
+pub def Output.append_patch(mut out : Output, parsed : ParsedPatch, opts : DiffOpts) =
+  for i in 0u64..parsed.session.files.len()
+    let f = parsed.session.files[i]
+    let d = parsed.diffs[i]
+    let changes = patch_changes(d, opts, out.mode, out.color)
+    let (left, right) = d.labels ?? git_labels(f)
+    emit(mut out, f, left, right, parsed.git_headers, opts, changes)

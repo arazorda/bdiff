@@ -120,18 +120,34 @@ priv fn read_side(root: str, path: str, follow: bool) -> std.bytes.Bytes needs {
     contents(Entry { path: actual, kind: .Some(st.kind) })?
 }
 
-/// Rereads both sides of a selected entry, tolerating changes since the scan.
-pub fn load_dir_diff(old_dir: str, new_dir: str, follow: bool, file: bdiff_core.model.FileSummary, context: u64, opts: bdiff_core.model.DiffOpts) -> bdiff_core.model.LoadedFileDiff needs { std.sys.Fs } {
+priv fn bytes_to_vec(b: std.bytes.Bytes) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    for byte in b.view_of() {
+        out.push(byte)
+    }
+    out
+}
+
+/// Reads both sides of a selected directory entry as raw blobs or returns a display notice.
+pub fn load_dir_blobs(old_dir: str, new_dir: str, follow: bool, file: bdiff_core.model.FileSummary) -> Result<(Vec<u8>, Vec<u8>), bdiff_core.model.LoadedFileDiff> needs { std.sys.Fs } {
     if !file.notice.is_empty() {
         let notice = bdiff_core.model.LoadedFileDiff.notice(file.path, file.notice)
         notice.is_binary = file.is_binary
-        return notice
+        return .Err(move notice)
     }
     try {
         let x = if file.status is .Added { std.bytes.Bytes.new() } else { read_side(old_dir, file.path, follow)? }
-        let y = if file.status is .Deleted { std.bytes.Bytes.new() } else { read_side(new_dir, file.path, follow)? }
-        bdiff_core.diff_view.build_file_diff_with(file.path, x.view_of(), y.view_of(), context, opts)
+        let y = if file.status is .Deleted { std.bytes.Bytes.new() } else { read_side(new_dir, file.path, follow)? };
+        .Ok((bytes_to_vec(x), bytes_to_vec(y)))
     } catch {
-        err => bdiff_core.model.LoadedFileDiff.notice(file.path, unreadable(err)),
+        err => .Err(bdiff_core.model.LoadedFileDiff.notice(file.path, unreadable(err))),
+    }
+}
+
+/// Rereads both sides of a selected entry, tolerating changes since the scan.
+pub fn load_dir_diff(old_dir: str, new_dir: str, follow: bool, file: bdiff_core.model.FileSummary, context: u64, opts: bdiff_core.model.DiffOpts) -> bdiff_core.model.LoadedFileDiff needs { std.sys.Fs } {
+    match load_dir_blobs(old_dir, new_dir, follow, file) {
+        .Err(notice) => move notice,
+        .Ok((x, y)) => bdiff_core.diff_view.build_file_diff_with(file.path, x.view_of(), y.view_of(), context, opts),
     }
 }

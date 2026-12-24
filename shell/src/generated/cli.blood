@@ -10,6 +10,9 @@ pub struct CliOptions {
     pub follow_symlinks: bool = false
     pub git_cli: bool = false
     pub diff_opts: bdiff_core.model.DiffOpts = bdiff_core.model.DiffOpts {}
+    pub output_mode: bdiff_core.format_out.CliOutputMode = .Interactive
+    pub color: std.sys.ColorMode = .Auto
+    pub exit_code: bool = false
     pub theme_arg: str = ""
     pub show_line_numbers: bool = true
     pub tab_width: u64 = 4
@@ -207,7 +210,7 @@ pub fn configure_app(mut app: bdiff_core.state.AppState, opts: CliOptions) {
     app.font_size = opts.font_size
     app.config_path = opts.config_path.clone()
     app.theme_spec = opts.theme_arg.clone()
-    app.diff_opts = opts.diff_opts
+    app.diff_opts = opts.diff_opts.clone()
     bdiff_core.state.sync_intraline(mut app)
 }
 
@@ -216,6 +219,55 @@ pub fn save_preferences(mut app: bdiff_core.state.AppState) needs { std.sys.Fs }
         .Ok(_) => "Saved preferences to ${app.config_path}",
         .Err(msg) => msg,
     }
+}
+
+priv fn select_format(mut opts: CliOptions, format: bdiff_core.format_out.OutputFormat) {
+    if (opts.output_mode is .Interactive | .Patch { .. }) { opts.output_mode = .Patch { format } }
+}
+
+priv fn value_flag(a: str) -> Option<(str, Option<str>)> {
+    if a.starts_with("-U") && a.len() > 2 { return .Some(("-U", .Some(a[2..a.len()].clone()))) }
+    if a == "-U" { return .Some(("-U", .None)) }
+    for flag in ["--context", "--label", "--color", "--format"] {
+        if a == flag { return .Some((flag.clone(), .None)) }
+        if a.starts_with(flag) && a.len() > flag.len() && a.byte(flag.len()) == '=' {
+            return .Some((flag.clone(), .Some(a[(flag.len() + 1)..a.len()].clone())))
+        }
+    };
+    .None
+}
+
+priv fn set_value(mut opts: CliOptions, flag: str, val: str) -> Option<str> {
+    match flag {
+        "-U" | "--context" => {
+            let n = try { std.num.parse_u64(val)? } catch {
+                Malformed { .. } | std.Overflow { .. } => return .Some("${flag} requires a non-negative line count"),
+            }
+            opts.diff_opts.context = n
+        }
+        "--label" => {
+            if opts.diff_opts.label_old is .None { opts.diff_opts.label_old = .Some(val.clone()) } else if opts.diff_opts.label_new is .None { opts.diff_opts.label_new = .Some(val.clone()) } else { return .Some("--label may be specified at most twice") }
+        }
+        "--color" => {
+            match val {
+                "auto" => { opts.color = .Auto }
+                "always" => { opts.color = .Always }
+                "never" => { opts.color = .Never }
+                _ => return .Some("--color expects auto, always, or never"),
+            }
+        }
+        "--format" => {
+            match val {
+                "unified" => select_format(mut opts, .Unified),
+                "context" => select_format(mut opts, .Context),
+                "ed" => select_format(mut opts, .Ed),
+                "rcs" => select_format(mut opts, .Rcs),
+                _ => return .Some("--format expects unified, context, ed, or rcs"),
+            }
+        }
+        _ => return .Some("unknown option: ${flag}"),
+    };
+    .None
 }
 
 /// Parses command-line arguments (excluding `argv[0]`) into a `CliCmd`.
@@ -282,7 +334,56 @@ pub fn parse_args(args: Vec<str>, bin_name: str, move opts: CliOptions = CliOpti
                     opts.watch = true
                     continue
                 }
-                "-b" | "--ignore-space" => {
+                "--patch" | "--no-tui" | "--stdout" | "--exit-code" => {
+                    if a == "--exit-code" { opts.exit_code = true }
+                    if opts.output_mode == .Interactive { select_format(mut opts, .Unified) }
+                    continue
+                }
+                "-c" | "--context-format" => {
+                    select_format(mut opts, .Context)
+                    continue
+                }
+                "-e" | "--ed" => {
+                    select_format(mut opts, .Ed)
+                    continue
+                }
+                "-n" | "--rcs" => {
+                    select_format(mut opts, .Rcs)
+                    continue
+                }
+                "--stat" => {
+                    opts.output_mode = .Stat
+                    continue
+                }
+                "--numstat" => {
+                    opts.output_mode = .NumStat
+                    continue
+                }
+                "-q" | "--brief" => {
+                    opts.output_mode = .Brief
+                    continue
+                }
+                "--no-color" => {
+                    opts.color = .Never
+                    continue
+                }
+                "-B" | "--ignore-blank-lines" => {
+                    opts.diff_opts.ignore_blank = true
+                    continue
+                }
+                "-i" | "--ignore-case" => {
+                    opts.diff_opts.ignore_case = true
+                    continue
+                }
+                "-Z" | "--ignore-trailing-space" => {
+                    opts.diff_opts.space = .IgnoreTrailing
+                    continue
+                }
+                "--ignore-space-change" => {
+                    opts.diff_opts.space = .IgnoreChange
+                    continue
+                }
+                "-b" | "--ignore-space" | "--ignore-all-space" => {
                     opts.diff_opts.space = .IgnoreAll
                     continue
                 }
@@ -321,6 +422,18 @@ pub fn parse_args(args: Vec<str>, bin_name: str, move opts: CliOptions = CliOpti
                         if parse_display_value(mut opts, a[0..eq].clone(), a[(eq + 1)..a.len()].clone()) is .Some(msg) { return .BadArgs { message: msg.clone() } }
                         continue
                     }
+                    if value_flag(a) is .Some((flag, attached)) {
+                        let val = match attached {
+                            .Some(v) => v,
+                            .None => {
+                                if i >= args.len() { return .BadArgs { message: "${flag} requires a value" } }
+                                i += 1
+                                args[i - 1].clone()
+                            }
+                        }
+                        if set_value(mut opts, flag, val) is .Some(msg) { return .BadArgs { message: msg } }
+                        continue
+                    }
                     if a.starts_with("--completions=") {
                         let val = a[14..a.len()]
                         if val.is_empty() {
@@ -343,6 +456,9 @@ pub fn parse_args(args: Vec<str>, bin_name: str, move opts: CliOptions = CliOpti
             }
         }
         positionals.push(a.clone())
+    }
+    if bin_name == "bdiff-gui" && opts.output_mode != .Interactive {
+        return .BadArgs { message: "use bdiff for non-interactive output" }
     }
     if staged {
         if !positionals.is_empty() {
@@ -441,7 +557,12 @@ pub fn format_help(bin_name: str, is_gui: bool) -> str {
     out.push("    -L, --follow-symlinks   follow symbolic links in directory comparisons\n")
     out.push("    --no-follow-symlinks    compare link targets as text (default)\n")
     out.push("    -W, --watch             reload directory and Git diffs on file changes\n")
-    out.push("    -b, --ignore-space      ignore all whitespace changes\n")
+    out.push("    -U N, -UN, --context=N  unchanged lines around each change (default 3)\n")
+    out.push("    -Z, --ignore-trailing-space   ignore whitespace at line ends\n")
+    out.push("    --ignore-space-change   ignore changes in the amount of whitespace\n")
+    out.push("    -b, --ignore-space, --ignore-all-space   ignore all whitespace changes\n")
+    out.push("    -B, --ignore-blank-lines   skip blank-only changes\n")
+    out.push("    -i, --ignore-case       ignore ASCII case changes\n")
     out.push("    --config <path>         read and save preferences at this JSON path\n")
     out.push("    --intraline <mode>      word (default), char, or off\n")
     out.push("    --line-numbers          show line numbers (default)\n")
@@ -449,6 +570,20 @@ pub fn format_help(bin_name: str, is_gui: bool) -> str {
     out.push("    --tab-width <N>         spaces per tab (1–16, default 4)\n")
     out.push("    --font <family>         GUI monospace font family or path\n")
     out.push("    --font-size <pt>        GUI font size (8–32, default 13)\n")
+    if !is_gui {
+        out.push("    --label TEXT            override old label, repeat for new label\n")
+        out.push("    --patch, --no-tui, --stdout   write a unified patch to stdout\n")
+        out.push("    --format FORMAT         write unified, context, ed or rcs output\n")
+        out.push("    -c, --context-format    write a context diff\n")
+        out.push("    -e, --ed                write a reverse-order ed script\n")
+        out.push("    -n, --rcs               write RCS commands\n")
+        out.push("    --stat, --numstat       print a histogram or tab-separated counts\n")
+        out.push("    -q, --brief             report only which files differ\n")
+        out.push("    --color WHEN, --no-color   auto (default), always or never\n")
+        out.push("    --exit-code             enable stdout mode (defaults to --patch)\n")
+        out.push("    All stdout modes exit 0 for no changes, 1 for differences, 2 for errors.\n")
+        out.push("    Use - as the target to read a patch from stdin.\n")
+    }
     out.push("    --minimal               use minimal diff algorithm\n")
     out.push("    --git-cli               force git CLI diff backend (also automatic for reftable/unsupported repos)\n\n")
     out.push("  environment:\n")

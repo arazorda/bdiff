@@ -342,7 +342,7 @@ def run_cli(args : Vec str) -> u8
         .Ok(.Native { session, async_untracked }) ->
           let has_files = not session.files.is_empty()
           let app = AppState.new(move session, move theme)
-          app.diff_opts = options.diff_opts
+          app.diff_opts = options.diff_opts.clone()
           let st = GuiState { cwd, app, backend = .Native, pending_untracked = async_untracked }
           if has_files then load_file_into_app(mut st.app, 0)
           launch_window(move st, options)

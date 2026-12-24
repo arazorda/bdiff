@@ -10,7 +10,7 @@ import git.object as gobj
 import git.refs as grefs
 import git.rev as grev
 import git.status as gstatus
-import bdiff_core.dir_diff (compare_dirs, load_dir_diff)
+import bdiff_core.dir_diff (compare_dirs, load_dir_blobs)
 import bdiff_core.diff_view (build_file_diff_with)
 
 import bdiff_core.model (
@@ -436,14 +436,14 @@ def load_working_tree(cwd : str, include_untracked : bool, move target : DiffTar
           gdiff.DeltaKind.TypeChanged -> FileStatus.TypeChanged
           _ -> status_from_delta(sfd.kind)
         let new_oid = if ufd.kind is gdiff.DeltaKind.Deleted then Option.None @grepo.Oid else sfd.new_oid
-        files.push(FileSummary { path = ufd.path.clone(), status, old_mode = sfd.old_mode, new_mode = sfd.new_mode, old_oid = sfd.old_oid, new_oid })
+        files.push(FileSummary { path = ufd.path.clone(), status, old_mode = sfd.old_mode, new_mode = ufd.new_mode, old_oid = sfd.old_oid, new_oid })
       .None ->
         let old_oid : Option grepo.Oid = .None
         let old_mode : u32 = 0
         if ix.find(ufd.path) is .Some(idx) then
           old_oid = ix.entry_oid(idx)
           if ix.entry(idx) is .Some(ent) then old_mode = ent.mode
-        files.push(FileSummary { path = ufd.path.clone(), status = status_from_delta(ufd.kind), old_mode, old_oid })
+        files.push(FileSummary { path = ufd.path.clone(), status = status_from_delta(ufd.kind), old_mode, new_mode = ufd.new_mode, old_oid })
   for sfd in staged_deltas
     if seen.get_view(sfd.path) is .Some(_) then continue
     seen.insert(sfd.path.clone(), true)
@@ -561,11 +561,11 @@ def read_object_bytes(mut store : gobj.Store, oid_opt : Option grepo.Oid, mode :
         return buf.into_vec()
       store.read_blob(oid)?
 
-def read_disk_file(path : str) -> Result (Vec u8) str
+def read_disk_file(path : str, required : bool = false) -> Result (Vec u8) str
   needs Fs
   fails IoError =
   case stat_optional(path)? of
-    .None -> .Ok([])
+    .None -> if required then .Err("file not found: ${path}") else .Ok([])
     .Some(st) ->
       case st.kind of
         FileKind.Dir   -> .Err("Directory or submodule: ${path}")
@@ -577,7 +577,7 @@ def read_disk_file(path : str) -> Result (Vec u8) str
         FileKind.File ->
           let raw = try Fs.read_regular_bounded(path, MAX_FILE_BYTES)?
           catch
-            IoError { kind = IoKind.NotFound, .. } -> Bytes.new()
+            IoError { kind = IoKind.NotFound, .. } -> if required then return .Err("file not found: ${path}") else Bytes.new()
             e -> fail e
           .Ok(raw.into_vec())
 
@@ -605,62 +605,73 @@ def try_synthesize_index_conflict(repo : grepo.Repo, mut store : gobj.Store, pat
   let merged = synthesize_conflict_text(base_bytes.view_of(), ours_bytes.view_of(), theirs_bytes.view_of(), path)
   if has_conflict_markers(merged) then .Some(parse_conflict_file(path, merged)) else .None
 
-def load_file_diff_inner(session : DiffSession, summary : FileSummary, context : u64, opts : DiffOpts) -> LoadedFileDiff
+--- Share blob loading between display and streaming output. Only the viewer
+--- synthesizes conflict rows and treats a missing file-pair side as empty.
+pub data FileInput
+  = Blobs { old : Vec u8, new : Vec u8 }
+  | Display { loaded : LoadedFileDiff }
+
+def load_file_input_inner(session : DiffSession, summary : FileSummary, interactive : bool) -> FileInput
   needs Fs
   fails SourceError, grepo.Error, IoError =
   case session.target of
     .DirPair { old_dir, new_dir, follow_symlinks } ->
-      load_dir_diff(resolve_local_path(session.repo_root, old_dir), resolve_local_path(session.repo_root, new_dir), follow_symlinks, summary, context, opts)
+      case load_dir_blobs(resolve_local_path(session.repo_root, old_dir), resolve_local_path(session.repo_root, new_dir), follow_symlinks, summary) of
+        .Ok((old, new)) -> .Blobs { old, new }
+        .Err(loaded)    -> .Display { loaded }
     .FilePair { old_path, new_path } ->
       let old_bytes : Vec u8 =
         if is_null_device(old_path) then []
         else
-          case read_disk_file(resolve_local_path(session.repo_root, old_path))? of
-            .Err(msg)  -> return LoadedFileDiff.notice(summary.path, msg)
+          case read_disk_file(resolve_local_path(session.repo_root, old_path), not interactive)? of
+            .Err(msg)  -> fail SourceError.Io { message = msg }
             .Ok(bytes) -> bytes
       let new_bytes : Vec u8 =
         if is_null_device(new_path) then []
         else
-          case read_disk_file(resolve_local_path(session.repo_root, new_path))? of
-            .Err(msg)  -> return LoadedFileDiff.notice(summary.path, msg)
+          case read_disk_file(resolve_local_path(session.repo_root, new_path), not interactive)? of
+            .Err(msg)  -> fail SourceError.Io { message = msg }
             .Ok(bytes) -> bytes
-      build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
+      .Blobs { old = old_bytes, new = new_bytes }
     .WorkingTree | .WorkingTreeTracked ->
       if summary.path.len() > 0 and summary.path.byte(summary.path.len() - 1) == '/' then
-        return LoadedFileDiff.notice(summary.path, "Nested repository or directory: ${summary.path}")
+        return .Display { loaded = LoadedFileDiff.notice(summary.path, "Nested repository or directory: ${summary.path}") }
+      if summary.status == .Untracked then
+        let path = join_in(host_flavor(), session.repo_root, summary.path)
+        return case read_disk_file(path, true)? of
+          .Err(msg)  -> fail SourceError.Io { message = msg }
+          .Ok(bytes) -> .Blobs { old = [], new = bytes }
       let repo = grepo.open(session.repo_root)?
       let store = gobj.Store.open(repo)?
-      if summary.status == FileStatus.Conflicted and not repo.bare then
+      if interactive and summary.status == FileStatus.Conflicted and not repo.bare then
         case read_disk_file(join_in(host_flavor(), repo.root, summary.path))? of
-          .Err(msg) -> return LoadedFileDiff.notice(summary.path, msg)
+          .Err(msg) -> fail SourceError.Io { message = msg }
           .Ok(bytes) ->
-            if has_conflict_markers(bytes.view_of()) then return parse_conflict_file(summary.path, bytes.view_of())
-            if try_synthesize_index_conflict(repo, mut store, summary.path)? is .Some(synth) then return synth
+            if has_conflict_markers(bytes.view_of()) then return .Display { loaded = parse_conflict_file(summary.path, bytes.view_of()) }
+            if try_synthesize_index_conflict(repo, mut store, summary.path)? is .Some(synth) then return .Display { loaded = synth }
       let old_bytes = read_object_bytes(mut store, summary.old_oid, summary.old_mode)?
       let new_bytes : Vec u8 =
         if summary.status is .Deleted then []
         else if repo.bare then read_object_bytes(mut store, summary.new_oid, summary.new_mode)?
         else
           case read_disk_file(join_in(host_flavor(), repo.root, summary.path))? of
-            .Err(msg)  -> return LoadedFileDiff.notice(summary.path, msg)
+            .Err(msg)  -> fail SourceError.Io { message = msg }
             .Ok(bytes) -> bytes
-      build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
+      .Blobs { old = old_bytes, new = new_bytes }
     .Staged | .Commit { .. } | .Range { .. } | .MergeBase { .. } ->
       let repo = grepo.open(session.repo_root)?
       let store = gobj.Store.open(repo)?
       let old_bytes = read_object_bytes(mut store, summary.old_oid, summary.old_mode)?
       let new_bytes = read_object_bytes(mut store, summary.new_oid, summary.new_mode)?
-      build_file_diff_with(summary.path, old_bytes.view_of(), new_bytes.view_of(), context, opts)
-    .PatchFile { .. } | .PatchStdin | .PullRequest { .. } -> LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed")
+      .Blobs { old = old_bytes, new = new_bytes }
+    .PatchFile { .. } | .PatchStdin | .PullRequest { .. } -> .Display { loaded = LoadedFileDiff.notice(summary.path, "Patch input is pre-diffed") }
 
---- Lazily fetches old/new bytes for `session.files[file_idx]` and builds its `LoadedFileDiff`
---- with configurable whitespace and algorithm `opts`.
-pub def load_file_diff_with(session : DiffSession, file_idx, context : u64, opts : DiffOpts) -> LoadedFileDiff
+pub def load_file_input(session : DiffSession, file_idx : u64, interactive : bool) -> FileInput
   needs Fs
   fails SourceError =
   if file_idx >= session.files.len() then
     fail SourceError.Io { message = "file index ${file_idx} out of range (files: ${session.files.len()})" }
-  try load_file_diff_inner(session, session.files[file_idx], context, opts)?
+  try load_file_input_inner(session, session.files[file_idx], interactive)?
   catch
     SourceError.NotAGitRepo { path } -> fail SourceError.NotAGitRepo { path }
     SourceError.BadRevision { rev } -> fail SourceError.BadRevision { rev }
@@ -669,6 +680,15 @@ pub def load_file_diff_with(session : DiffSession, file_idx, context : u64, opts
     grepo.Error.NotARepo -> fail SourceError.NotAGitRepo { path = session.repo_root.clone() }
     IoError { kind, path } -> fail io_err(IoError { kind, path })
     e -> fail SourceError.Git { message = "${e}" }
+
+--- Lazily fetch the requested file and materialize interactive display rows.
+pub def load_file_diff_with(session : DiffSession, file_idx, context : u64, opts : DiffOpts) -> LoadedFileDiff
+  needs Fs
+  fails SourceError =
+  case load_file_input(session, file_idx, true)? of
+    .Display { loaded } -> loaded
+    .Blobs { old, new } ->
+      build_file_diff_with(session.files[file_idx].path, old.view_of(), new.view_of(), context, opts)
 
 --- Resolves the absolute on-disk path of `session.files[file_idx]` for writable working-tree targets.
 pub def worktree_file_path(session : DiffSession, file_idx : u64) -> Option str =

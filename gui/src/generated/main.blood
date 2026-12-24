@@ -345,7 +345,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
                 .Ok(.Native { session, async_untracked }) => {
                     let has_files = !session.files.is_empty()
                     let app = bdiff_core.state.AppState.new(move session, move theme)
-                    app.diff_opts = options.diff_opts
+                    app.diff_opts = options.diff_opts.clone()
                     let st = GuiState { cwd, app, backend: .Native, pending_untracked: async_untracked }
                     if has_files { bdiff_shell.ops.load_file_into_app(mut st.app, 0) }
                     launch_window(move st, options)

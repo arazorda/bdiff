@@ -49,6 +49,25 @@ priv const ZSH_COMPLETION: str = """
       '--font[GUI font family or path]:font:' \\
       '--font-size[GUI font size]:points:' \\
       '--config[preferences file]:config:_files' \\
+      '-U+[lines of context]:lines:' \\
+      '--context=[lines of context]:lines:' \\
+      {-Z,--ignore-trailing-space}'[ignore trailing whitespace]' \\
+      '--ignore-space-change[ignore changes in whitespace amount]' \\
+      '--ignore-all-space[ignore all whitespace]' \\
+      {-B,--ignore-blank-lines}'[ignore blank-only changes]' \\
+      {-i,--ignore-case}'[ignore case]' \\
+      '*--label=[set old then new label]:label:' \\
+      {--patch,--no-tui,--stdout}'[print a patch]' \\
+      '--format=[patch format]:format:(unified context ed rcs)' \\
+      {-c,--context-format}'[print context diff]' \\
+      {-e,--ed}'[print ed script]' \\
+      {-n,--rcs}'[print RCS commands]' \\
+      '--stat[print histogram and totals]' \\
+      '--numstat[print tab-separated counts]' \\
+      {-q,--brief}'[report changed files]' \\
+      '--color=[ANSI color policy]:color:(auto always never)' \\
+      '--no-color[disable color]' \\
+      '--exit-code[exit 1 on differences]' \\
       '--minimal[use minimal diff algorithm]' \\
       '--git-cli[force git CLI diff backend]' \\
       '(-T --theme)'{-T,--theme}'[color theme name or VS Code JSON/JSONC path]:theme:->theme' \\
@@ -85,7 +104,7 @@ priv const BASH_COMPLETION: str = """
       prev="$${COMP_WORDS[COMP_CWORD-1]}"
     fi
 
-    opts="--staged --cached --tracked -uno --split -s --unified -u --wrap -w --watch -W --follow-symlinks -L --no-follow-symlinks --ignore-space -b --minimal --intraline --line-numbers --no-line-numbers --tab-width --font --font-size --config --theme -T --list-themes --git-cli --completions --help -h --version -V pr"
+    opts="--staged --cached --tracked -uno --split -s --unified -u --wrap -w --watch -W --follow-symlinks -L --no-follow-symlinks --ignore-space -b -U --context -Z --ignore-trailing-space --ignore-space-change --ignore-all-space -B --ignore-blank-lines -i --ignore-case --label --patch --no-tui --stdout --format -c --context-format -e --ed -n --rcs --stat --numstat -q --brief --color --no-color --exit-code --minimal --intraline --line-numbers --no-line-numbers --tab-width --font --font-size --config --theme -T --list-themes --git-cli --completions --help -h --version -V pr"
     if [[ "$${COMP_WORDS[1]}" == apply || "$${COMP_WORDS[1]}" == patch ]]; then
       opts="--check --preview --in-place -i --output -o --help"
     fi
@@ -97,6 +116,14 @@ priv const BASH_COMPLETION: str = """
         COMPREPLY=( $$(compgen -W "word char off" -- "$$cur") )
         return 0
         ;;
+      --format)
+        COMPREPLY=( $$(compgen -W "unified context ed rcs" -- "$$cur") )
+        return 0
+        ;;
+      --color)
+        COMPREPLY=( $$(compgen -W "auto always never" -- "$$cur") )
+        return 0
+        ;;
       -T|--theme)
         COMPREPLY=( $$(compgen -W "$$themes" -- "$$cur") $$(compgen -f -- "$$cur") )
         return 0
@@ -106,6 +133,11 @@ priv const BASH_COMPLETION: str = """
         return 0
         ;;
     esac
+
+    if [[ "$$cur" == --format=* || "$$cur" == --color=* ]]; then
+      COMPREPLY=( $$(compgen -W "--format=unified --format=context --format=ed --format=rcs --color=auto --color=always --color=never" -- "$$cur") )
+      return 0
+    fi
 
     if [[ "$$cur" == --theme=* ]]; then
       local val="$${cur#--theme=}"
@@ -170,6 +202,24 @@ priv const FISH_COMPLETION: str = """
   complete -c bdiff -l font -r -d 'GUI font family or path'
   complete -c bdiff -l font-size -x -d 'GUI font size in points'
   complete -c bdiff -l config -r -d 'Preferences file'
+  complete -c bdiff -s U -l context -x -d 'Lines of context'
+  complete -c bdiff -s Z -l ignore-trailing-space -d 'Ignore trailing whitespace'
+  complete -c bdiff -l ignore-space-change -d 'Ignore changes in whitespace amount'
+  complete -c bdiff -l ignore-all-space -d 'Ignore all whitespace'
+  complete -c bdiff -s B -l ignore-blank-lines -d 'Ignore blank-only changes'
+  complete -c bdiff -s i -l ignore-case -d 'Ignore case'
+  complete -c bdiff -l label -x -d 'Set old then new label'
+  complete -c bdiff -l patch -l no-tui -l stdout -d 'Print a patch'
+  complete -c bdiff -l format -x -a 'unified context ed rcs' -d 'Patch format'
+  complete -c bdiff -s c -l context-format -d 'Print context diff'
+  complete -c bdiff -s e -l ed -d 'Print ed script'
+  complete -c bdiff -s n -l rcs -d 'Print RCS commands'
+  complete -c bdiff -l stat -d 'Print histogram and totals'
+  complete -c bdiff -l numstat -d 'Print tab-separated counts'
+  complete -c bdiff -s q -l brief -d 'Report changed files'
+  complete -c bdiff -l color -x -a 'auto always never' -d 'ANSI color policy'
+  complete -c bdiff -l no-color -d 'Disable color'
+  complete -c bdiff -l exit-code -d 'Exit 1 on differences'
   complete -c bdiff -l minimal -d 'Use minimal diff algorithm'
   complete -c bdiff -l git-cli -d 'Force git CLI diff backend'
   complete -c bdiff -s T -l theme -r -a 'pierre-dark pierre-light github-dark catppuccin-mocha auto' -d 'Color theme or VS Code JSON/JSONC path'
