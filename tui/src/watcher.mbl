@@ -1,7 +1,7 @@
 --- Background filesystem watcher feeding live reload wakes into `tui.run`.
-module pdiff_tui.watcher
+module bdiff_tui.watcher
 
-import pdiff_tui.draw (UiMsg)
+import bdiff_tui.draw (UiMsg)
 import std.os (Libc)
 import std.sync (Atomic, Channel, Ordering)
 import std.sys (Clock, Fs, IoError)

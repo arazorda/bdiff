@@ -1,10 +1,10 @@
 --- Renderer-agnostic syntax highlighting, curated themes, and VS Code JSONC theme loader.
-module pdiff_core.highlight
+module bdiff_core.highlight
 
 import color (Rgba, from_rgba_u32, parse_hex, to_rgba_u32)
-import pdiff_core.diff_view (display_line_at)
-import pdiff_core.lex (LexState, detect_lang_with_shebang, lang_name as lex_lang_name, lex_line as lex_lang_line)
-import pdiff_core.model (FileStatus, IntralineSpan, LoadedFileDiff, SpanStyle, StyledSpan, rgba_a)
+import bdiff_core.diff_view (display_line_at)
+import bdiff_core.lex (LexState, detect_lang_with_shebang, lang_name as lex_lang_name, lex_line as lex_lang_line)
+import bdiff_core.model (FileStatus, IntralineSpan, LoadedFileDiff, SpanStyle, StyledSpan, rgba_a)
 import std.json (Bad, Cursor, Kind)
 import std.text (ascii_lower, eq_ignore_ascii_case)
 import syntax (Span, Tone)
@@ -520,7 +520,7 @@ def merge_range(
         cur = seg_end
         if seg_end >= is_hi then j += 1
 
---- Highlights every row in `loaded` in place using the 30-language stateful `pdiff_core.lex`
+--- Highlights every row in `loaded` in place using the 30-language stateful `bdiff_core.lex`
 --- engine with separate old/new states, sets `loaded.lang_name`, and layers intraline `word_bg`.
 pub def highlight_file_diff(mut loaded : LoadedFileDiff, theme : Theme) =
   let lang = detect_lang_with_shebang(loaded.path, first_code_line(loaded))

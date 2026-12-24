@@ -1,10 +1,10 @@
---- Native GPU desktop diff viewer layout over `pkg/ui` reusing 100% of `pdiff_core`.
-module pdiff_gui.draw
+--- Native GPU desktop diff viewer layout over `pkg/ui` reusing 100% of `bdiff_core`.
+module bdiff_gui.draw
 
-import pdiff_core.diff_view (EXPAND_STEP, row_matches_range)
-import pdiff_core.highlight (Theme, status_color)
+import bdiff_core.diff_view (EXPAND_STEP, row_matches_range)
+import bdiff_core.highlight (Theme, status_color)
 
-import pdiff_core.model (
+import bdiff_core.model (
   ConflictChoice,
   DiffRow,
   DiffRowKind,
@@ -15,7 +15,7 @@ import pdiff_core.model (
   VERSION,
 )
 
-import pdiff_core.state (
+import bdiff_core.state (
   AppState,
   active_diff,
   active_hunk_header,
@@ -31,7 +31,7 @@ import pdiff_core.state (
   visual_range,
 )
 
-import pdiff_core.view_helpers (
+import bdiff_core.view_helpers (
   col_skip_byte,
   expand_tabs_slice,
   expand_tabs_with_spans,
@@ -42,7 +42,7 @@ import pdiff_core.view_helpers (
   wrap_line_segments,
 )
 
-import pdiff_gui.keys (UiMsg, register_keys, rgba_to_ui)
+import bdiff_gui.keys (UiMsg, register_keys, rgba_to_ui)
 
 import ui (
   Box,
@@ -101,7 +101,7 @@ def hover_tint(base : Color, light : bool) -> Color =
 def press_tint(base : Color, light : bool) -> Color =
   Color.over_srgb(base, if light then Color.srgb(0, 0, 0, 1.0) else Color.srgb(255, 255, 255, 1.0), 0.16)
 
---- Draws the complete native GPU `pdiff` window from `AppState`, `ViewPrefs`, and active chord prefix.
+--- Draws the complete native GPU `bdiff` window from `AppState`, `ViewPrefs`, and active chord prefix.
 pub def draw(s : AppState, prefs : ViewPrefs, chord : u8, mut v : View UiMsg) =
   register_keys(s, chord, mut v)
   let vp = v.vp()
@@ -214,7 +214,7 @@ def draw_toolbar(s : AppState, vp_w : f32, mut v : View UiMsg) =
   let hunk_st = v.style(Style { color = .Some(c(th.hunk_fg)), font = Font.sized(11.5, FACE_MONO) })
   let viewed_st = v.style(Style { color = .Some(c(th.viewed_fg)), font = Font.sized(11.5, FACE_SEMIBOLD) })
   v.row("toolbar", Box { w = .Fill, h = .fixed(TOOLBAR_H), gap = 8.0, align = .Center, style = bar_st }) \(mut v) ->
-    v.text("brand", "pdiff", brand_pill)
+    v.text("brand", "bdiff", brand_pill)
     v.text("ver", "v${VERSION}", ver_st)
     case selected_summary(s) of
       .Some(sm) ->
@@ -955,7 +955,7 @@ def draw_help_body(s : AppState, mut v : View UiMsg) =
     ("⌘+ / ⌘- / ⌘0", "Zoom font in / out / reset", "/ / t / r / ? / q", "Search / theme / reload / help / quit"),
   ]
   v.row("hdr", Box { w = .Fill, h = .Hug, align = .Center }) \(mut v) ->
-    v.text("t", "pdiff-gui v${VERSION} · Keybindings", title_st)
+    v.text("t", "bdiff-gui v${VERSION} · Keybindings", title_st)
     v.space()
     draw_pill_btn(mut v, "close", "Esc", false, th, .Act { action = .CloseOverlay })
   let i : u64 = 0

@@ -1,10 +1,10 @@
---- Scale and stress tests for `pdiff_core` (1,000-file trees, 10,000-line diffs, minified lines).
-module pdiff_core.perf_tests
+--- Scale and stress tests for `bdiff_core` (1,000-file trees, 10,000-line diffs, minified lines).
+module bdiff_core.perf_tests
 
-import pdiff_core.diff_view (EXPAND_STEP, build_file_diff, compute_intraline, expand_gap, search_diff)
-import pdiff_core.highlight (Theme, highlight_file_diff)
-import pdiff_core.model (FileStatus, FileSummary, SplitRow)
-import pdiff_core.tree (FileTree, fuzzy_filter_files)
+import bdiff_core.diff_view (EXPAND_STEP, build_file_diff, compute_intraline, expand_gap, search_diff)
+import bdiff_core.highlight (Theme, highlight_file_diff)
+import bdiff_core.model (FileStatus, FileSummary, SplitRow)
+import bdiff_core.tree (FileTree, fuzzy_filter_files)
 import std.bytes (Bytes)
 
 test "scale: 1,000-file deeply nested FileTree builds, compacts, toggles, reveals, and filters cleanly" =

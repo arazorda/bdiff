@@ -1,12 +1,12 @@
---- CLI entrypoint and `pkg/tui` event loop host for `pdiff`.
-module pdiff_tui
+--- CLI entrypoint and `pkg/tui` event loop host for `bdiff`.
+module bdiff_tui
 
-import pdiff_core.highlight (Theme)
-import pdiff_core.model (ParsedPatch)
-import pdiff_core.patch (parse_patch)
-import pdiff_core.source (load_untracked_files)
+import bdiff_core.highlight (Theme)
+import bdiff_core.model (ParsedPatch)
+import bdiff_core.patch (parse_patch)
+import bdiff_core.source (load_untracked_files)
 
-import pdiff_core.state (
+import bdiff_core.state (
   AppState,
   Effect,
   has_active_diff,
@@ -16,7 +16,7 @@ import pdiff_core.state (
   update,
 )
 
-import pdiff_shell.cli (
+import bdiff_shell.cli (
   CliOptions,
   ReloadBackend,
   format_help,
@@ -26,7 +26,7 @@ import pdiff_shell.cli (
   version_string,
 )
 
-import pdiff_shell.ops (
+import bdiff_shell.ops (
   GitOpError,
   PatchApplyRequest,
   apply_patch,
@@ -36,10 +36,10 @@ import pdiff_shell.ops (
   resolve_conflict_file,
 )
 
-import pdiff_tui.completions (generate as generate_completions)
-import pdiff_tui.draw (UiMsg, VListState, draw_with_vlist, sanitize_single_line)
-import pdiff_tui.keys (KeyBuffer, KeyCtx, map_event)
-import pdiff_tui.watcher (run_watcher_loop)
+import bdiff_tui.completions (generate as generate_completions)
+import bdiff_tui.draw (UiMsg, VListState, draw_with_vlist, sanitize_single_line)
+import bdiff_tui.keys (KeyBuffer, KeyCtx, map_event)
+import bdiff_tui.watcher (run_watcher_loop)
 import std.bytes (Bytes)
 import std.os (Errno, ExitCleanup, Libc)
 import std.sync (Atomic, Channel, Ordering)
@@ -66,7 +66,7 @@ def write_stdout(text : str) -> u8
     0
   catch
     IoError { kind, path } ->
-      Stdio.eprintln("pdiff: ${path}: ${kind.message()}")
+      Stdio.eprintln("bdiff: ${path}: ${kind.message()}")
       1
 
 --- Emits an OSC 52 clipboard sequence (with tmux/screen passthrough when applicable).
@@ -160,7 +160,7 @@ def launch_tui(mut sh : ShellState, options : CliOptions, enable_watch, async_un
   sh.app.wrap_lines = options.wrap_lines
   sh.app.watching = enable_watch
   sh.app.diff_opts = options.diff_opts
-  let title = "pdiff — ${sanitize_single_line(sh.app.session.title)}"
+  let title = "bdiff — ${sanitize_single_line(sh.app.session.title)}"
   let caps = caps_from_env()
   sh.mux = caps.mux
   let cfg = RunConfig { title, alt_screen = true, mouse = true }
@@ -280,36 +280,36 @@ def run_stdin_patch(explicit : bool, options : CliOptions, move theme : Theme, a
   needs Fs, Env, Stdio, Process, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
   let raw = read_all_stdin()
   if raw.is_empty() then
-    if explicit or Stdio.is_tty(1) then Stdio.eprintln("pdiff: no differences.")
-    else Stdio.eprintln("pdiff: requires an interactive terminal (TTY) to launch the TUI.")
+    if explicit or Stdio.is_tty(1) then Stdio.eprintln("bdiff: no differences.")
+    else Stdio.eprintln("bdiff: requires an interactive terminal (TTY) to launch the TUI.")
     return 0
   let parsed = parse_patch("stdin", raw.view_of())
   let count = parsed.session.files.len()
   if not Stdio.is_tty(1) or (not Stdio.is_tty(0) and not try_reopen_stdin_tty()) then
-    Stdio.eprintln("pdiff: parsed ${count} file(s) from stdin, but an interactive terminal (TTY) is required for the TUI.")
+    Stdio.eprintln("bdiff: parsed ${count} file(s) from stdin, but an interactive terminal (TTY) is required for the TUI.")
     return 0
   launch_patch(move parsed, options, move theme, auto_theme, cwd, "", .StaticPatch)
 
 def run_cli(args : Vec str) -> u8
   needs Fs, Env, Stdio, Process, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
-  case parse_args(args, "pdiff") of
-    .Help       -> write_stdout(format_help("pdiff", false))
-    .Version    -> write_stdout("${version_string("pdiff")}\n")
+  case parse_args(args, "bdiff") of
+    .Help       -> write_stdout(format_help("bdiff", false))
+    .Version    -> write_stdout("${version_string("bdiff")}\n")
     .ListThemes -> write_stdout(format_themes_list())
     .Completions { shell } ->
       case generate_completions(shell) of
         .Some(script) -> write_stdout(script)
         .None ->
-          Stdio.eprintln("pdiff: unsupported shell '${shell}' for --completions (expected: zsh, bash, or fish)")
+          Stdio.eprintln("bdiff: unsupported shell '${shell}' for --completions (expected: zsh, bash, or fish)")
           2
     .BadArgs { message } ->
-      Stdio.eprintln("pdiff: ${message}")
+      Stdio.eprintln("bdiff: ${message}")
       2
     .Run { target, options } ->
       let (resolved_theme, auto_theme) = case resolve_theme_spec(options.theme_arg) of
         .Ok(pair) -> move pair
         .Err(msg) ->
-          Stdio.eprintln("pdiff: ${msg}")
+          Stdio.eprintln("bdiff: ${msg}")
           return 2
       let cwd = Fs.resolve(".") ?? "."
       if target is .PatchStdin then
@@ -317,11 +317,11 @@ def run_cli(args : Vec str) -> u8
       if target is .WorkingTree and not Stdio.is_tty(0) then
         return run_stdin_patch(false, options, move resolved_theme, auto_theme, cwd)
       if not Stdio.is_tty(0) or not Stdio.is_tty(1) then
-        Stdio.eprintln("pdiff: requires an interactive terminal (TTY) to launch the TUI.")
+        Stdio.eprintln("bdiff: requires an interactive terminal (TTY) to launch the TUI.")
         return 0
       case open_initial_session(cwd, target, options) of
         .Err(msg) ->
-          Stdio.eprintln("pdiff: ${msg}")
+          Stdio.eprintln("bdiff: ${msg}")
           1
         .Ok(.Preloaded { parsed, backend, status_msg }) ->
           launch_patch(move parsed, options, move resolved_theme, auto_theme, cwd, status_msg, backend)

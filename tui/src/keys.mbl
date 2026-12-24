@@ -1,7 +1,7 @@
---- Keyboard, mouse, and resize event mapping with modal priority and 2-key chord support for `pdiff_tui`.
-module pdiff_tui.keys
+--- Keyboard, mouse, and resize event mapping with modal priority and 2-key chord support for `bdiff_tui`.
+module bdiff_tui.keys
 
-import pdiff_core.state (Action, FocusPane, Overlay)
+import bdiff_core.state (Action, FocusPane, Overlay)
 
 import terminal (
   Event,
@@ -52,7 +52,7 @@ pub record KeyCtx
   pub has_visual : bool = false
   deriving Copy, Eq, Show
 
---- Maps one `terminal.Event` with modal overlay priority into an optional `pdiff_core.state.Action`.
+--- Maps one `terminal.Event` with modal overlay priority into an optional `bdiff_core.state.Action`.
 pub def map_event(
   mut buf : KeyBuffer,
   ev : Event,

@@ -3,10 +3,10 @@
 target/
 
 # Compiled binaries & native/debug artifacts
-/pdiff
-/pdiff.exe
-/pdiff-gui
-/pdiff-gui.exe
+/bdiff
+/bdiff.exe
+/bdiff-gui
+/bdiff-gui.exe
 *.exe
 *.dll
 *.dylib

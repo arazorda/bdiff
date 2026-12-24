@@ -1,22 +1,22 @@
 --- High-signal unit tests for syntax highlighting and the pure application state machine.
-module pdiff_core.state_tests
+module bdiff_core.state_tests
 
-import pdiff_core.diff_view (build_file_diff, row_matches_range)
-import pdiff_core.highlight (Theme, highlight_file_diff, merge_intraline_spans)
+import bdiff_core.diff_view (build_file_diff, row_matches_range)
+import bdiff_core.highlight (Theme, highlight_file_diff, merge_intraline_spans)
 
-import pdiff_core.model (
+import bdiff_core.model (
   AlgoMode, DiffOpts, DiffRow, DiffSession, FileSummary, HunkAnchor, IntralineSpan, LoadedFileDiff,
   PickerKind, SpaceMode, SplitRow, ViewMode,
 )
 
-import pdiff_core.state (
+import bdiff_core.state (
   AppState, Overlay, active_diff, active_hunk_header, apply_loaded_diff, apply_session,
   current_hunk_index, effective_view_mode, has_active_diff, has_note_at_row, max_scroll,
   merge_untracked_files, note_at_row, notes_count_for_file, selected_summary, set_theme,
   sidebar_visible_rows, sticky_hunk_needed, total_rows, update, viewed_count, visual_range,
 )
 
-import pdiff_core.view_helpers (
+import bdiff_core.view_helpers (
   col_skip_byte, expand_tabs_with_spans, overlay_search_spans, wrap_line_segments,
 )
 

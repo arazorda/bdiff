@@ -1,9 +1,9 @@
 --- Headless `tui.TestApp` tests for layout hygiene, compacted file tree, modals, search, split/wrap, review workflow, virtualization, and sanitization.
-module pdiff_tui.tui_tests
+module bdiff_tui.tui_tests
 
-import pdiff_core.diff_view (build_file_diff)
+import bdiff_core.diff_view (build_file_diff)
 
-import pdiff_core.model (
+import bdiff_core.model (
   AlgoMode,
   ConflictChoice,
   DiffOpts,
@@ -17,12 +17,12 @@ import pdiff_core.model (
   ViewMode,
 )
 
-import pdiff_core.patch (parse_patch)
-import pdiff_core.review (parse_conflict_file)
-import pdiff_core.state (AppState, Effect, Overlay, apply_loaded_diff, update)
-import pdiff_core.view_helpers (col_skip_byte)
+import bdiff_core.patch (parse_patch)
+import bdiff_core.review (parse_conflict_file)
+import bdiff_core.state (AppState, Effect, Overlay, apply_loaded_diff, update)
+import bdiff_core.view_helpers (col_skip_byte)
 
-import pdiff_shell.cli (
+import bdiff_shell.cli (
   CliOptions,
   format_themes_list,
   is_light_colorfgbg,
@@ -30,9 +30,9 @@ import pdiff_shell.cli (
   resolve_theme_spec,
 )
 
-import pdiff_tui.completions (generate as generate_completions)
+import bdiff_tui.completions (generate as generate_completions)
 
-import pdiff_tui.draw (
+import bdiff_tui.draw (
   UiMsg,
   VListState,
   draw_with_vlist,
@@ -41,7 +41,7 @@ import pdiff_tui.draw (
   wrapped_line_count,
 )
 
-import pdiff_tui.keys (ChordPrefix, KeyBuffer, KeyCtx, map_event)
+import bdiff_tui.keys (ChordPrefix, KeyBuffer, KeyCtx, map_event)
 import std.sys (MemFs, write_text)
 
 import terminal (
@@ -83,7 +83,7 @@ def sample_diff(path : str) -> LoadedFileDiff =
       DiffRow.context(3, 4, ""),
       DiffRow.hunk_header("@@ -20,3 +22,4 @@ def main"),
       DiffRow.context(20, 22, "def main() ="),
-      DiffRow.added(23, "  let out = greet(\"pdiff\")"),
+      DiffRow.added(23, "  let out = greet(\"bdiff\")"),
       DiffRow.context(21, 24, "  ()"),
     ],
     hunks = [
@@ -156,7 +156,7 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" =
   assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
   assert audit_focus(app.rt).is_empty()
   let screen = app.text()
-  assert screen.contains("pdiff v${VERSION}")
+  assert screen.contains("bdiff v${VERSION}")
   assert screen.contains("src/greet.mbl")
   assert screen.contains("+3")
   assert screen.contains("-1")
@@ -409,33 +409,33 @@ test "terminal hazard escapes are sanitized across unified, split, scrolled, wra
   assert sanitize_code_line("\t\u{1b}[31mhi\u{1b}[0m") == "    hi"
 
 test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cli, theme, patch/pipe, and merge-base targets" =
-  assert parse_args(["--tracked"], "pdiff") == .Run { target = .WorkingTreeTracked, options = CliOptions {} }
-  assert parse_args(["-uno"], "pdiff") == .Run { target = .WorkingTreeTracked, options = CliOptions {} }
-  assert parse_args(["pr", "42"], "pdiff") == .Run { target = .PullRequest { reference = "42" }, options = CliOptions {} }
-  assert parse_args(["pr"], "pdiff") is .BadArgs { .. }
-  assert parse_args(["--completions", "zsh"], "pdiff") == .Completions { shell = "zsh" }
-  assert parse_args(["--completions=bash"], "pdiff") == .Completions { shell = "bash" }
-  assert parse_args(["--completions", "fish"], "pdiff") == .Completions { shell = "fish" }
-  assert parse_args(["--completions"], "pdiff") is .BadArgs { .. }
-  assert parse_args(["--completions="], "pdiff") is .BadArgs { .. }
-  assert parse_args(["--git-cli", "HEAD~1..HEAD"], "pdiff")
+  assert parse_args(["--tracked"], "bdiff") == .Run { target = .WorkingTreeTracked, options = CliOptions {} }
+  assert parse_args(["-uno"], "bdiff") == .Run { target = .WorkingTreeTracked, options = CliOptions {} }
+  assert parse_args(["pr", "42"], "bdiff") == .Run { target = .PullRequest { reference = "42" }, options = CliOptions {} }
+  assert parse_args(["pr"], "bdiff") is .BadArgs { .. }
+  assert parse_args(["--completions", "zsh"], "bdiff") == .Completions { shell = "zsh" }
+  assert parse_args(["--completions=bash"], "bdiff") == .Completions { shell = "bash" }
+  assert parse_args(["--completions", "fish"], "bdiff") == .Completions { shell = "fish" }
+  assert parse_args(["--completions"], "bdiff") is .BadArgs { .. }
+  assert parse_args(["--completions="], "bdiff") is .BadArgs { .. }
+  assert parse_args(["--git-cli", "HEAD~1..HEAD"], "bdiff")
     == .Run { target = .Range { from = "HEAD~1", to = "HEAD" }, options = CliOptions { git_cli = true } }
   case generate_completions("zsh") of
     .Some(s) ->
-      assert s.contains("#compdef pdiff")
+      assert s.contains("#compdef bdiff")
       assert s.contains("--git-cli")
       assert s.contains("--completions")
       assert s.contains("catppuccin-mocha")
     .None -> assert false
   case generate_completions("bash") of
     .Some(s) ->
-      assert s.contains("complete -F _pdiff_completions pdiff")
+      assert s.contains("complete -F _bdiff_completions bdiff")
       assert s.contains("--git-cli")
       assert s.contains("pierre-dark")
     .None -> assert false
   case generate_completions("fish") of
     .Some(s) ->
-      assert s.contains("complete -c pdiff")
+      assert s.contains("complete -c bdiff")
       assert s.contains("-l git-cli")
       assert s.contains("-l completions")
     .None -> assert false
@@ -446,27 +446,27 @@ test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cl
     watch = true,
     diff_opts = DiffOpts { space = SpaceMode.IgnoreAll, algo = AlgoMode.Minimal },
   }
-  assert parse_args([], "pdiff") == .Run { target = .WorkingTree, options = def_opts.clone() }
-  assert parse_args(["--help"], "pdiff") == .Help
-  assert parse_args(["-V"], "pdiff") == .Version
-  assert parse_args(["--list-themes"], "pdiff") == .ListThemes
-  assert parse_args(["--theme", "pierre-light"], "pdiff") == .Run { target = .WorkingTree, options = CliOptions { theme_arg = "pierre-light" } }
-  assert parse_args(["-T", "github-dark", "--split"], "pdiff") == .Run { target = .WorkingTree, options = CliOptions { view_mode = .Split, theme_arg = "github-dark" } }
-  assert parse_args(["--theme=/tmp/custom.json", "HEAD"], "pdiff") == .Run { target = .Commit { rev = "HEAD" }, options = CliOptions { theme_arg = "/tmp/custom.json" } }
-  assert parse_args(["--theme"], "pdiff") is .BadArgs
-  assert parse_args(["--theme="], "pdiff") is .BadArgs
-  assert parse_args(["--staged"], "pdiff") == .Run { target = .Staged, options = def_opts.clone() }
-  assert parse_args(["--cached"], "pdiff") == .Run { target = .Staged, options = def_opts.clone() }
-  assert parse_args(["-s", "-w", "HEAD~3..HEAD"], "pdiff") == .Run { target = .Range { from = "HEAD~3", to = "HEAD" }, options = split_wrap }
-  assert parse_args(["main...feature"], "pdiff") == .Run { target = .MergeBase { from = "main", to = "feature" }, options = def_opts.clone() }
-  assert parse_args(["-"], "pdiff") == .Run { target = .PatchStdin, options = def_opts.clone() }
-  assert parse_args(["-W", "-b", "--minimal", "a.diff"], "pdiff") == .Run { target = .PatchFile { path = "a.diff" }, options = watch_ws_min }
-  assert parse_args(["old.mbl", "new.mbl", "--split"], "pdiff") == .Run {
+  assert parse_args([], "bdiff") == .Run { target = .WorkingTree, options = def_opts.clone() }
+  assert parse_args(["--help"], "bdiff") == .Help
+  assert parse_args(["-V"], "bdiff") == .Version
+  assert parse_args(["--list-themes"], "bdiff") == .ListThemes
+  assert parse_args(["--theme", "pierre-light"], "bdiff") == .Run { target = .WorkingTree, options = CliOptions { theme_arg = "pierre-light" } }
+  assert parse_args(["-T", "github-dark", "--split"], "bdiff") == .Run { target = .WorkingTree, options = CliOptions { view_mode = .Split, theme_arg = "github-dark" } }
+  assert parse_args(["--theme=/tmp/custom.json", "HEAD"], "bdiff") == .Run { target = .Commit { rev = "HEAD" }, options = CliOptions { theme_arg = "/tmp/custom.json" } }
+  assert parse_args(["--theme"], "bdiff") is .BadArgs
+  assert parse_args(["--theme="], "bdiff") is .BadArgs
+  assert parse_args(["--staged"], "bdiff") == .Run { target = .Staged, options = def_opts.clone() }
+  assert parse_args(["--cached"], "bdiff") == .Run { target = .Staged, options = def_opts.clone() }
+  assert parse_args(["-s", "-w", "HEAD~3..HEAD"], "bdiff") == .Run { target = .Range { from = "HEAD~3", to = "HEAD" }, options = split_wrap }
+  assert parse_args(["main...feature"], "bdiff") == .Run { target = .MergeBase { from = "main", to = "feature" }, options = def_opts.clone() }
+  assert parse_args(["-"], "bdiff") == .Run { target = .PatchStdin, options = def_opts.clone() }
+  assert parse_args(["-W", "-b", "--minimal", "a.diff"], "bdiff") == .Run { target = .PatchFile { path = "a.diff" }, options = watch_ws_min }
+  assert parse_args(["old.mbl", "new.mbl", "--split"], "bdiff") == .Run {
     target = .FilePair { old_path = "old.mbl", new_path = "new.mbl" },
     options = CliOptions { view_mode = .Split },
   }
-  assert parse_args(["--bogus"], "pdiff") is .BadArgs
-  case parse_args(["--staged", "foo"], "pdiff") of
+  assert parse_args(["--bogus"], "bdiff") is .BadArgs
+  case parse_args(["--staged", "foo"], "bdiff") of
     .BadArgs { message } -> assert message.contains("unexpected argument after --staged: foo")
     _ -> assert false
   let list_text = format_themes_list()
@@ -768,7 +768,7 @@ test "v0.0.9 visual selection V+y copy, ranged note, help modal, resizable sideb
   let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
   assert lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
   assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
-  assert app.contains("pdiff v${VERSION} · Keybindings")
+  assert app.contains("bdiff v${VERSION} · Keybindings")
   assert app.contains("[unviewed]")
   let _ = send_key(mut s, mut kb, 63, 0)
   assert s.overlay == Overlay.None

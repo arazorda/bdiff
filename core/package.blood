@@ -1,5 +1,5 @@
 Package {
-    name: "pdiff_core"
+    name: "bdiff_core"
     caps: [.Env, .Fs]
     deps: [
         Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }

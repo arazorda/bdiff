@@ -1,9 +1,9 @@
---- Tests for `pdiff_core.tree` (SoA file tree + compaction + fuzzy filters) and in-diff search.
-module pdiff_core.tree_tests
+--- Tests for `bdiff_core.tree` (SoA file tree + compaction + fuzzy filters) and in-diff search.
+module bdiff_core.tree_tests
 
-import pdiff_core.diff_view (build_file_diff, row_matches_range, search_diff)
-import pdiff_core.model (FileSummary)
-import pdiff_core.tree (FileTree, fuzzy_filter_files)
+import bdiff_core.diff_view (build_file_diff, row_matches_range, search_diff)
+import bdiff_core.model (FileSummary)
+import bdiff_core.tree (FileTree, fuzzy_filter_files)
 
 test "FileTree sorts directories before files alphabetically and aggregates ancestor stats" =
   let files : Vec FileSummary = [

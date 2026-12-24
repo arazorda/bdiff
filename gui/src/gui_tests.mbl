@@ -1,12 +1,12 @@
---- Headless `ui.Scene` + `ui.FakeShell` tests for `pdiff_gui` (zero GPU/window required).
-module pdiff_gui.gui_tests
+--- Headless `ui.Scene` + `ui.FakeShell` tests for `bdiff_gui` (zero GPU/window required).
+module bdiff_gui.gui_tests
 
-import pdiff_core.diff_view (build_file_diff)
-import pdiff_core.highlight (Theme)
-import pdiff_core.model (DiffRow, DiffSession, FileSummary, LoadedFileDiff, ViewMode)
-import pdiff_core.state (AppState, Effect, Overlay, apply_loaded_diff, effective_view_mode, set_theme, sticky_hunk_needed, update)
+import bdiff_core.diff_view (build_file_diff)
+import bdiff_core.highlight (Theme)
+import bdiff_core.model (DiffRow, DiffSession, FileSummary, LoadedFileDiff, ViewMode)
+import bdiff_core.state (AppState, Effect, Overlay, apply_loaded_diff, effective_view_mode, set_theme, sticky_hunk_needed, update)
 
-import pdiff_gui (
+import bdiff_gui (
   GuiState,
   apply_wheel_diff,
   apply_wheel_sidebar,
@@ -17,9 +17,9 @@ import pdiff_gui (
   sync_viewport,
 )
 
-import pdiff_gui.draw (FONT_DEFAULT, FONT_MAX, FONT_MIN, ViewPrefs, draw)
-import pdiff_gui.keys (UiMsg)
-import pdiff_shell.cli (CliOptions, parse_args)
+import bdiff_gui.draw (FONT_DEFAULT, FONT_MAX, FONT_MIN, ViewPrefs, draw)
+import bdiff_gui.keys (UiMsg)
+import bdiff_shell.cli (CliOptions, parse_args)
 import std.sys (Fs, MemFs, SystemProcess, write_text)
 import ui (FakeShell, OutlineText, Scene, View)
 
@@ -60,9 +60,9 @@ def multi_file_state() -> GuiState =
   st
 
 test "gui renders dark and light themes and clicking sidebar file switches selection" =
-  assert parse_args(["--split", "--staged"], "pdiff-gui") == .Run { target = .Staged, options = CliOptions { view_mode = .Split } }
-  assert parse_args(["--tracked", "-W"], "pdiff-gui") == .Run { target = .WorkingTreeTracked, options = CliOptions { watch = true } }
-  assert parse_args(["pr", "42"], "pdiff-gui") == .Run { target = .PullRequest { reference = "42" }, options = CliOptions {} }
+  assert parse_args(["--split", "--staged"], "bdiff-gui") == .Run { target = .Staged, options = CliOptions { view_mode = .Split } }
+  assert parse_args(["--tracked", "-W"], "bdiff-gui") == .Run { target = .WorkingTreeTracked, options = CliOptions { watch = true } }
+  assert parse_args(["pr", "42"], "bdiff-gui") == .Run { target = .PullRequest { reference = "42" }, options = CliOptions {} }
   provide MemFs, SystemProcess
     let st = multi_file_state()
     assert not sticky_hunk_needed(st.app)
@@ -159,7 +159,7 @@ test "gui wheel scrolling, sidebar wheel, font zoom bounds, and 10k split+wrap s
     files.push(FileSummary { path = "dir/file_${fi}.mbl", status = .Modified, added = 1, deleted = 0 })
     fi += 1
   let rows : Vec DiffRow = Vec.with_capacity @DiffRow(10000)
-  let split_rows : Vec pdiff_core.model.SplitRow = Vec.with_capacity @pdiff_core.model.SplitRow(10000)
+  let split_rows : Vec bdiff_core.model.SplitRow = Vec.with_capacity @bdiff_core.model.SplitRow(10000)
   let i : u64 = 0
   while i < 10000
     rows.push(DiffRow.context(i + 1, i + 1, "    let item_${i} = compute_long_wrapped_expression(alpha, beta, gamma, delta, epsilon, zeta, eta)"))

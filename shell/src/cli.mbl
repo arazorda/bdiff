@@ -1,8 +1,8 @@
---- Shared CLI argument parsing, help formatting, and theme resolution for `pdiff` and `pdiff-gui`.
-module pdiff_shell.cli
+--- Shared CLI argument parsing, help formatting, and theme resolution for `bdiff` and `bdiff-gui`.
+module bdiff_shell.cli
 
-import pdiff_core.highlight (Theme, ThemeError, builtin_theme, builtin_theme_names, parse_vscode_theme)
-import pdiff_core.model (DiffOpts, DiffTarget, VERSION, ViewMode)
+import bdiff_core.highlight (Theme, ThemeError, builtin_theme, builtin_theme_names, parse_vscode_theme)
+import bdiff_core.model (DiffOpts, DiffTarget, VERSION, ViewMode)
 import std.num (parse_u64)
 import std.sys (Env, Fs, IoError)
 import std.text (ascii_lower_str, eq_ignore_ascii_case)
@@ -150,7 +150,7 @@ def parse_single_target(arg : str, move options : CliOptions) -> CliCmd =
     return .Run { target = .PatchFile { path = arg.clone() }, options }
   .Run { target = .Commit { rev = arg.clone() }, options }
 
---- Formats `--help` usage text for either `pdiff` (TUI) or `pdiff-gui` (native GPU window).
+--- Formats `--help` usage text for either `bdiff` (TUI) or `bdiff-gui` (native GPU window).
 pub def format_help(bin_name : str, is_gui : bool) -> str =
   let subtitle = if is_gui then "native GPU diff viewer" else "terminal diff viewer"
   let out = std.text.with_capacity(2048)
@@ -185,7 +185,7 @@ pub def format_help(bin_name : str, is_gui : bool) -> str =
   out.push("    --minimal               use minimal diff algorithm\n")
   out.push("    --git-cli               force git CLI diff backend (also automatic for reftable/unsupported repos)\n\n")
   out.push("  environment:\n")
-  out.push("    PDIFF_THEME             default theme name or VS Code JSON/JSONC path when --theme is unset\n")
+  out.push("    BDIFF_THEME             default theme name or VS Code JSON/JSONC path when --theme is unset\n")
   if not is_gui then
     out.push("\n  keys:\n")
     out.push("    ?                       floating keybinding help cheat sheet\n")
@@ -227,7 +227,7 @@ pub def format_themes_list() -> str =
       _ -> "built-in"
     out.push("  ${name}  (${desc})\n")
   out.push("  auto  (follow terminal light/dark background)\n\n")
-  out.push("Or pass any VS Code / TextMate JSON/JSONC theme path via --theme <path.json> or PDIFF_THEME.\n")
+  out.push("Or pass any VS Code / TextMate JSON/JSONC theme path via --theme <path.json> or BDIFF_THEME.\n")
   out
 
 --- Detects whether `COLORFGBG` (e.g. `"0;15"` or `"0;7"`) indicates a light terminal background.
@@ -257,10 +257,10 @@ def theme_fallback_name(path : str) -> str =
   else if base.is_empty() then "custom"
   else base.clone()
 
---- Resolves `--theme` / `PDIFF_THEME` / `auto` into `(Theme, is_auto)`.
+--- Resolves `--theme` / `BDIFF_THEME` / `auto` into `(Theme, is_auto)`.
 pub def resolve_theme_spec(cli_theme : str) -> Result (Theme, bool) str
   needs Fs, Env =
-  let env_theme = Env.var("PDIFF_THEME") ?? ""
+  let env_theme = Env.var("BDIFF_THEME") ?? ""
   let spec = (if not cli_theme.is_empty() then cli_theme.clone() else env_theme).trim()
   if spec.is_empty() or eq_ignore_ascii_case(spec, "auto") then
     let light = case Env.var("COLORFGBG") of

@@ -1,11 +1,11 @@
 --- High-signal unit tests for JSONC stripping and VS Code theme loading.
-module pdiff_core.theme_tests
+module bdiff_core.theme_tests
 
-import pdiff_core.highlight (
+import bdiff_core.highlight (
   Theme, ThemeError, is_light_color, parse_vscode_theme, strip_jsonc,
 )
 
-import pdiff_core.model (rgba_a)
+import bdiff_core.model (rgba_a)
 
 test "strip_jsonc strips line/block comments and trailing commas while preserving strings" =
   let raw = """

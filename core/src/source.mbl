@@ -1,6 +1,6 @@
---- Git and filesystem diff ingestion engine for `pdiff_core`.
+--- Git and filesystem diff ingestion engine for `bdiff_core`.
 --- Lazily loads file contents on demand so session startup stays fast even on large repositories.
-module pdiff_core.source
+module bdiff_core.source
 
 import diff (is_binary)
 import git as grepo
@@ -10,14 +10,14 @@ import git.object as gobj
 import git.refs as grefs
 import git.rev as grev
 import git.status as gstatus
-import pdiff_core.diff_view (build_file_diff_with)
+import bdiff_core.diff_view (build_file_diff_with)
 
-import pdiff_core.model (
+import bdiff_core.model (
   DiffOpts, DiffSession, DiffTarget, FileStatus, FileSummary, LoadedFileDiff, ParsedPatch,
 )
 
-import pdiff_core.patch (parse_patch)
-import pdiff_core.review (has_conflict_markers, parse_conflict_file, synthesize_conflict_text)
+import bdiff_core.patch (parse_patch)
+import bdiff_core.review (has_conflict_markers, parse_conflict_file, synthesize_conflict_text)
 import std.bytes (Bytes, find_byte)
 import std.hash (FNV_BASIS, FNV_PRIME)
 import std.path (host_flavor, is_abs_in, join_in)
@@ -524,7 +524,7 @@ def load_session_inner(cwd : str, target : DiffTarget) -> DiffSession
       let deltas = gdiff.diff_trees(mut store, base_tree, .Some(to_tree), gdiff.TreeDiffOptions.default())?
       finish_tree_session(repo, mut store, deltas, "${from}...${to}", .MergeBase { from = from.clone(), to = to.clone() })?
     .PatchFile { path } -> load_patch_file(resolve_local_path(cwd, path))?.session
-    .PatchStdin         -> fail SourceError.Io { message = "use pdiff_core.patch.parse_patch for stdin patches" }
+    .PatchStdin         -> fail SourceError.Io { message = "use bdiff_core.patch.parse_patch for stdin patches" }
     .PullRequest { .. } -> fail SourceError.Io { message = "pull requests are loaded via gh CLI" }
 
 --- Loads session metadata and changed file list for `target` without eagerly diffing file bodies.

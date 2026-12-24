@@ -1,8 +1,8 @@
---- Tests for `pdiff_core.patch` (multi-file Git & plain unified patch parser).
-module pdiff_core.patch_tests
+--- Tests for `bdiff_core.patch` (multi-file Git & plain unified patch parser).
+module bdiff_core.patch_tests
 
-import pdiff_core.model (DiffRowKind, DiffTarget, FileStatus, SplitRow)
-import pdiff_core.patch (parse_patch)
+import bdiff_core.model (DiffRowKind, DiffTarget, FileStatus, SplitRow)
+import bdiff_core.patch (parse_patch)
 
 test "parse_patch handles multi-file git diff with add, delete, modify, rename, copy, and binary" =
   let raw = """

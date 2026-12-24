@@ -1,17 +1,17 @@
---- Pure, renderer-agnostic application state machine for `pdiff`.
-module pdiff_core.state
+--- Pure, renderer-agnostic application state machine for `bdiff`.
+module bdiff_core.state
 
 import fuzzy (CaseMode, Matcher, QueryMode)
-import pdiff_core.diff_view (EXPAND_STEP, expand_all_gaps, expand_gap, search_diff)
-import pdiff_core.highlight (Theme, ThemePreset, highlight_file_diff, next_builtin_theme)
+import bdiff_core.diff_view (EXPAND_STEP, expand_all_gaps, expand_gap, search_diff)
+import bdiff_core.highlight (Theme, ThemePreset, highlight_file_diff, next_builtin_theme)
 
-import pdiff_core.model (
+import bdiff_core.model (
   AlgoMode, ConflictChoice, DiffOpts, DiffSession, DiffTarget, FileStatus, FileSummary,
   FuzzyHit, HunkAnchor, LoadedFileDiff, PickerKind, ReviewNote, SearchMatch, SpaceMode, ViewMode,
 )
 
-import pdiff_core.review (build_hunk_patch, format_notes_markdown)
-import pdiff_core.tree (FileTree, fuzzy_filter_files)
+import bdiff_core.review (build_hunk_patch, format_notes_markdown)
+import bdiff_core.tree (FileTree, fuzzy_filter_files)
 
 --- Which pane currently receives keyboard navigation.
 pub data FocusPane = Sidebar | Diff deriving Copy, Eq, Show
@@ -193,7 +193,7 @@ pub def default_commands() -> Vec CommandSpec =
     CommandSpec { title = "Next changed file", shortcut = "]f", category = "Navigate", action = .NextFile },
     CommandSpec { title = "Previous changed file", shortcut = "[f", category = "Navigate", action = .PrevFile },
     CommandSpec { title = "Show keyboard shortcuts", shortcut = "?", category = "App", action = .OpenHelp },
-    CommandSpec { title = "Quit pdiff", shortcut = "q", category = "App", action = .Quit },
+    CommandSpec { title = "Quit bdiff", shortcut = "q", category = "App", action = .Quit },
   ]
 
 --- Constructs initial `AppState` for `session` with `theme` (defaults to `Theme.pierre_dark()`).

@@ -1,11 +1,11 @@
---- Keyboard shortcuts, UI message union, and RGBA color bridge for `pdiff_gui`.
-module pdiff_gui.keys
+--- Keyboard shortcuts, UI message union, and RGBA color bridge for `bdiff_gui`.
+module bdiff_gui.keys
 
-import pdiff_core.model (rgba_a, rgba_b, rgba_g, rgba_r)
-import pdiff_core.state (Action, AppState)
+import bdiff_core.model (rgba_a, rgba_b, rgba_g, rgba_r)
+import bdiff_core.state (Action, AppState)
 import ui (Color, KeyIn, Mods, View)
 
---- Messages dispatched by `pdiff_gui` views and key bindings into the `ui` event loop.
+--- Messages dispatched by `bdiff_gui` views and key bindings into the `ui` event loop.
 pub data UiMsg
   = Act { action : Action }
   | PickOverlay { action : Action }
@@ -20,7 +20,7 @@ pub data UiMsg
   | WatchTick
   deriving Eq, Show
 
---- Converts a packed sRGB `0xRRGGBBAA` color from `pdiff_core` into a linear sRGB `ui.Color`.
+--- Converts a packed sRGB `0xRRGGBBAA` color from `bdiff_core` into a linear sRGB `ui.Color`.
 pub def rgba_to_ui(c : u32) -> Color =
   if c == 0u32 then Color.clear()
   else Color.srgb(rgba_r(c), rgba_g(c), rgba_b(c), rgba_a(c).to_f32() / 255.0f32)

@@ -1,9 +1,9 @@
 --- `@pierre/trees`-style Struct-of-Arrays (SoA) file tree with single-child folder compaction
 --- and `pkg/fuzzy`-backed file and command pickers. Pure, zero UI dependencies.
-module pdiff_core.tree
+module bdiff_core.tree
 
 import fuzzy (CaseMode, Matcher, QueryMode)
-import pdiff_core.model (FileStatus, FileSummary, FuzzyHit)
+import bdiff_core.model (FileStatus, FileSummary, FuzzyHit)
 
 --- Struct-of-Arrays file tree storing compacted directories and changed files in parallel arrays,
 --- plus a cached flat pre-order `visible` index list for O(1) virtualized sidebar rendering.

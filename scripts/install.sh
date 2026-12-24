@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="${PDIFF_REPO_URL:-https://github.com/arazorda/pdiff.git}"
+REPO_URL="${BDIFF_REPO_URL:-https://github.com/arazorda/bdiff.git}"
 PREFIX="${PREFIX:-$HOME/.local/bin}"
 
 if ! command -v blood >/dev/null 2>&1; then
   cat >&2 <<'EOF'
-pdiff installer: `blood` compiler not found on PATH.
+bdiff installer: `blood` compiler not found on PATH.
 Install Blood first:
   curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/main/tools/install/install.sh | sh
 Then re-run this script.
@@ -22,18 +22,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ -f "./workspace.blood" ] && [ -f "./tui/package.blood" ] && grep -q 'name: "pdiff_tui"' ./tui/package.blood; then
+if [ -f "./workspace.blood" ] && [ -f "./tui/package.blood" ] && grep -q 'name: "bdiff_tui"' ./tui/package.blood; then
   SRC_DIR="$(pwd)"
-  echo "Building pdiff from current checkout: $SRC_DIR"
+  echo "Building bdiff from current checkout: $SRC_DIR"
 else
   if ! command -v git >/dev/null 2>&1; then
-    echo "pdiff installer: git is required to clone $REPO_URL" >&2
+    echo "bdiff installer: git is required to clone $REPO_URL" >&2
     exit 1
   fi
-  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pdiff-install.XXXXXX")"
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bdiff-install.XXXXXX")"
   echo "Cloning $REPO_URL into $TMP_DIR..."
-  git clone --depth 1 "$REPO_URL" "$TMP_DIR/pdiff"
-  SRC_DIR="$TMP_DIR/pdiff"
+  git clone --depth 1 "$REPO_URL" "$TMP_DIR/bdiff"
+  SRC_DIR="$TMP_DIR/bdiff"
 fi
 
 cd "$SRC_DIR"
@@ -41,17 +41,17 @@ echo "Fetching Blood packages..."
 blood pkg fetch
 
 mkdir -p "$PREFIX"
-echo "Building pdiff (--release)..."
-blood build --release pdiff_tui.main -o "$PREFIX/pdiff"
-chmod 755 "$PREFIX/pdiff"
-echo "Installed $("$PREFIX/pdiff" --version) -> $PREFIX/pdiff"
+echo "Building bdiff (--release)..."
+blood build --release bdiff_tui.main -o "$PREFIX/bdiff"
+chmod 755 "$PREFIX/bdiff"
+echo "Installed $("$PREFIX/bdiff" --version) -> $PREFIX/bdiff"
 
 BUILT_GUI=0
 if [ "$(uname -s)" = "Darwin" ] && command -v xcrun >/dev/null 2>&1 && xcrun --find clang >/dev/null 2>&1; then
-  echo "Building pdiff-gui (--release, Metal)..."
-  blood build --release pdiff_gui.main -o "$PREFIX/pdiff-gui"
-  chmod 755 "$PREFIX/pdiff-gui"
-  echo "Installed $("$PREFIX/pdiff-gui" --version) -> $PREFIX/pdiff-gui"
+  echo "Building bdiff-gui (--release, Metal)..."
+  blood build --release bdiff_gui.main -o "$PREFIX/bdiff-gui"
+  chmod 755 "$PREFIX/bdiff-gui"
+  echo "Installed $("$PREFIX/bdiff-gui" --version) -> $PREFIX/bdiff-gui"
   BUILT_GUI=1
 fi
 
@@ -68,16 +68,16 @@ cat <<'EOF'
 
 Optional setup:
   # Zsh / Bash / Fish completions
-  pdiff --completions zsh  > ~/.zsh/completions/_pdiff
-  pdiff --completions bash > ~/.local/share/bash-completion/completions/pdiff
-  pdiff --completions fish > ~/.config/fish/completions/pdiff.fish
+  bdiff --completions zsh  > ~/.zsh/completions/_bdiff
+  bdiff --completions bash > ~/.local/share/bash-completion/completions/bdiff
+  bdiff --completions fish > ~/.config/fish/completions/bdiff.fish
 
   # Git pager & difftool integration
-  git config --global core.pager pdiff
-  git config --global diff.tool pdiff
-  git config --global difftool.pdiff.cmd 'pdiff "$LOCAL" "$REMOTE"'
+  git config --global core.pager bdiff
+  git config --global diff.tool bdiff
+  git config --global difftool.bdiff.cmd 'bdiff "$LOCAL" "$REMOTE"'
 EOF
 
 if [ "$BUILT_GUI" -eq 1 ]; then
-  echo "Launch the native GPU window anytime with: pdiff-gui"
+  echo "Launch the native GPU window anytime with: bdiff-gui"
 fi

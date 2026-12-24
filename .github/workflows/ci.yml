@@ -35,24 +35,24 @@ jobs:
           blood lint
       - name: Build release binaries
         run: |
-          blood build --release pdiff_tui.main -o pdiff
-          ./pdiff --version
+          blood build --release bdiff_tui.main -o bdiff
+          ./bdiff --version
           if [ "$RUNNER_OS" = macOS ]; then
-            blood build --release pdiff_gui.main -o pdiff-gui
-            ./pdiff-gui --version
+            blood build --release bdiff_gui.main -o bdiff-gui
+            ./bdiff-gui --version
           fi
       - name: Package release tarballs
         if: github.ref_type == 'tag'
         run: |
-          tar czf "pdiff-${{ matrix.host }}.tar.gz" pdiff LICENSE README.md
+          tar czf "bdiff-${{ matrix.host }}.tar.gz" bdiff LICENSE README.md
           if [ "$RUNNER_OS" = macOS ]; then
-            tar czf "pdiff-gui-${{ matrix.host }}.tar.gz" pdiff-gui LICENSE README.md
+            tar czf "bdiff-gui-${{ matrix.host }}.tar.gz" bdiff-gui LICENSE README.md
           fi
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag'
         with:
           name: dist-${{ matrix.host }}
-          path: pdiff*.tar.gz
+          path: bdiff*.tar.gz
           if-no-files-found: error
 
   release:
@@ -70,7 +70,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber pdiff*.tar.gz
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber bdiff*.tar.gz
           else
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes pdiff*.tar.gz
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes bdiff*.tar.gz
           fi

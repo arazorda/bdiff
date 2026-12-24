@@ -1,8 +1,8 @@
---- Pure, renderer-agnostic view helpers shared by both `pdiff_tui` and `pdiff_gui`.
-module pdiff_core.view_helpers
+--- Pure, renderer-agnostic view helpers shared by both `bdiff_tui` and `bdiff_gui`.
+module bdiff_core.view_helpers
 
-import pdiff_core.highlight (Theme)
-import pdiff_core.model (DiffRowKind, SearchMatch, SpanStyle, StyledSpan)
+import bdiff_core.highlight (Theme)
+import bdiff_core.model (DiffRowKind, SearchMatch, SpanStyle, StyledSpan)
 
 --- Gutter sign string for a diff row kind.
 pub def row_sign(kind : DiffRowKind) -> str =

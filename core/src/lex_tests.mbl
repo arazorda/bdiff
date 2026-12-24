@@ -1,7 +1,7 @@
---- Tests for `pdiff_core.lex` (shebang detection and stateful line lexing).
-module pdiff_core.lex_tests
+--- Tests for `bdiff_core.lex` (shebang detection and stateful line lexing).
+module bdiff_core.lex_tests
 
-import pdiff_core.lex (
+import bdiff_core.lex (
   BlockMode, LangId, LexState, detect_lang_with_shebang, lex_line,
 )
 

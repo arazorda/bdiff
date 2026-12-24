@@ -1,10 +1,10 @@
 --- Pierre-inspired TUI layout, compacted file tree, modals, search highlights, and virtualized unified/split diff renderer.
-module pdiff_tui.draw
+module bdiff_tui.draw
 
-import pdiff_core.diff_view (EXPAND_STEP, row_matches_range)
-import pdiff_core.highlight (Theme, status_color)
+import bdiff_core.diff_view (EXPAND_STEP, row_matches_range)
+import bdiff_core.highlight (Theme, status_color)
 
-import pdiff_core.model (
+import bdiff_core.model (
   DiffRow,
   DiffRowKind,
   FileSummary,
@@ -18,7 +18,7 @@ import pdiff_core.model (
   rgba_r,
 )
 
-import pdiff_core.state (
+import bdiff_core.state (
   Action,
   AppState,
   active_diff,
@@ -37,7 +37,7 @@ import pdiff_core.state (
   visual_range,
 )
 
-import pdiff_core.view_helpers (
+import bdiff_core.view_helpers (
   col_skip_byte,
   expand_tabs_slice,
   expand_tabs_with_spans,
@@ -48,7 +48,7 @@ import pdiff_core.view_helpers (
   wrap_line_segments,
 )
 
-import pdiff_tui.keys (KeyBuffer, diff_viewport_rows)
+import bdiff_tui.keys (KeyBuffer, diff_viewport_rows)
 import terminal (has_term_hazard, is_term_hazard, push_sanitized)
 import tui (Anchor, Border, Color, Insets, Overlay as TuiOverlay, Style, TextOptions, VList, View)
 import ui.tokens (fit)
@@ -81,7 +81,7 @@ pub def rgba_to_tui(v : u32) -> Color =
 
 def c(v : u32) -> Color = rgba_to_tui(v)
 
---- Renders the full `pdiff` interface using a cached `VListState` for O(1) warm scroll frames.
+--- Renders the full `bdiff` interface using a cached `VListState` for O(1) warm scroll frames.
 pub def draw_with_vlist(mut s : AppState, mut vls : VListState, chord : KeyBuffer, mut v : View UiMsg) =
   let term_cols = v.width().to_u64()
   let term_rows = v.height().to_u64()
@@ -114,7 +114,7 @@ def draw_header(s : AppState, term_cols : u64, mut v : View UiMsg) =
   let muted = c(th.fg_muted)
   v.row_keyed("header", width = .Fill, height = .fixed(1), background = hbg, padding = Insets.x(1), gap = 1) \(mut v) ->
     v.rich(TextOptions { foreground = c(th.fg), background = hbg }) \(mut v) ->
-      v.span("pdiff", Style { foreground = c(th.accent), bold = true })
+      v.span("bdiff", Style { foreground = c(th.accent), bold = true })
       v.span(" v${VERSION}", Style { foreground = muted })
     if term_cols >= 60 and not s.session.title.is_empty() then
       v.text("·", foreground = muted)
@@ -378,7 +378,7 @@ def draw_help_modal(s : AppState, term_cols, term_rows : u64, mut v : View UiMsg
     },
   ) \(mut v) ->
     v.row(width = .Fill, height = .fixed(1)) \(mut v) ->
-      v.text("pdiff v${VERSION} · Keybindings", foreground = accent, bold = true)
+      v.text("bdiff v${VERSION} · Keybindings", foreground = accent, bold = true)
       v.spacer(.Fill, .fixed(1))
       v.text("? / Esc / q to close", foreground = muted)
     v.divider(foreground = ov_border, background = ov_bg, border = .Single)

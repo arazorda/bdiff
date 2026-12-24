@@ -1,10 +1,10 @@
---- Tests for `pdiff_core.review` (hunk patch builder and 3-way merge conflict resolution).
-module pdiff_core.review_tests
+--- Tests for `bdiff_core.review` (hunk patch builder and 3-way merge conflict resolution).
+module bdiff_core.review_tests
 
 import diff (apply_unified)
-import pdiff_core.diff_view (build_file_diff)
-import pdiff_core.model (ConflictChoice, DiffRowKind, FileSummary, SplitRow)
-import pdiff_core.review (build_hunk_patch, has_conflict_markers, parse_conflict_file, resolve_conflict_block)
+import bdiff_core.diff_view (build_file_diff)
+import bdiff_core.model (ConflictChoice, DiffRowKind, FileSummary, SplitRow)
+import bdiff_core.review (build_hunk_patch, has_conflict_markers, parse_conflict_file, resolve_conflict_block)
 
 test "build_hunk_patch extracts one hunk and round-trips through diff.apply_unified" =
   let old_txt = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n"

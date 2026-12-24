@@ -1,6 +1,6 @@
---- Pure-Blood 30-language stateful line-oriented syntax lexer (`pdiff_core.lex`).
+--- Pure-Blood 30-language stateful line-oriented syntax lexer (`bdiff_core.lex`).
 --- Zero UI dependencies, zero C, zero `unsafe`, SIMD-accelerated byte scanning + ASCII LUT.
-module pdiff_core.lex
+module bdiff_core.lex
 
 import std.bytes (eq as bytes_eq, eq_ignore_ascii_case, find, find_byte, find_byte2, find_byte3)
 import syntax (Lexer, Span, Tone, lex_line as syntax_lex_line, start as syntax_start)

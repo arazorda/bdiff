@@ -1,5 +1,5 @@
---- Renderer-agnostic domain model shared across `pdiff_core` and every UI frontend (`pdiff_tui`, future `pdiff_gui`).
-module pdiff_core.model
+--- Renderer-agnostic domain model shared across `bdiff_core` and every UI frontend (`bdiff_tui`, future `bdiff_gui`).
+module bdiff_core.model
 
 import git (Oid)
 
@@ -230,7 +230,7 @@ pub def LoadedFileDiff.binary(path : str) -> LoadedFileDiff =
     split_rows = [.Full { row_idx = 0 }],
   }
 
---- Top-level diff session opened by `pdiff` for a target.
+--- Top-level diff session opened by `bdiff` for a target.
 pub record DiffSession
   pub title     : str
   pub repo_root : str

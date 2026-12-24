@@ -1,10 +1,10 @@
---- Pure shell completion script generators (`zsh`, `bash`, `fish`) for `pdiff`.
-module pdiff_tui.completions
+--- Pure shell completion script generators (`zsh`, `bash`, `fish`) for `bdiff`.
+module bdiff_tui.completions
 
 const ZSH_COMPLETION : str = """
-  #compdef pdiff
+  #compdef bdiff
 
-  _pdiff() {
+  _bdiff() {
     local -a themes shells
     themes=(
       'pierre-dark:default dark theme'
@@ -48,12 +48,12 @@ const ZSH_COMPLETION : str = """
     esac
   }
 
-  compdef _pdiff pdiff
+  compdef _bdiff bdiff
   """
 
 const BASH_COMPLETION : str = """
-  # bash completion for pdiff
-  _pdiff_completions() {
+  # bash completion for bdiff
+  _bdiff_completions() {
     local cur prev opts themes shells
     COMPREPLY=()
     cur="$${COMP_WORDS[COMP_CWORD]}"
@@ -105,28 +105,28 @@ const BASH_COMPLETION : str = """
     COMPREPLY=( $$(compgen -f -- "$$cur") )
   }
 
-  complete -F _pdiff_completions pdiff
+  complete -F _bdiff_completions bdiff
   """
 
 const FISH_COMPLETION : str = """
-  # fish completion for pdiff
-  complete -c pdiff -s h -l help -d 'Print help'
-  complete -c pdiff -s V -l version -d 'Print version'
-  complete -c pdiff -l list-themes -d 'List available built-in themes'
-  complete -c pdiff -l staged -d 'Diff staged changes against HEAD'
-  complete -c pdiff -l cached -d 'Diff staged changes against HEAD (alias for --staged)'
-  complete -c pdiff -l tracked -d 'Skip untracked files for fast monorepo startup'
-  complete -c pdiff -o uno -d 'Skip untracked files (alias for --tracked)'
-  complete -c pdiff -n '__fish_use_subcommand' -a 'pr' -d 'Review a GitHub PR via gh CLI (pdiff pr <num|url>)'
-  complete -c pdiff -s s -l split -d 'Start in side-by-side split view'
-  complete -c pdiff -s u -l unified -d 'Start in unified diff view'
-  complete -c pdiff -s w -l wrap -d 'Enable soft line wrapping'
-  complete -c pdiff -s W -l watch -d 'Live-reload working tree diffs on file changes'
-  complete -c pdiff -s b -l ignore-space -d 'Ignore all whitespace changes'
-  complete -c pdiff -l minimal -d 'Use minimal diff algorithm'
-  complete -c pdiff -l git-cli -d 'Force git CLI diff backend'
-  complete -c pdiff -s T -l theme -r -a 'pierre-dark pierre-light github-dark catppuccin-mocha auto' -d 'Color theme or VS Code JSON/JSONC path'
-  complete -c pdiff -l completions -x -a 'zsh bash fish' -d 'Print shell completion script'
+  # fish completion for bdiff
+  complete -c bdiff -s h -l help -d 'Print help'
+  complete -c bdiff -s V -l version -d 'Print version'
+  complete -c bdiff -l list-themes -d 'List available built-in themes'
+  complete -c bdiff -l staged -d 'Diff staged changes against HEAD'
+  complete -c bdiff -l cached -d 'Diff staged changes against HEAD (alias for --staged)'
+  complete -c bdiff -l tracked -d 'Skip untracked files for fast monorepo startup'
+  complete -c bdiff -o uno -d 'Skip untracked files (alias for --tracked)'
+  complete -c bdiff -n '__fish_use_subcommand' -a 'pr' -d 'Review a GitHub PR via gh CLI (bdiff pr <num|url>)'
+  complete -c bdiff -s s -l split -d 'Start in side-by-side split view'
+  complete -c bdiff -s u -l unified -d 'Start in unified diff view'
+  complete -c bdiff -s w -l wrap -d 'Enable soft line wrapping'
+  complete -c bdiff -s W -l watch -d 'Live-reload working tree diffs on file changes'
+  complete -c bdiff -s b -l ignore-space -d 'Ignore all whitespace changes'
+  complete -c bdiff -l minimal -d 'Use minimal diff algorithm'
+  complete -c bdiff -l git-cli -d 'Force git CLI diff backend'
+  complete -c bdiff -s T -l theme -r -a 'pierre-dark pierre-light github-dark catppuccin-mocha auto' -d 'Color theme or VS Code JSON/JSONC path'
+  complete -c bdiff -l completions -x -a 'zsh bash fish' -d 'Print shell completion script'
   """
 
 --- Generates a shell completion script for `"zsh"`, `"bash"`, or `"fish"`.

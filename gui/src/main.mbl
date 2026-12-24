@@ -1,10 +1,10 @@
---- Native GPU desktop window entrypoint (`pdiff-gui`) over `pkg/ui`, reusing 100% of `pdiff_core` and `pdiff_shell`.
-module pdiff_gui
+--- Native GPU desktop window entrypoint (`bdiff-gui`) over `pkg/ui`, reusing 100% of `bdiff_core` and `bdiff_shell`.
+module bdiff_gui
 
-import pdiff_core.patch (parse_patch)
-import pdiff_core.source (load_untracked_files)
+import bdiff_core.patch (parse_patch)
+import bdiff_core.source (load_untracked_files)
 
-import pdiff_core.state (
+import bdiff_core.state (
   AppState,
   Effect,
   has_active_diff,
@@ -14,7 +14,7 @@ import pdiff_core.state (
   update,
 )
 
-import pdiff_gui.draw (
+import bdiff_gui.draw (
   FONT_DEFAULT,
   FONT_MAX,
   FONT_MIN,
@@ -26,9 +26,9 @@ import pdiff_gui.draw (
   pane_widths,
 )
 
-import pdiff_gui.keys (UiMsg)
+import bdiff_gui.keys (UiMsg)
 
-import pdiff_shell.cli (
+import bdiff_shell.cli (
   CliOptions,
   ReloadBackend,
   format_help,
@@ -38,7 +38,7 @@ import pdiff_shell.cli (
   version_string,
 )
 
-import pdiff_shell.ops (
+import bdiff_shell.ops (
   GitOpError,
   PatchApplyRequest,
   apply_patch,
@@ -260,7 +260,7 @@ def launch_window(move st : GuiState, options : CliOptions) -> u8
   while r.next(
     mut st,
     \(s, mut sh) ->
-      sh.window(ui.app.MAIN, "pdiff — ${s.app.session.title}", INIT_W, INIT_H)
+      sh.window(ui.app.MAIN, "bdiff — ${s.app.session.title}", INIT_W, INIT_H)
       sh.on_change \(w) -> UiMsg.WindowResized { w = w.w, h = w.h }
       if s.pending_untracked then sh.every("untracked", std.time.millis(15), .LoadUntracked)
       if s.watching then sh.every("watch", std.time.millis(750), .WatchTick),
@@ -277,7 +277,7 @@ def write_stdout(text : str) -> u8
     0u8
   catch
     IoError { kind, path } ->
-      Stdio.eprintln("pdiff-gui: ${path}: ${kind.message()}")
+      Stdio.eprintln("bdiff-gui: ${path}: ${kind.message()}")
       1u8
 
 def read_all_stdin() -> Bytes
@@ -293,34 +293,34 @@ def read_all_stdin() -> Bytes
 
 def run_cli(args : Vec str) -> u8
   needs Fs, Env, Stdio, Process, Tasks, WindowHost =
-  case parse_args(args, "pdiff-gui") of
-    .Help       -> write_stdout(format_help("pdiff-gui", true))
-    .Version    -> write_stdout("${version_string("pdiff-gui")}\n")
+  case parse_args(args, "bdiff-gui") of
+    .Help       -> write_stdout(format_help("bdiff-gui", true))
+    .Version    -> write_stdout("${version_string("bdiff-gui")}\n")
     .ListThemes -> write_stdout(format_themes_list())
     .Completions { .. } ->
-      Stdio.eprintln("pdiff-gui: --completions is supported by the `pdiff` CLI")
+      Stdio.eprintln("bdiff-gui: --completions is supported by the `bdiff` CLI")
       2u8
     .BadArgs { message } ->
-      Stdio.eprintln("pdiff-gui: ${message}")
+      Stdio.eprintln("bdiff-gui: ${message}")
       2u8
     .Run { target, options } ->
       let (theme, _) = case resolve_theme_spec(options.theme_arg) of
         .Ok(pair) -> move pair
         .Err(msg) ->
-          Stdio.eprintln("pdiff-gui: ${msg}")
+          Stdio.eprintln("bdiff-gui: ${msg}")
           return 2u8
       let cwd = Fs.resolve(".") ?? "."
       if target is .PatchStdin then
         let raw = read_all_stdin()
         if raw.is_empty() then
-          Stdio.eprintln("pdiff-gui: no differences.")
+          Stdio.eprintln("bdiff-gui: no differences.")
           return 0u8
         let parsed = parse_patch("stdin", raw.view_of())
         let app = AppState.from_patch(move parsed.session, move parsed.diffs, move theme)
         return launch_window(GuiState { cwd, app, backend = .StaticPatch }, options)
       case open_initial_session(cwd, target, options) of
         .Err(msg) ->
-          Stdio.eprintln("pdiff-gui: ${msg}")
+          Stdio.eprintln("bdiff-gui: ${msg}")
           1u8
         .Ok(.Preloaded { parsed, backend, status_msg }) ->
           let app = if backend is .GitCli { .. } then

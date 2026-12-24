@@ -1,7 +1,7 @@
---- Shared Git CLI ops, PR loader, initial session bootstrap, reload, and stat watch fingerprinting for `pdiff` and `pdiff-gui`.
-module pdiff_shell.ops
+--- Shared Git CLI ops, PR loader, initial session bootstrap, reload, and stat watch fingerprinting for `bdiff` and `bdiff-gui`.
+module bdiff_shell.ops
 
-import pdiff_core.model (
+import bdiff_core.model (
   ConflictChoice,
   DiffOpts,
   DiffSession,
@@ -10,10 +10,10 @@ import pdiff_core.model (
   ParsedPatch,
 )
 
-import pdiff_core.patch (format_pr_title, parse_patch)
-import pdiff_core.review (resolve_conflict_block)
+import bdiff_core.patch (format_pr_title, parse_patch)
+import bdiff_core.review (resolve_conflict_block)
 
-import pdiff_core.source (
+import bdiff_core.source (
   DEFAULT_CONTEXT,
   SourceError,
   load_file_diff_with,
@@ -24,8 +24,8 @@ import pdiff_core.source (
   worktree_file_path,
 )
 
-import pdiff_core.state (AppState, apply_loaded_diff, apply_session)
-import pdiff_shell.cli (CliOptions, ReloadBackend)
+import bdiff_core.state (AppState, apply_loaded_diff, apply_session)
+import bdiff_shell.cli (CliOptions, ReloadBackend)
 
 import std.sys (
   Command,
@@ -56,7 +56,7 @@ pub record PatchApplyRequest
   pub cached    : bool
   pub reverse   : bool
 
---- Result of opening an initial diff session for either `pdiff` or `pdiff-gui`.
+--- Result of opening an initial diff session for either `bdiff` or `bdiff-gui`.
 pub data InitialSession
   = Preloaded { parsed : ParsedPatch, backend : ReloadBackend, status_msg : str }
   | Native { session : DiffSession, async_untracked : bool }

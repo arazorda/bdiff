@@ -1,11 +1,11 @@
 --- Pure multi-file Git & unified patch parser producing `ParsedPatch` (session + pre-materialized
 --- diffs with intraline word spans and side-by-side split rows). Zero UI dependencies.
-module pdiff_core.patch
+module bdiff_core.patch
 
 import diff (PatchRow, patch_rows)
-import pdiff_core.diff_view (build_split_rows, format_hunk_header)
+import bdiff_core.diff_view (build_split_rows, format_hunk_header)
 
-import pdiff_core.model (
+import bdiff_core.model (
   DiffRow, DiffSession, DiffTarget, FileStatus, FileSummary, HunkAnchor, LoadedFileDiff, ParsedPatch,
 )
 

@@ -1,10 +1,10 @@
 --- Pure diff-to-row builder, word/token intraline differ, side-by-side split-row builder,
---- interactive context expansion, and case-insensitive in-diff search (`pdiff_core.diff_view`).
-module pdiff_core.diff_view
+--- interactive context expansion, and case-insensitive in-diff search (`bdiff_core.diff_view`).
+module bdiff_core.diff_view
 
 import diff (Algorithm, Edit, EditOp, Options as DiffLibOptions, Space, compare, context_gap, is_binary, stats)
 
-import pdiff_core.model (
+import bdiff_core.model (
   AlgoMode, ContextGap, DiffOpts, DiffRow, DiffRowKind, EditKind, HunkAnchor, IntralineSpan,
   LineEdit, LoadedFileDiff, SearchMatch, SpaceMode, SplitRow,
 )

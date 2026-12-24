@@ -1,13 +1,13 @@
 --- Pure review workflow engine: single-hunk Git patch builder for staging/unstaging,
 --- Markdown review-notes exporter, and 3-way merge conflict parser & block resolver.
 --- Zero UI dependencies.
-module pdiff_core.review
+module bdiff_core.review
 
 import diff (ConflictStyle, Merge3Options, merge_lines_3way)
 import git.diff (format_octal_mode)
-import pdiff_core.diff_view (compute_intraline, format_hunk_header)
+import bdiff_core.diff_view (compute_intraline, format_hunk_header)
 
-import pdiff_core.model (
+import bdiff_core.model (
   ConflictBlock, ConflictChoice, DiffRow, DiffRowKind, FileStatus, FileSummary, HunkAnchor,
   LoadedFileDiff, ReviewNote, SplitRow,
 )

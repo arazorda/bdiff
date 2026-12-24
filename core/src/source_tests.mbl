@@ -1,21 +1,21 @@
---- Tests for `pdiff_core.diff_view` and `pdiff_core.source` (100% hermetic under `MemFs`).
-module pdiff_core.source_tests
+--- Tests for `bdiff_core.diff_view` and `bdiff_core.source` (100% hermetic under `MemFs`).
+module bdiff_core.source_tests
 
 import git (ObjectFormat, ObjectKind, Oid)
 
-import pdiff_core.diff_view (
+import bdiff_core.diff_view (
   EXPAND_STEP, build_file_diff, build_file_diff_with, build_split_rows, compute_intraline,
   expand_gap,
 )
 
-import pdiff_core.model (
+import bdiff_core.model (
   AlgoMode, DiffOpts, DiffRow, DiffRowKind, DiffTarget, FileStatus, HunkAnchor, IntralineSpan,
   SpaceMode, SplitRow,
 )
 
-import pdiff_core.patch (format_pr_title)
+import bdiff_core.patch (format_pr_title)
 
-import pdiff_core.source (
+import bdiff_core.source (
   DEFAULT_CONTEXT, SourceError, line_similarity_pct, load_file_diff_with, load_session,
   load_untracked_files, load_working_tree_tracked,
 )
