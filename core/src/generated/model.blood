@@ -163,7 +163,9 @@ pub struct ContextGap {
 
 /// Number of hidden lines covered by `g`.
 pub fn ContextGap.hidden_lines(g: ContextGap) -> u64 {
-    if g.old_end > g.old_start { g.old_end - g.old_start } else { 0 }
+    let old = g.old_end - g.old_start
+    let new = g.new_end - g.new_start
+    if old > new { old } else { new }
 }
 
 /// Line-level edit operation stored on `LoadedFileDiff.raw_edits` for interactive context expansion.
@@ -194,6 +196,7 @@ pub struct DiffRow {
     pub spans: Vec<StyledSpan> = []
     pub intraline: Vec<IntralineSpan> = []
     pub gap_idx: Option<u64> = .None
+    pub no_newline: bool = false
 }
 
 pub fn DiffRow.hunk_header(text: str) -> DiffRow {
@@ -252,6 +255,7 @@ pub struct HunkAnchor {
 @derive(Eq, Show)
 pub struct LoadedFileDiff {
     pub path: str
+    pub labels: Option<(str, str)> = .None
     pub lang_name: str = ""
     pub is_binary: bool = false
     pub added: u64 = 0
@@ -314,6 +318,8 @@ pub struct SearchMatch {
 @derive(Copy, Eq, Show)
 pub enum SpaceMode {
     Exact
+    IgnoreTrailing
+    IgnoreChange
     IgnoreAll
 }
 
@@ -325,10 +331,15 @@ pub enum AlgoMode {
 }
 
 /// Configurable diff algorithm and whitespace options.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct DiffOpts {
     pub space: SpaceMode = .Exact
     pub algo: AlgoMode = .Standard
+    pub context: u64 = 3
+    pub ignore_case: bool = false
+    pub ignore_blank: bool = false
+    pub label_old: Option<str> = .None
+    pub label_new: Option<str> = .None
 }
 
 /// Result of parsing a multi-file patch stream (pre-materialized diffs alongside session metadata).
@@ -336,6 +347,8 @@ pub struct DiffOpts {
 pub struct ParsedPatch {
     pub session: DiffSession
     pub diffs: Vec<LoadedFileDiff> = []
+    pub malformed: bool = false
+    pub git_headers: bool = false
 }
 
 test "rgba round-trips channels" {

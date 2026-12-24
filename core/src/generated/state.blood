@@ -532,14 +532,14 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
         .ToggleIgnoreWhitespace => {
             if s.is_patch_mode { s.status_msg = "Patch input is pre-diffed" } else {
                 let next = if s.diff_opts.space == .Exact { bdiff_core.model.SpaceMode.IgnoreAll } else { bdiff_core.model.SpaceMode.Exact }
-                s.diff_opts = bdiff_core.model.DiffOpts { space: next, algo: s.diff_opts.algo }
+                s.diff_opts.space = next
                 return invalidate_for_opts(mut s, if next == .Exact { "Whitespace: exact" } else { "Whitespace: ignore all" })
             }
         }
         .ToggleDiffAlgorithm => {
             if s.is_patch_mode { s.status_msg = "Patch input is pre-diffed" } else {
                 let next = if s.diff_opts.algo == .Standard { bdiff_core.model.AlgoMode.Minimal } else { bdiff_core.model.AlgoMode.Standard }
-                s.diff_opts = bdiff_core.model.DiffOpts { space: s.diff_opts.space, algo: next }
+                s.diff_opts.algo = next
                 return invalidate_for_opts(mut s, if next == .Standard { "Diff algorithm: standard" } else { "Diff algorithm: minimal" })
             }
         }

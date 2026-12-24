@@ -248,7 +248,7 @@ def launch_window(move st : GuiState, options : CliOptions) -> u8
   needs Fs, Process, WindowHost =
   let _ = update(mut st.app, .SetViewMode { mode = options.view_mode })
   st.app.wrap_lines = options.wrap_lines
-  st.app.diff_opts = options.diff_opts
+  st.app.diff_opts = options.diff_opts.clone()
   let can_watch = not st.app.session.repo_root.is_empty() or (st.app.session.target is .FilePair { .. })
   let watch_ok = options.watch and can_watch
   st.watching = watch_ok
@@ -332,7 +332,7 @@ def run_cli(args : Vec str) -> u8
         .Ok(.Native { session, async_untracked }) ->
           let has_files = not session.files.is_empty()
           let app = AppState.new(move session, move theme)
-          app.diff_opts = options.diff_opts
+          app.diff_opts = options.diff_opts.clone()
           let st = GuiState { cwd, app, backend = .Native, pending_untracked = async_untracked }
           if has_files then load_file_into_app(mut st.app, 0)
           launch_window(move st, options)

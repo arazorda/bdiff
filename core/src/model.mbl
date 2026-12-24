@@ -130,7 +130,9 @@ pub record ContextGap
 
 --- Number of hidden lines covered by `g`.
 pub def ContextGap.hidden_lines(g : ContextGap) -> u64 =
-  if g.old_end > g.old_start then g.old_end - g.old_start else 0
+  let old = g.old_end - g.old_start
+  let new = g.new_end - g.new_start
+  if old > new then old else new
 
 --- Line-level edit operation stored on `LoadedFileDiff.raw_edits` for interactive context expansion.
 pub data EditKind = Equal | Delete | Insert deriving Copy, Eq, Show
@@ -146,13 +148,14 @@ pub record LineEdit
 
 --- One display line in a file diff (unified view; side-by-side indexes into these via `SplitRow`).
 pub record DiffRow
-  pub kind      : DiffRowKind
-  pub old_line  : Option u64 = .None
-  pub new_line  : Option u64 = .None
-  pub text      : str
-  pub spans     : Vec StyledSpan = []
-  pub intraline : Vec IntralineSpan = []
-  pub gap_idx   : Option u64 = .None
+  pub kind       : DiffRowKind
+  pub old_line   : Option u64 = .None
+  pub new_line   : Option u64 = .None
+  pub text       : str
+  pub spans      : Vec StyledSpan = []
+  pub intraline  : Vec IntralineSpan = []
+  pub gap_idx    : Option u64 = .None
+  pub no_newline : bool = false
   deriving Eq, Show
 
 pub def DiffRow.hunk_header(text : str) -> DiffRow =
@@ -198,6 +201,7 @@ pub record HunkAnchor
 --- Materialized diff rows, split-view layout, hunk anchors, and expandable context gaps for one file.
 pub record LoadedFileDiff
   pub path        : str
+  pub labels      : Option (str, str) = .None
   pub lang_name   : str = ""
   pub is_binary   : bool = false
   pub added       : u64 = 0
@@ -259,21 +263,28 @@ pub record SearchMatch
   deriving Copy, Eq, Show
 
 --- Whitespace handling mode for line diffs.
-pub data SpaceMode = Exact | IgnoreAll deriving Copy, Eq, Show
+pub data SpaceMode = Exact | IgnoreTrailing | IgnoreChange | IgnoreAll deriving Copy, Eq, Show
 
 --- Line diff algorithm selection.
 pub data AlgoMode = Standard | Minimal deriving Copy, Eq, Show
 
 --- Configurable diff algorithm and whitespace options.
 pub record DiffOpts
-  pub space : SpaceMode = .Exact
-  pub algo  : AlgoMode = .Standard
-  deriving Copy, Eq, Show
+  pub space        : SpaceMode = .Exact
+  pub algo         : AlgoMode = .Standard
+  pub context      : u64 = 3
+  pub ignore_case  : bool = false
+  pub ignore_blank : bool = false
+  pub label_old    : Option str = .None
+  pub label_new    : Option str = .None
+  deriving Eq, Show
 
 --- Result of parsing a multi-file patch stream (pre-materialized diffs alongside session metadata).
 pub record ParsedPatch
-  pub session : DiffSession
-  pub diffs   : Vec LoadedFileDiff = []
+  pub session     : DiffSession
+  pub diffs       : Vec LoadedFileDiff = []
+  pub malformed   : bool = false
+  pub git_headers : bool = false
   deriving Eq, Show
 
 test "rgba round-trips channels" =

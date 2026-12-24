@@ -1,0 +1,140 @@
+--- Exact output fixtures for file pairs and precomputed multi-file patches.
+module bdiff_core.format_out_tests
+
+import bdiff_core.diff_view (build_file_diff_with, comparison_options)
+import bdiff_core.format_out (CliOutputMode, Output, OutputFormat, format_file)
+import bdiff_core.model (DiffOpts, FileSummary)
+import bdiff_core.patch (parse_patch)
+import diff (apply_unified)
+import std.bytes (Bytes, eq as bytes_eq)
+import std.text (from_utf8_lossy)
+
+def show(a, b : [u8], mode : CliOutputMode, opts : DiffOpts = DiffOpts {}, color : bool = false) -> str =
+  let out = format_file("old", "new", a, b, opts, mode, color)
+  from_utf8_lossy(out.view_of())
+
+def patch(a, b : [u8], format : OutputFormat, n : u64 = 3) -> str =
+  show(a, b, .Patch { format }, DiffOpts { context = n })
+
+test "unified uses zero-count addresses, explicit counts and no-newline markers" =
+  assert patch("", "x\n", .Unified, 0) == "--- old\n+++ new\n@@ -0,0 +1,1 @@\n+x\n"
+  assert patch("x\n", "", .Unified, 0) == "--- old\n+++ new\n@@ -1,1 +0,0 @@\n-x\n"
+  let marker = "\\ No newline at end of file\n"
+  assert patch("x", "y", .Unified) == "--- old\n+++ new\n@@ -1,1 +1,1 @@\n-x\n${marker}+y\n${marker}"
+  assert patch("x", "x\n", .Unified).ends_with("-x\n${marker}+x\n")
+  let a = "a\r\nb\r\nlast"
+  let b = "a\r\nc\r\nlast"
+  let result = patch(a, b, .Unified)
+  assert result.ends_with(" a\r\n-b\r\n+c\r\n last\n${marker}")
+  let assert .Ok(applied) = try apply_unified(a, result)
+  assert bytes_eq(applied.view_of(), b)
+
+test "context zero splits changes and five joins them with clipped file edges" =
+  let a = "1\n2\n3\n4\n5\n6\n7\n8\n9\n"
+  let b = "1\nx\n3\n4\n5\n6\n7\ny\n9\n"
+  assert patch(a, b, .Unified, 0) == "--- old\n+++ new\n@@ -2,1 +2,1 @@\n-2\n+x\n@@ -8,1 +8,1 @@\n-8\n+y\n"
+  assert patch(a, b, .Unified, 5) == "--- old\n+++ new\n@@ -1,9 +1,9 @@\n 1\n-2\n+x\n 3\n 4\n 5\n 6\n 7\n-8\n+y\n 9\n"
+  let d = build_file_diff_with("x", a, b, 0, DiffOpts { context = 0 })
+  assert d.hunks.len() == 2 and d.rows[0].text == "@@ -2,1 +2,1 @@"
+
+test "context diff marks replacements and omits unchanged halves" =
+  let titles = "*** old\n--- new\n***************\n"
+  assert patch("a\nb\nc\n", "a\nB\nC\nc\n", .Context) ==
+    "${titles}*** 1,3 ****\n  a\n! b\n  c\n--- 1,4 ----\n  a\n! B\n! C\n  c\n"
+  assert patch("x\n", "x\ny\n", .Context, 0) == "${titles}*** 1 ****\n--- 2 ----\n+ y\n"
+  assert patch("x\n", "", .Context) == "${titles}*** 1 ****\n- x\n--- 0 ----\n"
+
+test "ed reverses commands, escapes terminator lines and RCS addresses original lines" =
+  let a = "a\nb\nc\nd\ne\nf\n"
+  let b = "first\na\nB\nc\nf\n"
+  assert patch(a, b, .Ed) == "4,5d\n2c\nB\n.\n0a\nfirst\n.\n"
+  assert patch(a, b, .Rcs) == "a0 1\nfirst\nd2 1\na2 1\nB\nd4 2\n"
+  assert patch("", ".\nnext\n", .Ed) == "0a\n..\n.\ns/^\\.\\././\na\nnext\n.\n"
+  assert patch("x\n", "y", .Rcs) == "d1 1\na1 1\ny"
+
+test "whitespace modes, case and blank filters use visible changes" =
+  let trailing = DiffOpts { space = .IgnoreTrailing }
+  let change = DiffOpts { space = .IgnoreChange }
+  let all_space = DiffOpts { space = .IgnoreAll }
+  assert show("a b\n", "a b \t\n", .Brief) == "Files old and new differ\n"
+  assert show("a b\n", "a b \t\n", .Brief, trailing) == ""
+  assert show("a b\n", "a\t  b\n", .Brief, trailing) != ""
+  assert show("a b\n", "a\t  b\n", .Brief, change) == ""
+  assert show("ab\n", "a b\n", .Brief, change) != ""
+  assert show("ab\n", " a b\n", .Brief, all_space) == ""
+  assert show("Foo\n", "FOO\n", .Stat, DiffOpts { ignore_case = true }) == ""
+  let blank = DiffOpts { ignore_blank = true, context = 0 }
+  assert show("x\n", "\nx\n", .Brief, blank) == ""
+  assert show("x\ny\n", "\nx\nz\n", .NumStat, blank) == "1\t1\tnew\n"
+  assert show("x\ny\n", "\nx\nz\n", .Patch { format = .Unified }, blank) == "--- old\n+++ new\n@@ -2,1 +3,1 @@\n-y\n+z\n"
+  let d = build_file_diff_with("x", "x\ny\n", "\nx\nz\n", 0, blank)
+  assert d.added == 1 and d.deleted == 1 and d.hunks.len() == 1
+  assert d.hunks[0].header == "@@ -2,1 +3,1 @@"
+
+test "large normalized comparisons preserve offsets and original bytes past common edges" =
+  let buf = Bytes.new()
+  for i in 0u64..1024u64
+    buf.push_str("unchanged ${i}\n")
+  let same = from_utf8_lossy(buf.view_of())
+  let a = "${same}Hello WORLD\nold\n${same}"
+  let b = "${same}hello  world \nNEW\n${same}"
+  let opts = DiffOpts { ignore_case = true, space = .IgnoreChange, context = 0 }
+  assert comparison_options(opts).normalizes()
+  let d = build_file_diff_with("x", a, b, 0, opts)
+  assert d.added == 1 and d.deleted == 1 and d.hunks[0].old_start == 1026
+  assert show(a, b, .Patch { format = .Unified }, opts).ends_with("@@ -1026,1 +1026,1 @@\n-old\n+NEW\n")
+
+test "summary modes, labels, binary equality and color policy" =
+  let opts = DiffOpts { label_old = .Some("before"), label_new = .Some("after") }
+  let unified = CliOutputMode.Patch { format = .Unified }
+  let plain = show("a\n", "b\n", unified, opts)
+  assert plain.starts_with("--- before\n+++ after\n") and not plain.contains("\u{1b}")
+  let ansi = show("a\n", "b\n", unified, opts, true)
+  assert ansi.contains("\u{1b}[31m-a\u{1b}[0m") and ansi.contains("\u{1b}[32m+b\u{1b}[0m")
+  assert show("a\n", "b\nc\n", .Stat) == " new | 3 ++-\n 1 file changed, 2 insertions(+), 1 deletion(-)\n"
+  assert show("a\n", "b\nc\n", .NumStat, opts, true) == "2\t1\tnew\n"
+  assert show("a", "b", .Brief, opts) == "Files before and after differ\n"
+  let bin : Vec u8 = [0u8, 1u8]
+  assert show(bin.view_of(), "x", unified) == "Binary files old and new differ\n"
+  assert show(bin.view_of(), "x", .NumStat) == "-\t-\tnew\n"
+  assert show(bin.view_of(), bin.view_of(), .Brief) == ""
+  for mode in [unified, CliOutputMode.Stat, CliOutputMode.NumStat, CliOutputMode.Brief]
+    assert show("same", "same", mode) == ""
+
+test "parsed patches keep labels, empty-side coordinates and missing newline across hunks" =
+  let raw = "--- orig\n+++ dst\n@@ -3,0 +4,1 @@\n+one\n@@ -10,1 +11,1 @@\n-ten\n+TEN\n\\ No newline at end of file\n"
+  let parsed = parse_patch("stdin", raw)
+  let out = Output { mode = .Patch { format = .Unified } }
+  out.append_patch(parsed, DiffOpts {})
+  assert from_utf8_lossy(out.bytes.view_of()) == raw
+  let script = Output { mode = .Patch { format = .Ed } }
+  script.append_patch(parsed, DiffOpts {})
+  assert from_utf8_lossy(script.bytes.view_of()) == "10c\nTEN\n.\n3a\none\n.\n"
+
+test "multi-file summaries include binary and metadata-only changes and skip ignored edits" =
+  let raw = "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-X\n+x\ndiff --git a/p b/p\nBinary files a/p and b/p differ\n"
+  let parsed = parse_patch("in.patch", raw)
+  let out = Output { mode = .Stat }
+  out.append_patch(parsed, DiffOpts { ignore_case = true })
+  out.append_file(.Staged, FileSummary { path = "renamed", status = .Renamed, old_path = .Some("old") }, "", "", DiffOpts {})
+  out.append_file(.WorkingTree, FileSummary { path = "new", status = .Untracked }, "", "a\nb\n", DiffOpts {})
+  out.finish()
+  assert from_utf8_lossy(out.bytes.view_of()) == " p | Bin\n renamed | 0\n new | 2 ++\n 3 files changed, 2 insertions(+), 0 deletions(-)\n"
+
+test "numstat quotes control characters and Git mode-only changes count as differences" =
+  let mode = FileSummary { path = "x", status = .Modified, old_mode = 0o100644, new_mode = 0o100755 }
+  let out = Output { mode = .Patch { format = .Unified } }
+  out.append_file(.WorkingTree, mode, "", "", DiffOpts {})
+  assert out.files == 1
+  assert from_utf8_lossy(out.bytes.view_of()) == "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n"
+  let result = format_file("a", "b\tc\nd", "", "x", DiffOpts {}, .NumStat, false)
+  assert from_utf8_lossy(result.view_of()) == "1\t0\t\"b\\tc\\nd\"\n"
+
+test "Git patches keep mode-only and subsequent content changes in separate files" =
+  let raw = "diff --git a/x b/x\nold mode 100644\nnew mode 100755\ndiff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+  let out = Output { mode = .Patch { format = .Unified } }
+  out.append_patch(parse_patch("stdin", raw), DiffOpts {})
+  assert from_utf8_lossy(out.bytes.view_of()) == raw
+  let parsed = parse_patch("stdin", out.bytes.view_of())
+  assert parsed.session.files.len() == 2 and parsed.session.files[0].new_mode == 0o100755
+  assert parsed.session.files[1].path == "y" and parsed.session.files[1].added == 1

@@ -2,6 +2,7 @@
 module bdiff_tui.tui_tests
 
 import bdiff_core.diff_view (build_file_diff)
+import bdiff_core.format_out (CliOutputMode)
 
 import bdiff_core.model (
   AlgoMode,
@@ -42,7 +43,8 @@ import bdiff_tui.draw (
 )
 
 import bdiff_tui.keys (ChordPrefix, KeyBuffer, KeyCtx, map_event)
-import std.sys (MemFs, write_text)
+import bdiff_tui.stdout (run_output)
+import std.sys (MemFs, Stdio, write_text)
 
 import terminal (
   Event,
@@ -772,3 +774,101 @@ test "v0.0.9 visual selection V+y copy, ranged note, help modal, resizable sideb
   assert app.contains("[unviewed]")
   let _ = send_key(mut s, mut kb, 63, 0)
   assert s.overlay == Overlay.None
+
+def cli_options(args : Vec str) -> CliOptions =
+  let assert .Run { options, .. } = parse_args(args, "bdiff")
+  options
+
+test "stdout aliases, format precedence, context numbers, labels and color" =
+  for flag in ["--patch", "--no-tui", "--stdout", "--format=unified", "--exit-code"]
+    assert cli_options([flag.clone()]).output_mode == .Patch { format = .Unified }
+  for flag in ["-c", "--context-format", "--format=context"]
+    assert cli_options([flag.clone(), "--patch"]).output_mode == .Patch { format = .Context }
+  for flag in ["-e", "--ed", "--format=ed"]
+    assert cli_options([flag.clone()]).output_mode == .Patch { format = .Ed }
+  for flag in ["-n", "--rcs", "--format=rcs"]
+    assert cli_options([flag.clone()]).output_mode == .Patch { format = .Rcs }
+  assert cli_options(["--stat", "--format", "context"]).output_mode == .Stat
+  assert cli_options(["--format=ed", "-q"]).output_mode == .Brief
+  assert cli_options(["--brief", "--patch"]).output_mode == .Brief
+  assert cli_options(["--numstat", "-n"]).output_mode == .NumStat
+  assert cli_options(["-U0"]).diff_opts.context == 0
+  assert cli_options(["-U5"]).diff_opts.context == 5
+  assert cli_options(["-U", "4"]).diff_opts.context == 4
+  assert cli_options(["--context", "6"]).diff_opts.context == 6
+  let o = cli_options(["--exit-code", "--context=7", "--label", "A name", "--label=B", "--color=always"])
+  assert o.exit_code and o.color == .Always and o.diff_opts.context == 7
+  assert o.diff_opts.label_old == .Some("A name") and o.diff_opts.label_new == .Some("B")
+  assert cli_options(["--color", "always", "--no-color"]).color == .Never
+  assert cli_options(["--color=auto"]).color == .Auto
+  for bad in ["-U", "-U-1", "--context=", "-U1x", "-U18446744073709551616", "--label", "--format", "--format=bad", "--color", "--color=maybe"]
+    assert parse_args([bad.clone()], "bdiff") is .BadArgs
+  assert parse_args(["--label=a", "--label=b", "--label=c"], "bdiff") is .BadArgs
+  assert parse_args(["--patch", "--", "-U9", "-i"], "bdiff") is .Run { target = .FilePair { .. }, .. }
+
+test "interactive flags retain their meanings alongside new comparison options" =
+  let o = cli_options(["-s", "-u", "-w", "-W", "-b", "--minimal", "--git-cli", "-T", "auto", "-U0", "-B", "-i"])
+  assert o.view_mode == .Unified and o.wrap_lines and o.watch and o.git_cli
+  assert o.theme_arg == "auto" and o.output_mode == CliOutputMode.Interactive
+  assert o.diff_opts == DiffOpts { context = 0, space = .IgnoreAll, algo = .Minimal, ignore_blank = true, ignore_case = true }
+  let long = cli_options(["--unified", "--split", "--wrap", "--watch", "--ignore-space", "--theme=auto", "--ignore-blank-lines", "--ignore-case"])
+  assert long.view_mode == .Split and long.wrap_lines and long.watch and long.theme_arg == "auto"
+  assert long.diff_opts.ignore_blank and long.diff_opts.ignore_case and long.diff_opts.space == .IgnoreAll
+  assert cli_options(["-Z"]).diff_opts.space == .IgnoreTrailing
+  assert cli_options(["--ignore-trailing-space"]).diff_opts.space == .IgnoreTrailing
+  assert cli_options(["--ignore-space-change"]).diff_opts.space == .IgnoreChange
+  assert cli_options(["--ignore-all-space"]).diff_opts.space == .IgnoreAll
+  for flag in ["--tracked", "-uno"]
+    assert parse_args([flag.clone()], "bdiff") is .Run { target = .WorkingTreeTracked, .. }
+  for flag in ["--staged", "--cached"]
+    assert parse_args([flag.clone()], "bdiff") is .Run { target = .Staged, .. }
+  let s = sample_state()
+  s.diff_opts = o.diff_opts.clone()
+  let _ = update(mut s, .ToggleDiffAlgorithm)
+  let _ = update(mut s, .ToggleIgnoreWhitespace)
+  assert s.diff_opts.context == 0 and s.diff_opts.ignore_blank and s.diff_opts.ignore_case
+  for shell in ["bash", "zsh", "fish"]
+    let assert .Some(script) = generate_completions(shell)
+    assert script.contains("context-format") and script.contains("numstat") and script.contains("exit-code")
+
+test "stdout runner needs no terminal and distinguishes equal, changed, ignored and missing inputs" =
+  provide MemFs, std.sys.Env.Empty, Stdio.Capture, std.sys.Process.Test, std.tasks.Tasks.Deterministic, std.os.Libc
+    write_text("a", "top\nold\n")?
+    write_text("b", "top\nOLD\n")?
+    let assert .Run { target, options } = parse_args(["--patch", "-U0", "a", "b"], "bdiff")
+    assert run_output(".", target, options) == 1
+    assert Stdio.Capture.stdout_text()? == "--- a\n+++ b\n@@ -2,1 +2,1 @@\n-old\n+OLD\n"
+    assert Stdio.Capture.stderr_text()? == ""
+    Stdio.Capture.clear_stdout()
+    assert run_output(".", target, cli_options(["--stat", "-i"])) == 0
+    assert run_output(".", .FilePair { old_path = "a", new_path = "a" }, options) == 0
+    assert run_output(".", .FilePair { old_path = "a", new_path = "missing" }, options) == 2
+    assert Stdio.Capture.stdout_text()? == ""
+    assert Stdio.Capture.stderr_text()?.contains("missing")
+
+test "stdout runner accepts patch stdin and patch files and propagates output failures" =
+  provide MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.Tasks.Deterministic, std.os.Libc
+    let raw = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n--- a/y\n+++ b/y\n@@ -1 +0,0 @@\n-deleted\n"
+    write_text("test.patch", raw)?
+    let options = cli_options(["--numstat"])
+    provide Stdio.Capture
+      Stdio.Capture.feed_text(raw)
+      assert run_output(".", .PatchStdin, options) == 1
+      assert Stdio.Capture.stdout_text()? == "1\t1\tx\n0\t1\ty\n"
+      Stdio.Capture.clear_stdout()
+      assert run_output(".", .PatchFile { path = "test.patch" }, options) == 1
+      assert Stdio.Capture.stdout_text()? == "1\t1\tx\n0\t1\ty\n"
+      assert Stdio.Capture.stderr_text()? == ""
+    provide Stdio.Full
+      assert run_output(".", .PatchFile { path = "test.patch" }, options) == 2
+
+test "empty patch input exits zero and malformed or truncated patches exit two" =
+  provide MemFs, std.sys.Env.Empty, Stdio.Capture, std.sys.Process.Test, std.tasks.Tasks.Deterministic, std.os.Libc
+    let options = cli_options(["--patch"])
+    assert run_output(".", .PatchStdin, options) == 0
+    Stdio.Capture.feed_text("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n")
+    assert run_output(".", .PatchStdin, options) == 2
+    write_text("bad.patch", "not a patch\n")?
+    assert run_output(".", .PatchFile { path = "bad.patch" }, options) == 2
+    assert Stdio.Capture.stdout_text()? == ""
+    assert Stdio.Capture.stderr_text()?.contains("invalid patch")

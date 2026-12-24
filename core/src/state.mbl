@@ -528,13 +528,13 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       if s.is_patch_mode then s.status_msg = "Patch input is pre-diffed"
       else
         let next = if s.diff_opts.space == .Exact then SpaceMode.IgnoreAll else SpaceMode.Exact
-        s.diff_opts = DiffOpts { space = next, algo = s.diff_opts.algo }
+        s.diff_opts.space = next
         return invalidate_for_opts(mut s, if next == .Exact then "Whitespace: exact" else "Whitespace: ignore all")
     .ToggleDiffAlgorithm ->
       if s.is_patch_mode then s.status_msg = "Patch input is pre-diffed"
       else
         let next = if s.diff_opts.algo == .Standard then AlgoMode.Minimal else AlgoMode.Standard
-        s.diff_opts = DiffOpts { space = s.diff_opts.space, algo = next }
+        s.diff_opts.algo = next
         return invalidate_for_opts(mut s, if next == .Standard then "Diff algorithm: standard" else "Diff algorithm: minimal")
     .CycleTheme          -> set_theme(mut s, next_builtin_theme(s.theme.name))
     .SetTheme { preset } -> set_theme(mut s, Theme.from_preset(preset))

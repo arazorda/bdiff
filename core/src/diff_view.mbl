@@ -253,7 +253,7 @@ pub def display_line_at(raw : [u8], offsets : Vec u64, idx : u64) -> str =
 --- Keep the same context on both sides as Blood's unified diff. Normalized
 --- comparisons still need the full input to align whitespace-only changes.
 def compare_lines(a, b : [u8], opts : DiffLibOptions, context : u64) -> (u64, Comparison) =
-  if a.len + b.len < 4096 or opts.normalizes() then
+  if a.len + b.len < 4096 or opts.normalizes() or opts.ignore_blank then
     (0u64, compare(a, b, opts, context))
   else
     let w = window(a, b, context_gap(context))
@@ -379,20 +379,47 @@ def rebuild_with_gaps(mut loaded : LoadedFileDiff, move next_gaps : Vec ContextG
   loaded.hunks = hunks
   loaded.split_rows = split_rows
 
---- Computes line-level diff rows, intraline word spans, split rows, hunk anchors, and expandable
---- context gaps using configurable whitespace and algorithm `opts`.
-pub def build_file_diff_with(path : str, old_bytes, new_bytes : [u8], context : u64, opts : DiffOpts) -> LoadedFileDiff =
-  if is_binary(old_bytes) or is_binary(new_bytes) then return LoadedFileDiff.binary(path)
-  let lib_opts = DiffLibOptions {
+--- Shared comparison settings for interactive rows and scriptable output.
+pub def comparison_options(opts : DiffOpts) -> DiffLibOptions =
+  DiffLibOptions {
     space = case opts.space of
-      SpaceMode.Exact     -> Space.Exact
-      SpaceMode.IgnoreAll -> Space.All,
+      SpaceMode.Exact          -> Space.Exact
+      SpaceMode.IgnoreTrailing -> Space.Trailing
+      SpaceMode.IgnoreChange   -> Space.Change
+      SpaceMode.IgnoreAll      -> Space.All,
+    ignore_case = opts.ignore_case,
+    ignore_blank = opts.ignore_blank,
     algorithm = case opts.algo of
       AlgoMode.Standard -> Algorithm.Standard
       AlgoMode.Minimal  -> Algorithm.Minimal,
   }
+
+--- Blank-only changes outside visible hunks may hide unequal numbers of lines.
+def visible_gaps(cmp : Comparison, a, b : [u8], context : u64) -> Vec ContextGap =
+  let gaps : Vec ContextGap = []
+  let at : u64 = 0
+  let ai : u64 = 0
+  let bi : u64 = 0
+  while cmp.next(a, b, context, mut at) is .Some(h)
+    if ai < h.a0 or bi < h.b0 then
+      gaps.push(ContextGap { old_start = ai, old_end = h.a0, new_start = bi, new_end = h.b0 })
+    ai = h.a1
+    bi = h.b1
+  let an = offset_line_count(cmp.left)
+  let bn = offset_line_count(cmp.right)
+  if ai < an or bi < bn then
+    gaps.push(ContextGap { old_start = ai, old_end = an, new_start = bi, new_end = bn })
+  gaps
+
+--- Computes line-level diff rows, intraline word spans, split rows, hunk anchors, and expandable
+--- context gaps using configurable whitespace and algorithm `opts`.
+pub def build_file_diff_with(path : str, old_bytes, new_bytes : [u8], context : u64, opts : DiffOpts) -> LoadedFileDiff =
+  if is_binary(old_bytes) or is_binary(new_bytes) then
+    if bytes_eq(old_bytes, new_bytes) then return LoadedFileDiff.notice(path, "No text differences")
+    return LoadedFileDiff.binary(path)
+  let lib_opts = comparison_options(opts)
   let (base, cmp) = compare_lines(old_bytes, new_bytes, lib_opts, context)
-  let st = stats(cmp.edits.view_of())
+  let st = if opts.ignore_blank then cmp.visible_stats(old_bytes, new_bytes) else stats(cmp.edits.view_of())
   if st.added == 0 and st.deleted == 0 then return LoadedFileDiff.notice(path, "No text differences")
   let old_offsets = compute_line_offsets(old_bytes)
   let new_offsets = compute_line_offsets(new_bytes)
@@ -401,7 +428,7 @@ pub def build_file_diff_with(path : str, old_bytes, new_bytes : [u8], context : 
   let max_line = if old_n > new_n then old_n else new_n
   let tail = old_n - base - offset_line_count(cmp.left)
   let raw_edits = convert_edits(cmp.edits, base, tail, old_n, new_n)
-  let gaps = initial_gaps(raw_edits, context)
+  let gaps = if opts.ignore_blank then visible_gaps(cmp, old_bytes, new_bytes, context) else initial_gaps(raw_edits, context)
   let (rows, hunks, split_rows) = materialize_from_gaps(old_bytes, new_bytes, old_offsets, new_offsets, raw_edits, gaps)
   LoadedFileDiff {
     path = path.clone(),
@@ -437,7 +464,7 @@ pub def expand_gap(mut loaded : LoadedFileDiff, gap_idx, step : u64) -> bool =
   let next_gaps : Vec ContextGap = []
   for i in 0u64..loaded.gaps.len()
     if i != gap_idx then next_gaps.push(loaded.gaps[i])
-    else if hidden > step then
+    else if hidden > step and g.old_end - g.old_start == g.new_end - g.new_start then
       let top_r = if is_top then 0u64 else if is_bottom then step else if step == 1 then 1u64 else step / 2
       let bot_r = step - top_r
       next_gaps.push(ContextGap {

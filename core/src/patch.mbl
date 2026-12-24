@@ -119,6 +119,8 @@ record FileAcc
   status         : FileStatus = .Modified
   old_path       : str = ""
   new_path       : str = ""
+  old_label      : str = ""
+  new_label      : str = ""
   has_old_hdr    : bool = false
   is_binary      : bool = false
   in_binary_body : bool = false
@@ -155,6 +157,7 @@ def flush_file(move acc : FileAcc, mut summaries : Vec FileSummary, mut diffs : 
       let hunks = acc.hunks
       let split_rows = build_split_rows(mut rows, mut hunks)
       LoadedFileDiff { path = path.clone(), is_binary = false, added = acc.added, deleted = acc.deleted, max_line = acc.max_line, rows, split_rows, hunks }
+  if acc.has_old_hdr then loaded.labels = .Some((acc.old_label, acc.new_label))
   summaries.push(FileSummary {
     path,
     status,
@@ -174,12 +177,28 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
   let summaries : Vec FileSummary = []
   let diffs : Vec LoadedFileDiff = []
   let acc = FileAcc {}
+  -- Interactive callers can still inspect a partial patch. Scripted callers
+  -- must distinguish a truncated hunk or unrecognized input from no changes.
+  let malformed = false
+  let git_headers = false
+  let old_left : u64 = 0
+  let new_left : u64 = 0
   let cursor = patch_rows(raw)
   while cursor.next() is .Some(prow)
+    if old_left > 0 or new_left > 0 then
+      case prow of
+        .Context { .. } ->
+          old_left -= 1
+          new_left -= 1
+        .Delete { .. } -> old_left -= 1
+        .Add { .. } -> new_left -= 1
+        .NoNewline { .. } -> ()
+        _ -> malformed = true
     case prow of
       PatchRow.Meta { text, .. } ->
         let line = text.slice(raw)
         if starts_with(line, b"diff --git ") then
+          git_headers = true
           flush_file(move acc, mut summaries, mut diffs)
           let (old_p, new_p) = parse_diff_git_paths(line[11..line.len])
           acc = FileAcc { active = true, old_path = old_p, new_path = new_p }
@@ -217,15 +236,20 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
         acc.has_old_hdr = true
         acc.in_binary_body = false
         let lbl = parse_file_label(label.slice(raw))
+        acc.old_label = lbl.clone()
         if lbl == "/dev/null" then acc.status = .Added
         else if acc.status != .Renamed and acc.status != .Copied then acc.old_path = strip_side_prefix(lbl, "a/")
       PatchRow.NewFile { label, .. } ->
         acc.active = true
         let lbl = parse_file_label(label.slice(raw))
+        acc.new_label = lbl.clone()
         if lbl == "/dev/null" then acc.status = .Deleted
         else acc.new_path = strip_side_prefix(lbl, "b/")
       PatchRow.HunkHeader { header, section, .. } ->
         acc.active = true
+        old_left = header.a_count
+        new_left = header.b_count
+        if old_left > std.u64.MAX - header.a_start or new_left > std.u64.MAX - header.b_start then malformed = true
         let base_hdr = format_hunk_header(header.a_start, header.a_count, header.b_start, header.b_count)
         let sec = section.slice(raw)
         let full_hdr = if sec.len > 0 then "${base_hdr} ${from_utf8_lossy(sec)}" else base_hdr
@@ -246,12 +270,16 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
           acc.added += 1
           if new_line > acc.max_line then acc.max_line = new_line
           acc.rows.push(DiffRow { kind = .Added, new_line = .Some(new_line), text = from_utf8_lossy(text.slice(raw)) })
-      PatchRow.NoNewline { .. } -> ()
+      PatchRow.NoNewline { .. } ->
+        if not acc.rows.is_empty() then acc.rows[acc.rows.len() - 1].no_newline = true
   flush_file(move acc, mut summaries, mut diffs)
+  if old_left > 0 or new_left > 0 or (raw.len > 0 and summaries.is_empty()) then malformed = true
   let target : DiffTarget = if title == "stdin" then .PatchStdin else .PatchFile { path = title.clone() }
   ParsedPatch {
     session = DiffSession { title = title.clone(), repo_root = "", target, files = summaries },
     diffs,
+    malformed,
+    git_headers,
   }
 
 def parse_pr_title_inner(json_text, fallback_ref : str) -> str

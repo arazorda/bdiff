@@ -1,20 +1,24 @@
 --- Shared CLI argument parsing, help formatting, and theme resolution for `bdiff` and `bdiff-gui`.
 module bdiff_shell.cli
 
+import bdiff_core.format_out (CliOutputMode, OutputFormat)
 import bdiff_core.highlight (Theme, ThemeError, builtin_theme, builtin_theme_names, parse_vscode_theme)
 import bdiff_core.model (DiffOpts, DiffTarget, VERSION, ViewMode)
 import std.num (parse_u64)
-import std.sys (Env, Fs, IoError)
+import std.sys (ColorMode, Env, Fs, IoError)
 import std.text (ascii_lower_str, eq_ignore_ascii_case)
 
 --- Display, theme, and diff options parsed from CLI flags.
 pub record CliOptions
-  pub view_mode  : ViewMode = .Unified
-  pub wrap_lines : bool = false
-  pub watch      : bool = false
-  pub git_cli    : bool = false
-  pub diff_opts  : DiffOpts = DiffOpts {}
-  pub theme_arg  : str = ""
+  pub view_mode   : ViewMode = .Unified
+  pub wrap_lines  : bool = false
+  pub watch       : bool = false
+  pub git_cli     : bool = false
+  pub diff_opts   : DiffOpts = DiffOpts {}
+  pub output_mode : CliOutputMode = .Interactive
+  pub color       : ColorMode = .Auto
+  pub exit_code   : bool = false
+  pub theme_arg   : str = ""
   deriving Eq, Show
 
 --- Parsed CLI command shared by both frontends.
@@ -36,6 +40,45 @@ pub data ReloadBackend
 
 --- Returns `<bin_name> <VERSION>`.
 pub def version_string(bin_name : str) -> str = "${bin_name} ${VERSION}"
+
+def select_format(mut opts : CliOptions, format : OutputFormat) =
+  if opts.output_mode is .Interactive | .Patch { .. } then opts.output_mode = .Patch { format }
+
+def value_flag(a : str) -> Option (str, Option str) =
+  if a.starts_with("-U") and a.len() > 2 then return .Some(("-U", .Some(a[2..a.len()].clone())))
+  if a == "-U" then return .Some(("-U", .None))
+  for flag in ["--context", "--label", "--color", "--format"]
+    if a == flag then return .Some((flag.clone(), .None))
+    if a.starts_with(flag) and a.len() > flag.len() and a.byte(flag.len()) == '=' then
+      return .Some((flag.clone(), .Some(a[flag.len() + 1..a.len()].clone())))
+  .None
+
+def set_value(mut opts : CliOptions, flag, val : str) -> Option str =
+  case flag of
+    "-U" | "--context" ->
+      let n = try parse_u64(val)?
+      catch
+        Malformed { .. } | std.Overflow { .. } -> return .Some("${flag} requires a non-negative line count")
+      opts.diff_opts.context = n
+    "--label" ->
+      if opts.diff_opts.label_old is .None then opts.diff_opts.label_old = .Some(val.clone())
+      else if opts.diff_opts.label_new is .None then opts.diff_opts.label_new = .Some(val.clone())
+      else return .Some("--label may be specified at most twice")
+    "--color" ->
+      case val of
+        "auto"   -> opts.color = .Auto
+        "always" -> opts.color = .Always
+        "never"  -> opts.color = .Never
+        _        -> return .Some("--color expects auto, always, or never")
+    "--format" ->
+      case val of
+        "unified" -> select_format(mut opts, .Unified)
+        "context" -> select_format(mut opts, .Context)
+        "ed"      -> select_format(mut opts, .Ed)
+        "rcs"     -> select_format(mut opts, .Rcs)
+        _         -> return .Some("--format expects unified, context, ed, or rcs")
+    _ -> return .Some("unknown option: ${flag}")
+  .None
 
 --- Parses command-line arguments (excluding `argv[0]`) into a `CliCmd`.
 pub def parse_args(args : Vec str, bin_name : str) -> CliCmd =
@@ -74,7 +117,44 @@ pub def parse_args(args : Vec str, bin_name : str) -> CliCmd =
         "-W" | "--watch" ->
           opts.watch = true
           continue
-        "-b" | "--ignore-space" ->
+        "--patch" | "--no-tui" | "--stdout" | "--exit-code" ->
+          if a == "--exit-code" then opts.exit_code = true
+          if opts.output_mode == .Interactive then select_format(mut opts, .Unified)
+          continue
+        "-c" | "--context-format" ->
+          select_format(mut opts, .Context)
+          continue
+        "-e" | "--ed" ->
+          select_format(mut opts, .Ed)
+          continue
+        "-n" | "--rcs" ->
+          select_format(mut opts, .Rcs)
+          continue
+        "--stat" ->
+          opts.output_mode = .Stat
+          continue
+        "--numstat" ->
+          opts.output_mode = .NumStat
+          continue
+        "-q" | "--brief" ->
+          opts.output_mode = .Brief
+          continue
+        "--no-color" ->
+          opts.color = .Never
+          continue
+        "-B" | "--ignore-blank-lines" ->
+          opts.diff_opts.ignore_blank = true
+          continue
+        "-i" | "--ignore-case" ->
+          opts.diff_opts.ignore_case = true
+          continue
+        "-Z" | "--ignore-trailing-space" ->
+          opts.diff_opts.space = .IgnoreTrailing
+          continue
+        "--ignore-space-change" ->
+          opts.diff_opts.space = .IgnoreChange
+          continue
+        "-b" | "--ignore-space" | "--ignore-all-space" ->
           opts.diff_opts.space = .IgnoreAll
           continue
         "--minimal" ->
@@ -97,6 +177,15 @@ pub def parse_args(args : Vec str, bin_name : str) -> CliCmd =
           positionals.push("-")
           continue
         _ ->
+          if value_flag(a) is .Some((flag, attached)) then
+            let val = case attached of
+              .Some(v) -> v
+              .None ->
+                if i >= args.len() then return .BadArgs { message = "${flag} requires a value" }
+                i += 1
+                args[i - 1].clone()
+            if set_value(mut opts, flag, val) is .Some(msg) then return .BadArgs { message = msg }
+            continue
           if a.starts_with("--completions=") then
             let val = a[14..a.len()]
             if val.is_empty() then
@@ -111,6 +200,8 @@ pub def parse_args(args : Vec str, bin_name : str) -> CliCmd =
           if a.starts_with("-") then
             return .BadArgs { message = "unknown option: ${a} (run `${bin_name} --help` for usage)" }
     positionals.push(a.clone())
+  if bin_name == "bdiff-gui" and opts.output_mode != .Interactive then
+    return .BadArgs { message = "use bdiff for non-interactive output" }
   if staged then
     if not positionals.is_empty() then
       return .BadArgs { message = "unexpected argument after --staged: ${positionals[0]} (run `${bin_name} --help` for usage)" }
@@ -181,7 +272,25 @@ pub def format_help(bin_name : str, is_gui : bool) -> str =
   out.push("    -u, --unified           start in unified diff view (default)\n")
   out.push("    -w, --wrap              enable soft line wrapping\n")
   out.push("    -W, --watch             live-reload working tree / git diffs on file changes\n")
-  out.push("    -b, --ignore-space      ignore all whitespace changes\n")
+  out.push("    -U N, -UN, --context=N  unchanged lines around each change (default 3)\n")
+  out.push("    -Z, --ignore-trailing-space   ignore whitespace at line ends\n")
+  out.push("    --ignore-space-change   ignore changes in the amount of whitespace\n")
+  out.push("    -b, --ignore-space, --ignore-all-space   ignore all whitespace changes\n")
+  out.push("    -B, --ignore-blank-lines   skip blank-only changes\n")
+  out.push("    -i, --ignore-case       ignore ASCII case changes\n")
+  if not is_gui then
+    out.push("    --label TEXT            override old label, repeat for new label\n")
+    out.push("    --patch, --no-tui, --stdout   write a unified patch to stdout\n")
+    out.push("    --format FORMAT         write unified, context, ed or rcs output\n")
+    out.push("    -c, --context-format    write a context diff\n")
+    out.push("    -e, --ed                write a reverse-order ed script\n")
+    out.push("    -n, --rcs               write RCS commands\n")
+    out.push("    --stat, --numstat       print a histogram or tab-separated counts\n")
+    out.push("    -q, --brief             report only which files differ\n")
+    out.push("    --color WHEN, --no-color   auto (default), always or never\n")
+    out.push("    --exit-code             enable stdout mode (defaults to --patch)\n")
+    out.push("    All stdout modes exit 0 for no changes, 1 for differences, 2 for errors.\n")
+    out.push("    Use - as the target to read a patch from stdin.\n")
   out.push("    --minimal               use minimal diff algorithm\n")
   out.push("    --git-cli               force git CLI diff backend (also automatic for reftable/unsupported repos)\n\n")
   out.push("  environment:\n")

@@ -133,7 +133,7 @@ priv fn launch_tui(mut sh: ShellState, options: bdiff_shell.cli.CliOptions, enab
     let _ = bdiff_core.state.update(mut sh.app, .SetViewMode { mode: options.view_mode })
     sh.app.wrap_lines = options.wrap_lines
     sh.app.watching = enable_watch
-    sh.app.diff_opts = options.diff_opts
+    sh.app.diff_opts = options.diff_opts.clone()
     let title = "bdiff — ${bdiff_tui.draw.sanitize_single_line(sh.app.session.title)}"
     let caps = terminal.caps_from_env()
     sh.mux = caps.mux
@@ -275,6 +275,8 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
             2
         }
         .Run { target, options } => {
+            let cwd = std.sys.Fs.resolve(".") ?? "."
+            if options.output_mode != .Interactive { return bdiff_tui.stdout.run_output(cwd, target, options) }
             let (resolved_theme, auto_theme) = match bdiff_shell.cli.resolve_theme_spec(options.theme_arg) {
                 .Ok(pair) => move pair,
                 .Err(msg) => {
@@ -282,7 +284,6 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
                     return 2
                 }
             }
-            let cwd = std.sys.Fs.resolve(".") ?? "."
             if target is .PatchStdin {
                 return run_stdin_patch(true, options, move resolved_theme, auto_theme, cwd)
             }
@@ -305,7 +306,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
                     let has_files = !session.files.is_empty()
                     let watch_ok = options.watch && !session.repo_root.is_empty()
                     let app = bdiff_core.state.AppState.new(move session, move resolved_theme)
-                    app.diff_opts = options.diff_opts
+                    app.diff_opts = options.diff_opts.clone()
                     let sh = ShellState { cwd: cwd.clone(), app, auto_theme }
                     if has_files { bdiff_shell.ops.load_file_into_app(mut sh.app, 0) }
                     launch_tui(mut sh, options, watch_ok, async_untracked)

@@ -6,6 +6,7 @@ import bdiff_core.model (
   DiffOpts,
   DiffSession,
   DiffTarget,
+  FileSummary,
   LoadedFileDiff,
   ParsedPatch,
 )
@@ -14,7 +15,6 @@ import bdiff_core.patch (format_pr_title, parse_patch)
 import bdiff_core.review (resolve_conflict_block)
 
 import bdiff_core.source (
-  DEFAULT_CONTEXT,
   SourceError,
   load_file_diff_with,
   load_patch_file,
@@ -143,6 +143,42 @@ pub def resolve_conflict_file(
         fail GitOpError.Failed { message = "cannot write '${p}': ${kind.message()}" }
   if wrote then "Resolved conflict #${block_idx + 1}" else "Conflict unchanged"
 
+def git_text(cwd : str, move args : Vec str) -> str
+  needs Process
+  fails GitOpError =
+  let cmd = Command {
+    program = "git", args, cwd = cwd.clone(),
+    stdout = Stream.Capture, stderr = Stream.Capture, timeout_ns = 30_000_000_000u64,
+  }
+  let result = try run_bytes(cmd, 0)?
+  catch IoError { kind, path } -> fail GitOpError.Failed { message = "git CLI failed (${path}): ${kind.message()}" }
+  if result.status != Exit.Code { code = 0 } then
+    fail GitOpError.Failed { message = from_utf8_lossy(result.stderr).trim().clone() }
+  from_utf8_lossy(result.stdout)
+
+--- Git diff omits untracked paths. Ask Git for the same ignore-filtered set
+--- even when the native repo reader is unavailable (e.g. reftable).
+pub def git_untracked_session(cwd : str) -> DiffSession
+  needs Process
+  fails GitOpError =
+  let root = git_text(cwd, ["rev-parse", "--show-toplevel"])?
+  if root.ends_with("\n") then root = root[0..root.len() - 1].clone()
+  let paths = git_text(root, ["ls-files", "--others", "--exclude-standard", "-z"])?
+  let files : Vec FileSummary = []
+  for path in paths.split("\u{0}")
+    if not path.is_empty() then files.push(FileSummary { path = path.clone(), status = .Untracked })
+  DiffSession { title = "Untracked files", repo_root = root, target = .WorkingTree, files }
+
+def git_diff_flags(mut args : Vec str, opts : DiffOpts) =
+  args.push("--unified=${opts.context}")
+  case opts.space of
+    .Exact          -> ()
+    .IgnoreTrailing -> args.push("--ignore-space-at-eol")
+    .IgnoreChange   -> args.push("-b")
+    .IgnoreAll      -> args.push("-w")
+  if opts.ignore_blank then args.push("--ignore-blank-lines")
+  if opts.algo == .Minimal then args.push("--minimal")
+
 --- Fallback diff loader invoking the system `git` CLI (for `--git-cli`, reftable, or unborn repos).
 pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> ParsedPatch
   needs Process
@@ -171,8 +207,7 @@ pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> Pa
     args.push("--root")
   args.push("--no-color")
   args.push("-M")
-  if opts.space == .IgnoreAll then args.push("-w")
-  if opts.algo == .Minimal then args.push("--minimal")
+  git_diff_flags(mut args, opts)
   for e in extra
     args.push(e.clone())
   let cmd = Command {
@@ -193,8 +228,7 @@ pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> Pa
   let detail = from_utf8_lossy(out.stderr).trim()
   if subcmd == "diff" and (target is .WorkingTree | .WorkingTreeTracked) then
     let retry_args : Vec str = ["-C", cwd.clone(), "diff", "--no-color", "-M"]
-    if opts.space == .IgnoreAll then retry_args.push("-w")
-    if opts.algo == .Minimal then retry_args.push("--minimal")
+    git_diff_flags(mut retry_args, opts)
     let retry_cmd = Command {
       program = "git",
       args = retry_args,
@@ -280,8 +314,8 @@ pub def open_initial_session(cwd : str, target : DiffTarget, options : CliOption
     return case try fallback_git_diff(cwd, target, options.diff_opts) of
       .Ok(parsed) -> .Ok(.Preloaded { parsed, backend = .GitCli { target = target.clone() }, status_msg = "Loaded via git CLI" })
       .Err(GitOpError.Failed { message }) -> .Err(message)
-  let async_untracked = target is .WorkingTree
-  let load_res = if target is .WorkingTree | .WorkingTreeTracked then
+  let async_untracked = (target is .WorkingTree) and options.output_mode == .Interactive
+  let load_res = if async_untracked or target is .WorkingTreeTracked then
     try load_working_tree_tracked(cwd)
   else
     try load_session(cwd, target)
@@ -307,7 +341,7 @@ pub def open_initial_session(cwd : str, target : DiffTarget, options : CliOption
 --- Loads file `idx` into `app` (catching source errors cleanly into an inline notice row).
 pub def load_file_into_app(mut app : AppState, idx : u64)
   needs Fs =
-  case try load_file_diff_with(app.session, idx, DEFAULT_CONTEXT, app.diff_opts) of
+  case try load_file_diff_with(app.session, idx, app.diff_opts.context, app.diff_opts) of
     .Ok(loaded) -> apply_loaded_diff(mut app, idx, move loaded)
     .Err(err) ->
       let path = if idx < app.session.files.len() then app.session.files[idx].path.clone() else ""
@@ -326,7 +360,7 @@ pub def reload_app_session(mut app : AppState, cwd : str, backend : ReloadBacken
           let th = app.theme.clone()
           let vm = app.view_mode
           let wr = app.wrap_lines
-          let dopts = app.diff_opts
+          let dopts = app.diff_opts.clone()
           let watching = app.watching
           let next_app = AppState.from_patch_reloadable(move parsed.session, move parsed.diffs, move th)
           next_app.view_mode = vm
