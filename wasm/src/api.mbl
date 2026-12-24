@@ -118,7 +118,7 @@ def run(action : Action, input : [u8], mut out : [u8]) -> u32 =
   copy_result(w.view_of(), mut out)
 
 @export("bdiff_wasm_version")
-pub def version(mut out : [u8]) -> u32 = copy_result(b"\"0.3.0\"", mut out)
+pub def version(mut out : [u8]) -> u32 = copy_result(b"\"0.3.1\"", mut out)
 
 @export("bdiff_wasm_themes")
 pub def themes(mut out : [u8]) -> u32 =

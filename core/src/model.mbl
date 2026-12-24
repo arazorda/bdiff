@@ -4,7 +4,7 @@ module bdiff_core.model
 import git (Oid)
 
 --- Single source of truth for workspace CLI and GUI versions.
-pub const VERSION : str = "0.3.0"
+pub const VERSION : str = "0.3.1"
 
 --- Maximum input size for standalone and working-tree files (64 MiB).
 pub const MAX_FILE_BYTES : u64 = 67_108_864

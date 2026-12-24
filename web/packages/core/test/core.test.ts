@@ -32,7 +32,7 @@ test("the shipped module has no imports and supports bytes, modules and URLs", a
     new URL("data:application/octet-stream;base64," + bytes.toString("base64")),
   ]) {
     await initBdiff(source);
-    expect(getVersion()).toBe("0.3.0");
+    expect(getVersion()).toBe("0.3.1");
   }
 });
 
@@ -47,7 +47,7 @@ test("short buffers remain untouched and return the exact required length", asyn
     expect(length).toBe(7);
     expect(new Uint8Array(e.memory.buffer)[p]).toBe(42);
     expect(e.bdiff_wasm_version(p, length)).toBe(length);
-    expect(Buffer.from(e.memory.buffer, p, length).toString()).toBe('"0.3.0"');
+    expect(Buffer.from(e.memory.buffer, p, length).toString()).toBe('"0.3.1"');
   } finally {
     e.blood_free(p, 16);
   }

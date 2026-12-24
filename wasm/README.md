@@ -12,7 +12,7 @@ Run `./scripts/build-wasm.sh` at the repository root. The workspace member depen
 
 | Export | Request | JSON response |
 | --- | --- | --- |
-| `bdiff_wasm_version` | None | `"0.3.0"` |
+| `bdiff_wasm_version` | None | `"0.3.1"` |
 | `bdiff_wasm_themes` | None | Array of full palettes |
 | `bdiff_wasm_diff_files` | `{path, oldText, newText, context?, ignoreSpace?, ignoreCase?, minimal?, intralineMode?, theme?}` | `FileDiff` |
 | `bdiff_wasm_parse_patch` | `{patch, intralineMode?, theme?}` | `{files: FileDiff[]}` |

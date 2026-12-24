@@ -1,4 +1,4 @@
-# bdiff (v0.3.0)
+# bdiff (v0.3.1)
 
 A fast, Pierre-inspired terminal, native GPU & embeddable WebAssembly/React diff viewer written in [blood-ml](https://github.com/anomalyco/blood) with a strict `core` + `shell` + `tui` + `gui` + `wasm` architecture so every frontend shares 100% of `bdiff_core`.
 
@@ -8,6 +8,8 @@ A fast, Pierre-inspired terminal, native GPU & embeddable WebAssembly/React diff
 
 ## Features
 
+- **Wrapped split polish, GUI highlights & cross-frontend layout fixes (`v0.3.1`)**:
+  - Neutral filler beneath shorter wrapped split cells across GUI, TUI, and React; bounded hanging indentation with gutter continuation markers; fixed GUI intraline & search background highlights; fixed bottom viewport clipping, split inline notes, clicked conflict-block resolution, light-theme contrast, and React split keyboard nav
 - **Embeddable WebAssembly core, TypeScript SDK & React components (`v0.3.0`)**:
   - **Zero-import Blood WASM core (`wasm/`)** — compiles `bdiff_core` to `wasm32-unknown-unknown` (`scripts/build-wasm.sh` → `web/packages/core/wasm/bdiff.wasm`), exposing diffing, multi-file patch parsing, 30-language syntax highlighting, unified patch application, and themes
   - **Typed JS/TS SDK (`@bdiff/core`) & React library (`@bdiff/react`)** — `<DiffViewer>`, `<MultiFileDiffViewer>`, and `<FileTree>` with unified/split views, line & Shift-click range selection, custom annotation renderers, theme API, and callbacks

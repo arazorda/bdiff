@@ -1,6 +1,6 @@
 {
   "name": "@bdiff/react",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "license": "MIT",
   "type": "module",
   "exports": {
@@ -17,7 +17,7 @@
     "*.css"
   ],
   "dependencies": {
-    "@bdiff/core": "^0.3.0"
+    "@bdiff/core": "^0.3.1"
   },
   "peerDependencies": {
     "react": ">=18"
