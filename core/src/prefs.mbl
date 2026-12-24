@@ -110,12 +110,12 @@ pub def load_prefs(path : str) -> Result UserPrefs str
 pub def save_prefs(path : str, p : UserPrefs) -> Result () str
   needs Fs =
   if path.is_empty() then return .Err("No config path available. Set BDIFF_CONFIG or HOME")
-  let dir =
-    try std.path.parent(path)?
+  let parent : Option str =
+    try .Some(std.path.parent(path)?)
     catch
-      NotFound { .. } -> ""
+      NotFound { .. } -> .None
   try
-    if not dir.is_empty() then Fs.make_dir_all(dir)?
+    if parent is .Some(dir) and not dir.is_empty() then Fs.make_dir_all(dir)?
     Fs.write_atomic(path, prefs_json(p))?
     .Ok(())
   catch

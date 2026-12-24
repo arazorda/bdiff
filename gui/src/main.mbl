@@ -53,7 +53,6 @@ import bdiff_shell.ops (
 
 import std.bytes (Bytes)
 import std.sys (Env, Fs, Host, IoError, Process, Stdio)
-import std.tasks (Tasks)
 import ui (Cmds, View, WindowHost)
 
 const INIT_W : f32 = 1280.0
@@ -304,7 +303,7 @@ def read_all_stdin() -> Bytes
   out
 
 def run_cli(args : Vec str) -> u8
-  needs Fs, Env, Stdio, Process, Tasks, WindowHost =
+  needs Fs, Env, Stdio, Process, WindowHost =
   case resolve_args(args, "bdiff-gui") of
     .Help       -> write_stdout(format_help("bdiff-gui", true))
     .Version    -> write_stdout("${version_string("bdiff-gui")}\n")
@@ -354,5 +353,5 @@ def run_cli(args : Vec str) -> u8
           launch_window(move st, options)
 
 pub def main() -> u8 =
-  provide Host, std.tasks.PoolTasks, WindowHost
+  provide Host, WindowHost
     run_cli(std.os.args())

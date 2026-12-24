@@ -26,7 +26,7 @@ import bdiff_core.source (
   worktree_file_path,
 )
 
-import bdiff_core.state (AppState, apply_loaded_diff, apply_persisted_review, apply_session, snapshot_review)
+import bdiff_core.state (AppState, apply_loaded_diff, apply_session)
 import bdiff_shell.cli (CliOptions, ReloadBackend)
 
 import std.json (Cursor)

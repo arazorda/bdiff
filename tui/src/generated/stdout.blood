@@ -29,7 +29,7 @@ priv fn write_session(mut out: bdiff_core.format_out.Output, session: bdiff_core
 
 /// Exit status depends on reportable changes, even for empty scripts or
 /// suppressed hunks. A failed read, comparison or write is always trouble.
-pub fn run_output(cwd: str, target: bdiff_core.model.DiffTarget, options: bdiff_shell.cli.CliOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+pub fn run_output(cwd: str, target: bdiff_core.model.DiffTarget, options: bdiff_shell.cli.CliOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } {
     let out = bdiff_core.format_out.Output { mode: options.output_mode, color: options.color.is_enabled(1) }
     try {
         if target is .PatchStdin {

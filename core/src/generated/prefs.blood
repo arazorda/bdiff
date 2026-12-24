@@ -121,13 +121,13 @@ pub fn load_prefs(path: str) -> Result<UserPrefs, str> needs { std.sys.Fs } {
 
 pub fn save_prefs(path: str, p: UserPrefs) -> Result<(), str> needs { std.sys.Fs } {
     if path.is_empty() { return .Err("No config path available. Set BDIFF_CONFIG or HOME") }
-    let dir = {
-        try { std.path.parent(path)? } catch {
-            NotFound { .. } => "",
+    let parent: Option<str> = {
+        try { .Some(std.path.parent(path)?) } catch {
+            NotFound { .. } => .None,
         }
     }
     try {
-        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        if (parent is .Some(dir)) && !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
         std.sys.Fs.write_atomic(path, prefs_json(p))?;
         .Ok(())
     } catch {

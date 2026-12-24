@@ -9,7 +9,6 @@ import bdiff_shell.cli (CliOptions)
 import bdiff_shell.ops (GitOpError, git_untracked_session, open_initial_session)
 import std.os (Libc)
 import std.sys (Env, Fs, IoError, Process, Stdio)
-import std.tasks (Tasks)
 
 def report(message : str) -> u8
   needs Stdio =
@@ -38,7 +37,7 @@ def write_session(mut out : Output, session : DiffSession, options : CliOptions)
 --- Exit status depends on reportable changes, even for empty scripts or
 --- suppressed hunks. A failed read, comparison or write is always trouble.
 pub def run_output(cwd : str, target : DiffTarget, options : CliOptions) -> u8
-  needs Fs, Env, Stdio, Process, Tasks, Libc =
+  needs Fs, Env, Stdio, Process, Libc =
   let out = Output { mode = options.output_mode, color = options.color.is_enabled(1) }
   try
     if target is .PatchStdin then

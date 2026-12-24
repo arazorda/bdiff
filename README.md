@@ -1,12 +1,24 @@
-# bdiff (v0.1.0)
+# bdiff (v0.3.0)
 
-A fast, Pierre-inspired terminal & native GPU diff viewer written in [blood-ml](https://github.com/anomalyco/blood) with a strict `core` + `tui` + `gui` architecture so the terminal frontend (`pkg/tui`) and native GPU desktop window (`pkg/ui`) share 100% of `bdiff_core`.
+A fast, Pierre-inspired terminal, native GPU & embeddable WebAssembly/React diff viewer written in [blood-ml](https://github.com/anomalyco/blood) with a strict `core` + `shell` + `tui` + `gui` + `wasm` architecture so every frontend shares 100% of `bdiff_core`.
 
 | `bdiff-gui` Dark (`pierre-dark`, split view) | `bdiff-gui` Light (`pierre-light`, split view) |
 |---|---|
 | ![bdiff-gui dark split view](docs/screenshots/bdiff-gui-dark.png) | ![bdiff-gui light split view](docs/screenshots/bdiff-gui-light.png) |
 
 ## Features
+
+- **Embeddable WebAssembly core, TypeScript SDK & React components (`v0.3.0`)**:
+  - **Zero-import Blood WASM core (`wasm/`)** — compiles `bdiff_core` to `wasm32-unknown-unknown` (`scripts/build-wasm.sh` → `web/packages/core/wasm/bdiff.wasm`), exposing diffing, multi-file patch parsing, 30-language syntax highlighting, unified patch application, and themes
+  - **Typed JS/TS SDK (`@bdiff/core`) & React library (`@bdiff/react`)** — `<DiffViewer>`, `<MultiFileDiffViewer>`, and `<FileTree>` with unified/split views, line & Shift-click range selection, custom annotation renderers, theme API, and callbacks
+- **Complete review workflow & customization (`v0.2.0`)**:
+  - **Persistent review sessions & outdated-note detection** — saves review notes and viewed-file fingerprints across sessions (`$XDG_STATE_HOME/bdiff/reviews` / `BDIFF_STATE_DIR`) and flags `[outdated]` notes when files change
+  - **Explicit GitHub PR review submission (`P` / Command Palette)** — confirmation modal to submit `COMMENT`, `APPROVE`, or `REQUEST_CHANGES` reviews with inline comments and PR head-change protection via `gh`
+  - **UTF-8 character-level intraline highlighting (`I` / `--intraline word|char|off`)** and **persistent user preferences** (`~/.config/bdiff/config.json` / `BDIFF_CONFIG` / `--config`: `--no-line-numbers` / `#`, `--tab-width`, `--font`, `--font-size`, and live Save preferences)
+- **Complete scriptable CLI, directory diff & patch apply (`v0.1.0`)**:
+  - **Recursive directory comparison** (`bdiff <dirA> <dirB>`, `-L`/`--follow-symlinks`, `--no-follow-symlinks`) with deterministic pairing, type changes, symlinks, binary/unreadable notices, watch mode, and lazy diff loading
+  - **Unified patch check, preview & atomic apply** (`bdiff apply [OPTIONS] <base> <patch|->` with `--check`, `--preview`, stdout, `-o`/`--output`, and atomic `-i`/`--in-place`)
+  - **Scriptable stdout modes & alternate formats** — `--patch`/`--stdout`, `--stat`, `--numstat`, `-q`/`--brief`, `--format=unified|context|ed|rcs` (`-c`/`-e`/`-n`), `-U N`/`--context`, `-Z`/`--ignore-space-change`/`--ignore-all-space`/`-B`/`-i`, `--label`, `--color`, and POSIX exit codes (`0` identical, `1` different, `2` error)
 
 - **Interactive UX, PR review & async monorepo speed (`v0.0.9`)**:
   - **GitHub PR review mode** (`bdiff pr <num|url>` and `bdiff-gui pr <num|url>`) — opens PR diffs directly with PR number, title, and branch metadata via `gh`

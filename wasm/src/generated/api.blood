@@ -10,21 +10,16 @@ priv fn copy_result(data: [u8], mut out: [u8]) -> u32 {
     data.len.to_u32()
 }
 
-priv fn compare(path: str, old: str, current: str, context: u64, opts: bdiff_core.model.DiffOpts, fold: bool) -> bdiff_core.model.LoadedFileDiff {
-    if !fold { return bdiff_core.diff_view.build_file_diff_with(path, old, current, context, opts) }
-    let d = bdiff_core.diff_view.build_file_diff_with(path, std.text.ascii_lower_str(old), std.text.ascii_lower_str(current), context, opts)
-    for row in mut d.rows {
-        if row.old_line is .Some(n) { row.text = bdiff_core.diff_view.display_line_at(old, d.old_offsets, n - 1) } else if row.new_line is .Some(n) { row.text = bdiff_core.diff_view.display_line_at(current, d.new_offsets, n - 1) }
+priv fn parse_intraline_mode(s: str) -> bdiff_core.model.IntralineMode {
+    match std.text.ascii_lower_str(s) {
+        "char" => .Char,
+        "none" | "off" => .Off,
+        _ => .Word,
     }
-    d
 }
 
-priv fn emit_file(mut w: std.json.Writer, mut d: bdiff_core.model.LoadedFileDiff, theme: bdiff_core.highlight.Theme, intraline: bool) {
-    if !intraline {
-        for row in mut d.rows {
-            row.intraline = []
-        }
-    }
+priv fn emit_file(mut w: std.json.Writer, mut d: bdiff_core.model.LoadedFileDiff, theme: bdiff_core.highlight.Theme, mode: bdiff_core.model.IntralineMode) {
+    if d.intraline_mode != mode { bdiff_core.diff_view.refresh_intraline(mut d, mode) }
     bdiff_core.highlight.highlight_file_diff(mut d, bdiff_wasm.palette.tagged(theme))
     bdiff_wasm.encode.file(mut w, d, theme)
 }
@@ -91,11 +86,12 @@ priv enum Action {
 
 priv fn request(action: Action, req: std.json.Cursor, mut w: std.json.Writer) fails { std.json.Bad } {
     let theme = bdiff_core.highlight.builtin_theme(req.str_or("theme", "pierre-dark")?) ?? bdiff_core.highlight.Theme.pierre_dark()
-    let intraline = req.str_or("intralineMode", "word")? != "none"
+    let intraline = parse_intraline_mode(req.str_or("intralineMode", "word")?)
     match action {
         .Diff => {
-            let opts = bdiff_core.model.DiffOpts { space: if req.bool_or("ignoreSpace", false)? { .IgnoreAll } else { .Exact }, algo: if req.bool_or("minimal", false)? { .Minimal } else { .Standard } }
-            let d = compare(req.field("path")?.as_str()?, req.field("oldText")?.as_str()?, req.field("newText")?.as_str()?, req.u64_or("context", 3)?, opts, req.bool_or("ignoreCase", false)?)
+            let ctx = req.u64_or("context", 3)?
+            let opts = bdiff_core.model.DiffOpts { intraline_mode: intraline, space: if req.bool_or("ignoreSpace", false)? { .IgnoreAll } else { .Exact }, algo: if req.bool_or("minimal", false)? { .Minimal } else { .Standard }, context: ctx, ignore_case: req.bool_or("ignoreCase", false)?, ignore_blank: req.bool_or("ignoreBlank", false)? }
+            let d = bdiff_core.diff_view.build_file_diff_with(req.field("path")?.as_str()?, req.field("oldText")?.as_str()?, req.field("newText")?.as_str()?, ctx, opts)
             emit_file(mut w, mut d, theme, intraline)
         }
         .Parse => {

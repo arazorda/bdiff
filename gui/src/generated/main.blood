@@ -295,7 +295,7 @@ priv fn read_all_stdin() -> std.bytes.Bytes needs { std.sys.Stdio } {
     out
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, ui.WindowHost } {
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, ui.WindowHost } {
     match bdiff_shell.cli.resolve_args(args, "bdiff-gui") {
         .Help => write_stdout(bdiff_shell.cli.format_help("bdiff-gui", true)),
         .Version => write_stdout("${bdiff_shell.cli.version_string("bdiff-gui")}\n"),
@@ -360,7 +360,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { std.sys.Host, ui.WindowHost } {
         run_cli(std.os.args())
     }
 }

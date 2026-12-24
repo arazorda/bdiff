@@ -182,8 +182,8 @@ export interface ReviewNote {
 
 export interface PatchOptions {
   theme?: ThemeName;
-  /** Native token comparison by default. */
-  intralineMode?: "word" | "none";
+  /** Native token ("word"), character ("char"), or disabled ("none"/"off"). */
+  intralineMode?: "word" | "char" | "none" | "off";
 }
 export interface DiffOptions extends PatchOptions {
   /** Visible unchanged lines around each edit, defaults to three. */
@@ -191,6 +191,7 @@ export interface DiffOptions extends PatchOptions {
   ignoreSpace?: boolean;
   /** ASCII case folding, preserving original display text. */
   ignoreCase?: boolean;
+  ignoreBlank?: boolean;
   minimal?: boolean;
 }
 export interface DiffRequest extends DiffOptions {
