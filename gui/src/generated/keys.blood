@@ -31,10 +31,10 @@ pub fn register_keys(s: pdiff_core.state.AppState, mut v: ui.View<UiMsg>) {
     let cmd_shift = ui.Mods { cmd: true, shift: true }
     match s.overlay {
         .None => {
-            bind_char(mut v, 'j', none, .Act { action: .ScrollBy { delta: 1 } })
-            bind_char(mut v, 'k', none, .Act { action: .ScrollBy { delta: -1 } })
-            v.key(.Down, none, .Act { action: .ScrollBy { delta: 1 } })
-            v.key(.Up, none, .Act { action: .ScrollBy { delta: -1 } })
+            bind_char(mut v, 'j', none, .Act { action: .MoveCursor { delta: 1 } })
+            bind_char(mut v, 'k', none, .Act { action: .MoveCursor { delta: -1 } })
+            v.key(.Down, none, .Act { action: .MoveCursor { delta: 1 } })
+            v.key(.Up, none, .Act { action: .MoveCursor { delta: -1 } })
             bind_char(mut v, 'd', none, .Act { action: .PageDown })
             bind_char(mut v, 'u', none, .Act { action: .PageUp })
             v.key(.PageDown, none, .Act { action: .PageDown })
@@ -43,10 +43,14 @@ pub fn register_keys(s: pdiff_core.state.AppState, mut v: ui.View<UiMsg>) {
             v.key(.Home, none, .Act { action: .JumpTop })
             bind_shifted(mut v, 'G', .Act { action: .JumpBottom })
             v.key(.End, none, .Act { action: .JumpBottom })
+            if s.visual_anchor is .Some(_) {
+                v.key(.Escape, none, .Act { action: .ClearVisual })
+            } else if !s.search_query.is_empty() {
+                v.key(.Escape, none, .Act { action: .ClearSearch })
+            }
             if !s.search_query.is_empty() {
                 bind_char(mut v, 'n', none, .Act { action: .NextMatch })
                 bind_shifted(mut v, 'N', .Act { action: .PrevMatch })
-                v.key(.Escape, none, .Act { action: .ClearSearch })
             } else {
                 bind_char(mut v, 'n', none, .Act { action: .NextHunk })
                 bind_shifted(mut v, 'N', .Act { action: .PrevHunk })
@@ -64,11 +68,16 @@ pub fn register_keys(s: pdiff_core.state.AppState, mut v: ui.View<UiMsg>) {
             bind_shifted(mut v, 'E', .Act { action: .ExpandAllGaps })
             bind_char(mut v, 'b', none, .Act { action: .ToggleSidebar })
             bind_char(mut v, 'b', cmd, .Act { action: .ToggleSidebar })
+            bind_shifted(mut v, '<', .Act { action: .ResizeSidebar { delta: -4 } })
+            bind_shifted(mut v, '>', .Act { action: .ResizeSidebar { delta: 4 } })
             bind_char(mut v, 't', none, .Act { action: .CycleTheme })
             bind_char(mut v, 'v', none, .Act { action: .ToggleViewed })
+            bind_shifted(mut v, 'V', .Act { action: .ToggleVisual })
+            bind_shifted(mut v, 'U', .Act { action: .ToggleUnviewedFilter })
+            bind_shifted(mut v, '?', .Act { action: .OpenHelp })
             bind_char(mut v, 'c', none, .Act { action: .OpenNoteEditor })
             bind_shifted(mut v, 'M', .Act { action: .ExportNotesMarkdown })
-            bind_char(mut v, 'y', none, .Act { action: .CopyFilePath })
+            bind_char(mut v, 'y', none, .Act { action: if s.visual_anchor is .Some(_) { .CopySelection } else { .CopyFilePath } })
             bind_shifted(mut v, 'Y', .Act { action: .CopyCurrentHunk })
             bind_char(mut v, 'a', none, .Act { action: .StageCurrentHunk })
             bind_char(mut v, 'x', none, .Act { action: .UnstageCurrentHunk })
@@ -101,6 +110,12 @@ pub fn register_keys(s: pdiff_core.state.AppState, mut v: ui.View<UiMsg>) {
         .Search { .. } | .NoteEditor { .. } => {
             v.key(.Escape, none, .CloseModal)
             v.key(.Enter, none, .Act { action: .OverlayConfirm })
+        }
+        .Help => {
+            v.key(.Escape, none, .CloseModal)
+            v.key(.Enter, none, .CloseModal)
+            bind_char(mut v, 'q', none, .CloseModal)
+            bind_shifted(mut v, '?', .CloseModal)
         }
     }
 }

@@ -39,6 +39,9 @@ pub record Theme
   pub tree_dir_fg : u32 = 0x8bb9feff
   pub overlay_bg : u32 = 0x161c26ff
   pub overlay_border : u32 = 0x58a6ffff
+  pub cursor_bg : u32 = 0x1b2434ff
+  pub cursor_gutter_fg : u32 = 0x58a6ffff
+  pub visual_bg : u32 = 0x1f3557ff
   pub add_bg : u32 = 0x12261eff
   pub add_word_bg : u32 = 0x1f5236ff
   pub add_gutter_fg : u32 = 0x3fb950ff
@@ -93,6 +96,7 @@ pub def Theme.pierre_light() -> Theme =
     fg = 0x1f2328ff, fg_muted = 0x656d76ff, accent = 0x0969daff, selection_bg = 0xddf4ffff,
     header_bg = 0xf6f8faff, sticky_bg = 0xeef2f6ff, tree_dir_fg = 0x0969daff,
     overlay_bg = 0xffffffff, overlay_border = 0x0969daff,
+    cursor_bg = 0xeaf2ffff, cursor_gutter_fg = 0x0969daff, visual_bg = 0xcfe4ffff,
     add_bg = 0xe6ffecff, add_word_bg = 0xabf2bcff, add_gutter_fg = 0x1a7f37ff,
     del_bg = 0xffebe9ff, del_word_bg = 0xffcecbff, del_gutter_fg = 0xcf222eff,
     filler_bg = 0xf6f8faff, hunk_bg = 0xddf4ffff, hunk_fg = 0x0969daff, expand_fg = 0x0550aeff,
@@ -114,6 +118,7 @@ pub def Theme.github_dark() -> Theme =
     surface = 0x161b22ff, surface_alt = 0x21262dff, border = 0x30363dff, fg = 0xc9d1d9ff,
     fg_muted = 0x8b949eff, selection_bg = 0x132c54ff, header_bg = 0x161b22ff, sticky_bg = 0x1c2128ff,
     tree_dir_fg = 0x79c0ffff, overlay_bg = 0x161b22ff,
+    cursor_bg = 0x1c2433ff, cursor_gutter_fg = 0x58a6ffff, visual_bg = 0x1d3557ff,
     add_bg = 0x0f2d1eff, add_word_bg = 0x1d5b37ff, del_bg = 0x34161aff, del_word_bg = 0x6b252cff,
     filler_bg = 0x13171eff, hunk_bg = 0x12263aff, hunk_fg = 0x58a6ffff, expand_fg = 0x79c0ffff,
     search_match_bg = 0x3b2e10ff, search_active_bg = 0xd29922ff,
@@ -131,6 +136,7 @@ pub def Theme.catppuccin_mocha() -> Theme =
     fg = 0xcdd6f4ff, fg_muted = 0xa6adc8ff, accent = 0x89b4faff, selection_bg = 0x313244ff,
     header_bg = 0x181825ff, sticky_bg = 0x242537ff, tree_dir_fg = 0x89b4faff,
     overlay_bg = 0x181825ff, overlay_border = 0xcba6f7ff,
+    cursor_bg = 0x252639ff, cursor_gutter_fg = 0x89b4faff, visual_bg = 0x2e3758ff,
     add_bg = 0x22332cff, add_word_bg = 0x335346ff, add_gutter_fg = 0xa6e3a1ff,
     del_bg = 0x38242fff, del_word_bg = 0x5c3445ff, del_gutter_fg = 0xf38ba8ff,
     filler_bg = 0x1a1a28ff, hunk_bg = 0x242942ff, hunk_fg = 0x89b4faff, expand_fg = 0x94e2d5ff,
@@ -348,6 +354,9 @@ def apply_vscode_colors(colors_cur : Cursor, mut t : Theme)
         t.accent = col
         t.overlay_border = col
         t.expand_fg = col
+        t.cursor_gutter_fg = col
+      else if f.key_eq("editor.lineHighlightBackground") then t.cursor_bg = col
+      else if f.key_eq("editor.selectionBackground") then t.visual_bg = col
       else if f.key_eq("editorGroupHeader.tabsBackground") then
         t.header_bg = col
         t.sticky_bg = col

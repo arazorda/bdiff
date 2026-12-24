@@ -11,8 +11,9 @@ import pdiff_core.model (
 
 import pdiff_core.state (
   AppState, Overlay, active_hunk_header, apply_loaded_diff, apply_session, current_hunk_index,
-  has_active_diff, max_scroll, note_at_row, notes_count_for_file, selected_summary, set_theme,
-  sidebar_visible_rows, total_rows, update, viewed_count,
+  has_active_diff, max_scroll, merge_untracked_files, note_at_row, notes_count_for_file,
+  selected_summary, set_theme, sidebar_visible_rows, sticky_hunk_needed, total_rows, update,
+  viewed_count, visual_range,
 )
 
 def span_fg_for(row : DiffRow, needle : str) -> Option u32 =
@@ -419,13 +420,13 @@ test "state inline review notes add, edit, delete, and export Markdown" =
   assert update(mut s, .ExportNotesMarkdown) == .None
   assert update(mut s, .ScrollBy { delta = 2 }) == .None
   assert update(mut s, .OpenNoteEditor) == .None
-  assert s.overlay == Overlay.NoteEditor { row_idx = 2, body = "" }
+  assert s.overlay == Overlay.NoteEditor { row_idx = 2, end_row_idx = .None, body = "" }
   type_ascii(mut s, "Check boundary")
   assert update(mut s, .OverlayConfirm) == .None
   assert s.overlay == Overlay.None and notes_count_for_file(s, "src/main.rs") == 1
 
   assert update(mut s, .OpenNoteEditor) == .None
-  assert s.overlay == Overlay.NoteEditor { row_idx = 2, body = "Check boundary" }
+  assert s.overlay == Overlay.NoteEditor { row_idx = 2, end_row_idx = .None, body = "Check boundary" }
   type_ascii(mut s, "!")
   assert update(mut s, .OverlayConfirm) == .None
   case note_at_row(s, "src/main.rs", 2) of
@@ -439,7 +440,7 @@ test "state inline review notes add, edit, delete, and export Markdown" =
     _ -> assert false
 
   assert update(mut s, .OpenNoteEditor) == .None
-  s.overlay = .NoteEditor { row_idx = 2, body = "" }
+  s.overlay = .NoteEditor { row_idx = 2, end_row_idx = .None, body = "" }
   assert update(mut s, .OverlayConfirm) == .None
   assert notes_count_for_file(s, "src/main.rs") == 0
 
@@ -513,3 +514,81 @@ test "state tree_scroll tracks 1,000-file sidebar navigation, resize, and collap
   assert update(mut s, .CollapseAllDirs) == .None
   assert s.tree.visible_len() == 50 and s.tree_cursor < 50
   assert s.tree_scroll <= 43 and s.tree_cursor >= s.tree_scroll and s.tree_cursor < s.tree_scroll + 7
+
+test "state MoveCursor scrolloff, sticky_hunk_needed, and per-file scroll/cursor memory" =
+  let s = AppState.new(sample_session())
+  assert update(mut s, .SetViewport { rows = 10, cols = 80 }) == .None
+  apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 30))
+  assert not sticky_hunk_needed(s)
+  assert update(mut s, .MoveCursor { delta = 8 }) == .None
+  assert s.cursor_row == 8 and s.scroll_y == 2
+  assert sticky_hunk_needed(s)
+  assert update(mut s, .MoveCursor { delta = 5 }) == .None
+  assert s.cursor_row == 13 and s.scroll_y == 7
+
+  assert update(mut s, .NextFile) == .LoadFile { idx = 1 }
+  assert s.selected_file == 1 and s.scroll_y == 0 and s.cursor_row == 0
+  apply_loaded_diff(mut s, 1, make_multi_hunk_diff("src/lib.ts", 20))
+  assert update(mut s, .ClickDiffRow { display_row = 4 }) == .None
+  assert s.cursor_row == 4
+
+  assert update(mut s, .PrevFile) == .None
+  assert s.selected_file == 0 and s.scroll_y == 7 and s.cursor_row == 13
+  assert update(mut s, .NextFile) == .None
+  assert s.selected_file == 1 and s.cursor_row == 4
+
+test "state visual selection CopySelection and ranged NoteEditor Markdown export" =
+  let s = AppState.new(sample_session())
+  apply_loaded_diff(mut s, 0, make_split_diff("src/main.rs"))
+  assert update(mut s, .MoveCursor { delta = 4 }) == .None
+  assert update(mut s, .ToggleVisual) == .None
+  assert update(mut s, .MoveCursor { delta = -2 }) == .None
+  assert visual_range(s) == .Some((2, 4))
+
+  case move update(mut s, .CopySelection) of
+    .CopyText { text, label } ->
+      assert label == "3 lines"
+      assert text == "let old_v = 10;\nlet old_w = 20;\nlet new_v = 11;"
+    _ -> assert false
+  assert s.visual_anchor is .None
+
+  assert update(mut s, .ClickDiffRow { display_row = 4 }) == .None
+  assert update(mut s, .ToggleVisual) == .None
+  assert update(mut s, .MoveCursor { delta = 1 }) == .None
+  assert update(mut s, .OpenNoteEditor) == .None
+  assert s.overlay == Overlay.NoteEditor { row_idx = 4, end_row_idx = .Some(5), body = "" }
+  type_ascii(mut s, "Check range")
+  assert update(mut s, .OverlayConfirm) == .None
+  assert s.visual_anchor is .None
+  case move update(mut s, .ExportNotesMarkdown) of
+    .CopyText { text, .. } -> assert text.contains("**L2–L3**") and text.contains("Check range")
+    _ -> assert false
+
+test "state merge_untracked_files preserves cache/scroll and ToggleUnviewedFilter rebuilds tree" =
+  let s = AppState.new(sample_session())
+  apply_loaded_diff(mut s, 0, make_split_diff("src/main.rs"))
+  assert update(mut s, .MoveCursor { delta = 3 }) == .None
+
+  let incoming : Vec FileSummary = [
+    FileSummary { path = "src/main.rs", status = .Untracked },
+    FileSummary { path = "notes/todo.md", status = .Untracked },
+  ]
+  assert merge_untracked_files(mut s, move incoming)
+  assert s.session.files.len() == 4 and s.diffs.len() == 4
+  assert s.selected_file == 0 and s.cursor_row == 3 and has_active_diff(s)
+  assert not merge_untracked_files(mut s, [FileSummary { path = "notes/todo.md", status = .Untracked }])
+
+  assert update(mut s, .ResizeSidebar { delta = 100 }) == .None
+  assert s.sidebar_width == 60
+  assert update(mut s, .ResizeSidebar { delta = -100 }) == .None
+  assert s.sidebar_width == 18
+
+  assert update(mut s, .ToggleUnviewedFilter) == .None
+  assert s.filter_unviewed and s.tree.visible_len() >= 4
+  let before_vis = s.tree.visible_len()
+  assert update(mut s, .ToggleViewed) == .None
+  assert s.tree.visible_len() < before_vis
+  assert update(mut s, .OpenHelp) == .None
+  assert s.overlay == Overlay.Help
+  assert update(mut s, .CloseOverlay) == .None
+  assert s.overlay == Overlay.None

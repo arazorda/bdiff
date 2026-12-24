@@ -324,12 +324,12 @@ test "state inline review notes add, edit, delete, and export Markdown" {
     assert pdiff_core.state.update(mut s, .ExportNotesMarkdown) == .None
     assert (pdiff_core.state.update(mut s, .ScrollBy { delta: 2 }) == .None)
     assert pdiff_core.state.update(mut s, .OpenNoteEditor) == .None
-    assert (s.overlay == pdiff_core.state.Overlay.NoteEditor { row_idx: 2, body: "" })
+    assert (s.overlay == pdiff_core.state.Overlay.NoteEditor { row_idx: 2, end_row_idx: .None, body: "" })
     type_ascii(mut s, "Check boundary")
     assert pdiff_core.state.update(mut s, .OverlayConfirm) == .None
     assert s.overlay == pdiff_core.state.Overlay.None && pdiff_core.state.notes_count_for_file(s, "src/main.rs") == 1
     assert pdiff_core.state.update(mut s, .OpenNoteEditor) == .None
-    assert (s.overlay == pdiff_core.state.Overlay.NoteEditor { row_idx: 2, body: "Check boundary" })
+    assert (s.overlay == pdiff_core.state.Overlay.NoteEditor { row_idx: 2, end_row_idx: .None, body: "Check boundary" })
     type_ascii(mut s, "!")
     assert pdiff_core.state.update(mut s, .OverlayConfirm) == .None
     match pdiff_core.state.note_at_row(s, "src/main.rs", 2) {
@@ -344,7 +344,7 @@ test "state inline review notes add, edit, delete, and export Markdown" {
         _ => { assert false }
     }
     assert pdiff_core.state.update(mut s, .OpenNoteEditor) == .None
-    s.overlay = .NoteEditor { row_idx: 2, body: "" }
+    s.overlay = .NoteEditor { row_idx: 2, end_row_idx: .None, body: "" }
     assert pdiff_core.state.update(mut s, .OverlayConfirm) == .None
     assert pdiff_core.state.notes_count_for_file(s, "src/main.rs") == 0
 }
@@ -401,4 +401,78 @@ test "state tree_scroll tracks 1,000-file sidebar navigation, resize, and collap
     assert pdiff_core.state.update(mut s, .CollapseAllDirs) == .None
     assert s.tree.visible_len() == 50 && s.tree_cursor < 50
     assert s.tree_scroll <= 43 && s.tree_cursor >= s.tree_scroll && s.tree_cursor < s.tree_scroll + 7
+}
+
+test "state MoveCursor scrolloff, sticky_hunk_needed, and per-file scroll/cursor memory" {
+    let s = pdiff_core.state.AppState.new(sample_session())
+    assert (pdiff_core.state.update(mut s, .SetViewport { rows: 10, cols: 80 }) == .None)
+    pdiff_core.state.apply_loaded_diff(mut s, 0, make_multi_hunk_diff("src/main.rs", 30))
+    assert !pdiff_core.state.sticky_hunk_needed(s)
+    assert (pdiff_core.state.update(mut s, .MoveCursor { delta: 8 }) == .None)
+    assert s.cursor_row == 8 && s.scroll_y == 2
+    assert pdiff_core.state.sticky_hunk_needed(s)
+    assert (pdiff_core.state.update(mut s, .MoveCursor { delta: 5 }) == .None)
+    assert s.cursor_row == 13 && s.scroll_y == 7
+    assert (pdiff_core.state.update(mut s, .NextFile) == .LoadFile { idx: 1 })
+    assert s.selected_file == 1 && s.scroll_y == 0 && s.cursor_row == 0
+    pdiff_core.state.apply_loaded_diff(mut s, 1, make_multi_hunk_diff("src/lib.ts", 20))
+    assert (pdiff_core.state.update(mut s, .ClickDiffRow { display_row: 4 }) == .None)
+    assert s.cursor_row == 4
+    assert pdiff_core.state.update(mut s, .PrevFile) == .None
+    assert s.selected_file == 0 && s.scroll_y == 7 && s.cursor_row == 13
+    assert pdiff_core.state.update(mut s, .NextFile) == .None
+    assert s.selected_file == 1 && s.cursor_row == 4
+}
+
+test "state visual selection CopySelection and ranged NoteEditor Markdown export" {
+    let s = pdiff_core.state.AppState.new(sample_session())
+    pdiff_core.state.apply_loaded_diff(mut s, 0, make_split_diff("src/main.rs"))
+    assert (pdiff_core.state.update(mut s, .MoveCursor { delta: 4 }) == .None)
+    assert pdiff_core.state.update(mut s, .ToggleVisual) == .None
+    assert (pdiff_core.state.update(mut s, .MoveCursor { delta: -2 }) == .None)
+    assert pdiff_core.state.visual_range(s) == .Some((2, 4))
+    match move pdiff_core.state.update(mut s, .CopySelection) {
+        .CopyText { text, label } => {
+            assert label == "3 lines"
+            assert text == "let old_v = 10;\nlet old_w = 20;\nlet new_v = 11;"
+        }
+        _ => { assert false }
+    }
+    assert s.visual_anchor is .None
+    assert (pdiff_core.state.update(mut s, .ClickDiffRow { display_row: 4 }) == .None)
+    assert pdiff_core.state.update(mut s, .ToggleVisual) == .None
+    assert (pdiff_core.state.update(mut s, .MoveCursor { delta: 1 }) == .None)
+    assert pdiff_core.state.update(mut s, .OpenNoteEditor) == .None
+    assert (s.overlay == pdiff_core.state.Overlay.NoteEditor { row_idx: 4, end_row_idx: .Some(5), body: "" })
+    type_ascii(mut s, "Check range")
+    assert pdiff_core.state.update(mut s, .OverlayConfirm) == .None
+    assert s.visual_anchor is .None
+    match move pdiff_core.state.update(mut s, .ExportNotesMarkdown) {
+        .CopyText { text, .. } => { assert text.contains("**L2–L3**") && text.contains("Check range") }
+        _ => { assert false }
+    }
+}
+
+test "state merge_untracked_files preserves cache/scroll and ToggleUnviewedFilter rebuilds tree" {
+    let s = pdiff_core.state.AppState.new(sample_session())
+    pdiff_core.state.apply_loaded_diff(mut s, 0, make_split_diff("src/main.rs"))
+    assert (pdiff_core.state.update(mut s, .MoveCursor { delta: 3 }) == .None)
+    let incoming: Vec<pdiff_core.model.FileSummary> = [pdiff_core.model.FileSummary { path: "src/main.rs", status: .Untracked }, pdiff_core.model.FileSummary { path: "notes/todo.md", status: .Untracked }]
+    assert pdiff_core.state.merge_untracked_files(mut s, move incoming)
+    assert s.session.files.len() == 4 && s.diffs.len() == 4
+    assert s.selected_file == 0 && s.cursor_row == 3 && pdiff_core.state.has_active_diff(s)
+    assert (!pdiff_core.state.merge_untracked_files(mut s, [pdiff_core.model.FileSummary { path: "notes/todo.md", status: .Untracked }]))
+    assert (pdiff_core.state.update(mut s, .ResizeSidebar { delta: 100 }) == .None)
+    assert s.sidebar_width == 60
+    assert (pdiff_core.state.update(mut s, .ResizeSidebar { delta: -100 }) == .None)
+    assert s.sidebar_width == 18
+    assert pdiff_core.state.update(mut s, .ToggleUnviewedFilter) == .None
+    assert s.filter_unviewed && s.tree.visible_len() >= 4
+    let before_vis = s.tree.visible_len()
+    assert pdiff_core.state.update(mut s, .ToggleViewed) == .None
+    assert s.tree.visible_len() < before_vis
+    assert pdiff_core.state.update(mut s, .OpenHelp) == .None
+    assert s.overlay == pdiff_core.state.Overlay.Help
+    assert pdiff_core.state.update(mut s, .CloseOverlay) == .None
+    assert s.overlay == pdiff_core.state.Overlay.None
 }
