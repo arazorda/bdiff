@@ -1081,6 +1081,14 @@ def expand_active(mut s : AppState, gap_opt : Option u64) =
         if not s.search_query.is_empty() then refresh_search(mut s, false)
 
 def invalidate_for_opts(mut s : AppState, move msg : str) -> Effect =
+  -- Directory counts are lazy. Discard totals computed with the previous options
+  -- alongside their cached diffs, including the sidebar's parent aggregates.
+  if s.session.target is .DirPair { .. } then
+    for f in mut s.session.files
+      f.added = 0
+      f.deleted = 0
+    recount_totals(mut s)
+    rebuild_tree(mut s)
   s.diffs = empty_diffs(s.session.files.len())
   s.diff_rev += 1
   s.search_matches = []

@@ -4,6 +4,7 @@ module bdiff_gui.gui_tests
 import bdiff_core.diff_view (build_file_diff)
 import bdiff_core.highlight (Theme)
 import bdiff_core.model (DiffRow, DiffSession, FileSummary, LoadedFileDiff, ViewMode)
+import bdiff_core.source (load_session)
 import bdiff_core.state (AppState, Effect, Overlay, apply_loaded_diff, effective_view_mode, set_theme, sticky_hunk_needed, update)
 
 import bdiff_gui (
@@ -19,6 +20,7 @@ import bdiff_gui (
 
 import bdiff_gui.draw (FONT_DEFAULT, FONT_MAX, FONT_MIN, ViewPrefs, draw)
 import bdiff_gui.keys (UiMsg)
+import bdiff_shell.ops (reload_app_session)
 import bdiff_shell.cli (CliOptions, parse_args)
 import std.sys (Fs, MemFs, SystemProcess, write_text)
 import ui (FakeShell, OutlineText, Scene, View)
@@ -325,3 +327,24 @@ test "GUI user face, configured zoom, rendered tabs and I / # key bindings" =
     let gut = rows.index(1u64).child("right").child("gut")
     assert scene.rect_of(gut.child("sg")) is .Some(_)
     assert scene.rect_of(gut.child("ln")) is .None
+
+test "gui directory watch detects first nested edits on either side and reloads the native session" =
+  provide MemFs, SystemProcess
+    Fs.make_dir_all("/work/a/sub")?
+    Fs.make_dir_all("/work/b/sub")?
+    write_text("/work/a/sub/file", "same")?
+    write_text("/work/b/sub/file", "same")?
+    let session = load_session("/work", .DirPair { old_dir = "a", new_dir = "b" })?
+    let st = GuiState { cwd = "/work", app = AppState.new(move session), watching = true }
+    assert st.app.session.files.is_empty()
+    assert check_watch_tick(mut st) == .None
+    assert check_watch_tick(mut st) == .None
+    write_text("/work/b/sub/file", "different")?
+    assert check_watch_tick(mut st) == .Reload
+    reload_app_session(mut st.app, st.cwd, .Native, "Reloaded")
+    assert st.app.session.files.len() == 1 and st.app.session.files[0].path == "sub/file"
+    assert st.app.total_added == 1 and st.app.total_deleted == 1
+    write_text("/work/a/sub/file", "different")?
+    assert check_watch_tick(mut st) == .Reload
+    reload_app_session(mut st.app, st.cwd, .Native, "Reloaded")
+    assert st.app.session.files.is_empty()

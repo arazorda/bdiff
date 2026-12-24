@@ -6,7 +6,7 @@ import bdiff_core.model (DiffOpts, DiffTarget, VERSION, ViewMode)
 import bdiff_core.prefs (FONT_DEFAULT, UserPrefs, clamp_font_size, clamp_tab_width, config_path, load_prefs, parse_intraline, save_prefs)
 import bdiff_core.state (AppState, current_prefs, sync_intraline, update)
 import std.num (parse_f32, parse_u64)
-import std.sys (Env, Fs, IoError)
+import std.sys (Env, FileKind, Fs, IoError)
 import std.text (ascii_lower_str, eq_ignore_ascii_case)
 
 --- Display, theme, and diff options parsed from CLI flags.
@@ -14,6 +14,7 @@ pub record CliOptions
   pub view_mode  : ViewMode = .Unified
   pub wrap_lines : bool = false
   pub watch      : bool = false
+  pub follow_symlinks : bool = false
   pub git_cli    : bool = false
   pub diff_opts  : DiffOpts = DiffOpts {}
   pub theme_arg  : str = ""
@@ -26,12 +27,16 @@ pub record CliOptions
   pub config_warning : str = ""
   deriving Eq, Show
 
+--- Exactly one action can be taken after validating a single-file patch.
+pub data ApplyMode = Stdout | Check | Preview | InPlace | Output { path : str } deriving Eq, Show
+
 --- Parsed CLI command shared by both frontends.
 pub data CliCmd
   = Help
   | Version
   | ListThemes
   | Completions { shell : str }
+  | Apply { base : str, patch : str, mode : ApplyMode }
   | Run { target : DiffTarget, options : CliOptions }
   | BadArgs { message : str }
   deriving Eq, Show
@@ -76,6 +81,68 @@ def env_bool(key : str, fallback : bool) -> bool
     "0" | "false" | "no" -> false
     _ -> fallback
 
+def parse_apply(args : Vec str) -> CliCmd =
+  let mode : ApplyMode = .Stdout
+  let positional : Vec str = []
+  let stop = false
+  let i : u64 = 1
+  while i < args.len()
+    let arg = args[i]
+    i += 1
+    if stop or arg == "-" or not arg.starts_with("-") then
+      positional.push(arg.clone())
+      continue
+    if arg == "--" then
+      stop = true
+      continue
+    if arg == "-h" or arg == "--help" then return .Help
+    if not (mode is .Stdout) then
+      return .BadArgs { message = "choose only one of --check, --preview, --in-place or --output" }
+    case arg of
+      "--check" -> mode = .Check
+      "--preview" -> mode = .Preview
+      "-i" | "--in-place" -> mode = .InPlace
+      "-o" | "--output" ->
+        if i == args.len() or args[i].is_empty() or args[i].starts_with("-") then
+          return .BadArgs { message = "${arg} requires an output path" }
+        mode = .Output { path = args[i].clone() }
+        i += 1
+      _ ->
+        if arg.starts_with("--output=") and arg.len() > 9 then
+          mode = .Output { path = arg[9..arg.len()].clone() }
+        else return .BadArgs { message = "unknown apply option: ${arg}" }
+  if positional.len() != 2 or positional[0] == "-" then
+    return .BadArgs { message = "usage: bdiff apply [OPTIONS] <base-file> <patch-file|->" }
+  .Apply { base = positional[0].clone(), patch = positional[1].clone(), mode }
+
+def is_dir(path : str, follow : bool) -> bool
+  needs Fs =
+  try
+    let actual = if follow then Fs.resolve(path)? else path.clone()
+    Fs.lstat(actual)?.kind is FileKind.Dir
+  catch IoError { .. } -> false
+
+def classify_target(move cmd : CliCmd) -> CliCmd
+  needs Fs =
+  case cmd of
+    .Run { target = .FilePair { old_path, new_path }, options } ->
+      let follow = options.follow_symlinks
+      let a = is_dir(old_path, follow)
+      let b = is_dir(new_path, follow)
+      if a != b then return .BadArgs { message = "cannot compare a directory with a file: ${old_path}, ${new_path}" }
+      if a then
+        return .Run {
+          target = .DirPair { old_dir = old_path.clone(), new_dir = new_path.clone(), follow_symlinks = follow },
+          options = options.clone(),
+        }
+    _ -> ()
+  cmd
+
+--- Classify local operands before starting either frontend, including before a TTY check.
+pub def parse_command(args : Vec str, bin_name : str) -> CliCmd
+  needs Fs =
+  classify_target(parse_args(args, bin_name))
+
 --- Parse once to identify the config path (respecting option values and --), then
 --- replay explicit flags over the environment and file defaults in any argument order.
 pub def resolve_args(args : Vec str, bin_name : str) -> CliCmd
@@ -110,7 +177,7 @@ pub def resolve_args(args : Vec str, bin_name : str) -> CliCmd
   for (name, flag) in [("BDIFF_INTRALINE", "--intraline"), ("BDIFF_TAB_WIDTH", "--tab-width"), ("BDIFF_FONT", "--font"), ("BDIFF_FONT_SIZE", "--font-size")]
     if Env.var_non_empty(name) is .Some(value) then
       let _ = parse_display_value(mut opts, flag, value)
-  parse_args(args, bin_name, move opts)
+  classify_target(parse_args(args, bin_name, move opts))
 
 pub def configure_app(mut app : AppState, opts : CliOptions) =
   let _ = update(mut app, .SetViewMode { mode = opts.view_mode })
@@ -133,6 +200,8 @@ pub def save_preferences(mut app : AppState)
 
 --- Parses command-line arguments (excluding `argv[0]`) into a `CliCmd`.
 pub def parse_args(args : Vec str, bin_name : str, move opts : CliOptions = CliOptions {}) -> CliCmd =
+  if not args.is_empty() and (args[0] == "apply" or (args[0] == "patch" and args.len() >= 3)) then
+    return parse_apply(args)
   let staged = false
   let tracked_only = false
   let stop_flags = false
@@ -171,6 +240,12 @@ pub def parse_args(args : Vec str, bin_name : str, move opts : CliOptions = CliO
           if i >= args.len() then return .BadArgs { message = "${a} requires a value" }
           if parse_display_value(mut opts, a, args[i]) is .Some(msg) then return .BadArgs { message = msg.clone() }
           i += 1
+          continue
+        "-L" | "--follow-symlinks" ->
+          opts.follow_symlinks = true
+          continue
+        "--no-follow-symlinks" ->
+          opts.follow_symlinks = false
           continue
         "-W" | "--watch" ->
           opts.watch = true
@@ -273,6 +348,14 @@ pub def format_help(bin_name : str, is_gui : bool) -> str =
   out.push("    ${bin_name} [OPTIONS] <file.patch>      open a unified or git patch file\n")
   out.push("    ${bin_name} [OPTIONS] -                 read a unified or git patch from stdin\n")
   out.push("    ${bin_name} [OPTIONS] <fileA> <fileB>   diff two local files directly\n")
+  out.push("    ${bin_name} [OPTIONS] <dirA> <dirB>     recursively compare two directories\n")
+  if not is_gui then
+    out.push("    ${bin_name} apply [OPTIONS] <base-file> <patch-file|->  apply one unified patch (alias: patch)\n")
+    out.push("      default: write result to stdout. Choose one of the following options\n")
+    out.push("      --check               validate and print a summary\n")
+    out.push("      --preview             show the resulting unified diff\n")
+    out.push("      -o, --output <path>   write the result to a file\n")
+    out.push("      -i, --in-place        replace the base file atomically\n")
   out.push("    ${bin_name} --list-themes               list built-in color themes\n")
   if not is_gui then
     out.push("    ${bin_name} --completions <shell>       print shell completions (zsh, bash, fish)\n")
@@ -287,7 +370,9 @@ pub def format_help(bin_name : str, is_gui : bool) -> str =
   out.push("    -s, --split             start in side-by-side split view\n")
   out.push("    -u, --unified           start in unified diff view (default)\n")
   out.push("    -w, --wrap              enable soft line wrapping\n")
-  out.push("    -W, --watch             live-reload working tree / git diffs on file changes\n")
+  out.push("    -L, --follow-symlinks   follow symbolic links in directory comparisons\n")
+  out.push("    --no-follow-symlinks    compare link targets as text (default)\n")
+  out.push("    -W, --watch             reload directory and Git diffs on file changes\n")
   out.push("    -b, --ignore-space      ignore all whitespace changes\n")
   out.push("    --config <path>         read and save preferences at this JSON path\n")
   out.push("    --intraline <mode>      word (default), char, or off\n")

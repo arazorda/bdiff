@@ -247,7 +247,7 @@ pub fn configure_gui(mut st: GuiState, options: bdiff_shell.cli.CliOptions) {
 
 priv fn launch_window(move st: GuiState, options: bdiff_shell.cli.CliOptions) -> u8 needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
     configure_gui(mut st, options)
-    let can_watch = !st.app.session.repo_root.is_empty() || (st.app.session.target is .FilePair { .. })
+    let can_watch = !st.app.session.repo_root.is_empty() || (st.app.session.target is .FilePair { .. } | .DirPair { .. })
     let watch_ok = options.watch && can_watch
     st.watching = watch_ok
     st.app.watching = watch_ok
@@ -296,6 +296,10 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         .Help => write_stdout(bdiff_shell.cli.format_help("bdiff-gui", true)),
         .Version => write_stdout("${bdiff_shell.cli.version_string("bdiff-gui")}\n"),
         .ListThemes => write_stdout(bdiff_shell.cli.format_themes_list()),
+        .Apply { .. } => {
+            std.sys.Stdio.eprintln("bdiff-gui: use the `bdiff apply` CLI to apply patches")
+            2u8
+        }
         .Completions { .. } => {
             std.sys.Stdio.eprintln("bdiff-gui: --completions is supported by the `bdiff` CLI")
             2u8

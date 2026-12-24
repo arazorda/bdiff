@@ -1209,6 +1209,14 @@ priv fn expand_active(mut s: AppState, gap_opt: Option<u64>) {
 }
 
 priv fn invalidate_for_opts(mut s: AppState, move msg: str) -> Effect {
+    if (s.session.target is .DirPair { .. }) {
+        for f in mut s.session.files {
+            f.added = 0
+            f.deleted = 0
+        }
+        recount_totals(mut s)
+        rebuild_tree(mut s)
+    }
     s.diffs = empty_diffs(s.session.files.len())
     s.diff_rev += 1
     s.search_matches = []

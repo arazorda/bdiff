@@ -4,7 +4,7 @@ module bdiff_tui
 import bdiff_core.highlight (Theme)
 import bdiff_core.model (ParsedPatch)
 import bdiff_core.patch (parse_patch)
-import bdiff_core.source (load_untracked_files)
+import bdiff_core.source (load_untracked_files, resolve_local_path)
 
 import bdiff_core.state (
   AppState,
@@ -38,6 +38,7 @@ import bdiff_shell.ops (
   resolve_conflict_file,
 )
 
+import bdiff_tui.apply (run_apply)
 import bdiff_tui.completions (generate as generate_completions)
 import bdiff_tui.draw (UiMsg, VListState, draw_with_vlist, sanitize_single_line)
 import bdiff_tui.keys (KeyBuffer, KeyCtx, map_event)
@@ -179,10 +180,12 @@ def launch_tui(mut sh : ShellState, options : CliOptions, enable_watch, async_un
     let stop = Atomic.new(false)
     let waker_w = wch.waker()
     let waker_u = wch.waker()
-    let watch_root = sh.app.session.repo_root.clone()
+    let watch_roots : Vec str = case sh.app.session.target of
+      .DirPair { old_dir, new_dir, .. } -> [resolve_local_path(sh.cwd, old_dir), resolve_local_path(sh.cwd, new_dir)]
+      _ -> [sh.app.session.repo_root.clone()]
     scope
       if enable_watch and do_scan then
-        let w1 = fork run_watcher_loop(watch_root, stop, rx_ch, waker_w)
+        let w1 = fork run_watcher_loop(watch_roots, stop, rx_ch, waker_w)
         let w2 = fork run_untracked_scan(scan_root, rx_ch, waker_u)
         let code = run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
         stop.store(true, Ordering.Release)
@@ -190,7 +193,7 @@ def launch_tui(mut sh : ShellState, options : CliOptions, enable_watch, async_un
         w2.join_ok()
         code
       else if enable_watch then
-        let w1 = fork run_watcher_loop(watch_root, stop, rx_ch, waker_w)
+        let w1 = fork run_watcher_loop(watch_roots, stop, rx_ch, waker_w)
         let code = run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
         stop.store(true, Ordering.Release)
         w1.join_ok()
@@ -300,6 +303,7 @@ def run_cli(args : Vec str) -> u8
     .Help       -> write_stdout(format_help("bdiff", false))
     .Version    -> write_stdout("${version_string("bdiff")}\n")
     .ListThemes -> write_stdout(format_themes_list())
+    .Apply { base, patch, mode } -> run_apply(base, patch, mode)
     .Completions { shell } ->
       case generate_completions(shell) of
         .Some(script) -> write_stdout(script)

@@ -255,7 +255,7 @@ pub def configure_gui(mut st : GuiState, options : CliOptions) =
 def launch_window(move st : GuiState, options : CliOptions) -> u8
   needs Fs, Process, WindowHost =
   configure_gui(mut st, options)
-  let can_watch = not st.app.session.repo_root.is_empty() or (st.app.session.target is .FilePair { .. })
+  let can_watch = not st.app.session.repo_root.is_empty() or (st.app.session.target is .FilePair { .. } | .DirPair { .. })
   let watch_ok = options.watch and can_watch
   st.watching = watch_ok
   st.app.watching = watch_ok
@@ -303,6 +303,9 @@ def run_cli(args : Vec str) -> u8
     .Help       -> write_stdout(format_help("bdiff-gui", true))
     .Version    -> write_stdout("${version_string("bdiff-gui")}\n")
     .ListThemes -> write_stdout(format_themes_list())
+    .Apply { .. } ->
+      Stdio.eprintln("bdiff-gui: use the `bdiff apply` CLI to apply patches")
+      2u8
     .Completions { .. } ->
       Stdio.eprintln("bdiff-gui: --completions is supported by the `bdiff` CLI")
       2u8

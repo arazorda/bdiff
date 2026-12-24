@@ -1,0 +1,47 @@
+module bdiff_core.patch_apply_tests
+
+import bdiff_core.patch_apply (PatchStats, apply_patch, check_patch, format_patch_error, preview_patch)
+import diff (PatchError)
+import std.bytes (eq as bytes_eq)
+
+test "check, apply and preview use the actual single-file change" =
+  let base = "one\ntwo\nthree\n"
+  let patch = "--- before\n+++ after\n@@ -2 +2,2 @@\n-two\n+second\n+extra\n"
+  let stats = check_patch(base, patch)?
+  assert stats == PatchStats { hunks = 1, added = 2, deleted = 1 }
+  let result = apply_patch(base, patch)?
+  assert bytes_eq(result.view_of(), "one\nsecond\nextra\nthree\n")
+  let preview = preview_patch(base, patch, "data.txt")?
+  assert preview.stats == stats
+  let text = preview.unified.to_str()?
+  assert text.starts_with("--- a/data.txt\n+++ b/data.txt\n")
+  assert text.contains(" one\n-two\n+second\n+extra\n three\n")
+  assert bytes_eq(apply_patch(base, text)?.view_of(), result.view_of())
+
+test "multiple hunks and an unterminated final line are preserved" =
+  let patch = "@@ -1 +1 @@\n-a\n+A\n@@ -3 +3 @@\n-c\n\\ No newline at end of file\n+C\n\\ No newline at end of file\n"
+  let stats = check_patch("a\nb\nc", patch)?
+  assert stats == PatchStats { hunks = 2, added = 2, deleted = 2 }
+  let result = apply_patch("a\nb\nc", patch)?
+  assert bytes_eq(result.view_of(), "A\nb\nC")
+
+test "strict validation reports invalid, malformed, mismatched and multi-file input with physical patch lines" =
+  case try check_patch("x\n", "no patch\n") of
+    .Err(err) -> assert err is PatchError.NotAPatch
+    .Ok(_) -> assert false
+  case try apply_patch("x\n", "--- a\n+++ b\n@@ nonsense\n") of
+    .Err(err) ->
+      assert err == PatchError.BadHunk { at = 2 }
+      assert format_patch_error(err).contains("patch line 3")
+    .Ok(_) -> assert false
+  case try check_patch("x\n", "--- a\n+++ b\n@@ -1 +1 @@\n-y\n+z\n") of
+    .Err(err) ->
+      assert err == PatchError.Mismatch { at = 3 }
+      assert format_patch_error(err).contains("patch line 4")
+    .Ok(_) -> assert false
+  let multi = "--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n--- c\n+++ d\n@@ -1 +1 @@\n-y\n+z\n"
+  case try preview_patch("x\n", multi, "x") of
+    .Err(err) ->
+      assert err == PatchError.MultiFile { at = 5 }
+      assert format_patch_error(err).contains("patch line 6: multi-file")
+    .Ok(_) -> assert false

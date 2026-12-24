@@ -27,9 +27,11 @@ import bdiff_shell.cli (
   format_themes_list,
   is_light_colorfgbg,
   parse_args,
+  parse_command,
   resolve_theme_spec,
 )
 
+import bdiff_tui.apply (run_apply)
 import bdiff_tui.completions (generate as generate_completions)
 
 import bdiff_tui.draw (
@@ -42,7 +44,7 @@ import bdiff_tui.draw (
 )
 
 import bdiff_tui.keys (ChordPrefix, KeyBuffer, KeyCtx, map_event)
-import std.sys (MemFs, write_text)
+import std.sys (Fs, MemFs, Stdio, write_text)
 
 import terminal (
   Event,
@@ -424,6 +426,7 @@ test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cl
     .Some(s) ->
       assert s.contains("#compdef bdiff")
       assert s.contains("--git-cli")
+      assert s.contains("--follow-symlinks") and s.contains("--preview")
       assert s.contains("--completions")
       assert s.contains("catppuccin-mocha")
     .None -> assert false
@@ -431,12 +434,14 @@ test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cl
     .Some(s) ->
       assert s.contains("complete -F _bdiff_completions bdiff")
       assert s.contains("--git-cli")
+      assert s.contains("--follow-symlinks") and s.contains("--preview")
       assert s.contains("pierre-dark")
     .None -> assert false
   case generate_completions("fish") of
     .Some(s) ->
       assert s.contains("complete -c bdiff")
       assert s.contains("-l git-cli")
+      assert s.contains("-l follow-symlinks") and s.contains("-l preview")
       assert s.contains("-l completions")
     .None -> assert false
   assert generate_completions("powershell") is .None
@@ -806,3 +811,75 @@ test "TUI # removes the gutter, tabs follow preferences, and I cycles highlighti
   let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
   assert app.contains("2 + A       B")
   assert s.diff_opts.intraline_mode == .Word
+
+test "both frontends classify directory operands and honor the last symlink flag" =
+  provide MemFs
+    Fs.make_dir_all("/a")?
+    Fs.make_dir_all("/b")?
+    write_text("/file", "text")?
+    assert parse_command(["/a", "/b"], "bdiff") == .Run {
+      target = .DirPair { old_dir = "/a", new_dir = "/b" }, options = CliOptions {},
+    }
+    assert parse_command(["-L", "/a", "/b"], "bdiff-gui") == .Run {
+      target = .DirPair { old_dir = "/a", new_dir = "/b", follow_symlinks = true },
+      options = CliOptions { follow_symlinks = true },
+    }
+    assert parse_command(["--follow-symlinks", "/a", "/b", "--no-follow-symlinks"], "bdiff") == parse_command(["/a", "/b"], "bdiff")
+    assert parse_command(["/file", "/a"], "bdiff") is .BadArgs { .. }
+    assert parse_command(["/a", "/file"], "bdiff-gui") is .BadArgs { .. }
+
+test "apply accepts one action, stdin, alias, output and option terminator" =
+  assert parse_args(["apply", "f", "-"], "bdiff") == .Apply { base = "f", patch = "-", mode = .Stdout }
+  assert parse_args(["patch", "--check", "f", "p"], "bdiff") == .Apply { base = "f", patch = "p", mode = .Check }
+  assert parse_args(["apply", "--preview", "--", "-f", "-p"], "bdiff") == .Apply { base = "-f", patch = "-p", mode = .Preview }
+  assert parse_args(["apply", "-o", "out", "f", "p"], "bdiff") == .Apply { base = "f", patch = "p", mode = .Output { path = "out" } }
+  assert parse_args(["apply", "f", "p", "--output=out"], "bdiff") == parse_args(["apply", "--output", "out", "f", "p"], "bdiff")
+  assert parse_args(["apply", "-i", "f", "p"], "bdiff") == .Apply { base = "f", patch = "p", mode = .InPlace }
+  assert parse_args(["apply", "--in-place", "f", "p"], "bdiff") == parse_args(["apply", "-i", "f", "p"], "bdiff")
+  assert parse_args(["apply", "--check", "-i", "f", "p"], "bdiff") is .BadArgs { .. }
+  assert parse_args(["apply", "--preview", "-o", "x", "f", "p"], "bdiff") is .BadArgs { .. }
+  assert parse_args(["apply", "f", "p", "-o"], "bdiff") is .BadArgs { .. }
+  assert parse_args(["apply", "-i", "f"], "bdiff") is .BadArgs { .. }
+  assert parse_args(["apply", "--bad", "f", "p"], "bdiff") is .BadArgs { .. }
+  assert parse_args(["--", "apply", "p"], "bdiff") is .Run { target = .FilePair { .. }, .. }
+
+test "apply streams bytes, checks, previews and writes only the requested file" =
+  provide MemFs, Stdio.Capture
+    let patch = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n"
+    write_text("/f", "old\n")?
+    write_text("/p", patch)?
+    Stdio.Capture.feed_text(patch)
+    assert run_apply("/f", "-", .Stdout) == 0
+    assert Stdio.Capture.stdout_text()? == "new"
+    Stdio.Capture.clear_stdout()
+    assert run_apply("/f", "/p", .Check) == 0
+    assert Stdio.Capture.stdout_text()?.contains("+1 -1")
+    Stdio.Capture.clear_stdout()
+    assert run_apply("/f", "/p", .Preview) == 0
+    assert Stdio.Capture.stdout_text()?.contains("-old\n+new\n\\ No newline")
+    Stdio.Capture.clear_stdout()
+    assert run_apply("/f", "/p", .Output { path = "/out" }) == 0
+    assert Fs.read_text("/out")? == "new"
+    assert Fs.read_text("/f")? == "old\n"
+    assert run_apply("/f", "/p", .InPlace) == 0
+    assert Fs.read_text("/f")? == "new"
+    assert Fs.read_text("/p")? == patch
+    assert Stdio.Capture.stdout_bytes().is_empty() and Stdio.Capture.stderr_bytes().is_empty()
+
+test "failed apply cannot publish a prefix or truncate existing files" =
+  provide MemFs, Stdio.Capture
+    write_text("/base", "a\nb\nc\n")?
+    write_text("/out", "existing")?
+    let before = Fs.read("/base")?
+    write_text("/p", "@@ -1 +1 @@\n-a\n+A\n@@ -3 +3 @@\n-wrong\n+C\n")?
+    assert run_apply("/base", "/p", .InPlace) == 1
+    assert Stdio.Capture.stderr_text()?.contains("patch line 5")
+    assert run_apply("/base", "/p", .Output { path = "/out" }) == 1
+    assert run_apply("/base", "/p", .Output { path = "/absent" }) == 1
+    assert run_apply("/base", "/p", .Stdout) == 1
+    assert not Fs.exists("/absent")?
+    assert Fs.read_text("/out")? == "existing"
+    write_text("/p", "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+A\n--- c\n+++ d\n@@ -1 +1 @@\n-c\n+C\n")?
+    assert run_apply("/base", "/p", .InPlace) == 1
+    assert Stdio.Capture.stderr_text()?.contains("multi-file")
+    assert Fs.read("/base")? == before and Stdio.Capture.stdout_bytes().is_empty()

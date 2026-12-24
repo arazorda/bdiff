@@ -6,9 +6,10 @@ priv fn is_ignored_noise(path: str) -> bool {
 }
 
 /// Runs the blocking filesystem watcher loop until `stop` becomes true.
-pub fn run_watcher_loop(repo_root: str, stop: std.sync.Atomic<bool>, rx_ch: std.sync.Channel<bdiff_tui.draw.UiMsg>, waker: terminal.Waker) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, terminal.TermWakeSys } {
-    let cfg = watch.Config.opencode()
-    cfg.ignore.push(".blood")
+pub fn run_watcher_loop(roots: Vec<str>, stop: std.sync.Atomic<bool>, rx_ch: std.sync.Channel<bdiff_tui.draw.UiMsg>, waker: terminal.Waker) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, terminal.TermWakeSys } {
+    let pair = roots.len() == 2
+    let cfg = if pair { watch.Config.new() } else { watch.Config.opencode() }
+    if !pair { cfg.ignore.push(".blood") }
     let opened: Option<watch.Watch> = {
         try { .Some(watch.Watch.open(cfg)?) } catch {
             std.sys.IoError { .. } => .None,
@@ -18,7 +19,9 @@ pub fn run_watcher_loop(repo_root: str, stop: std.sync.Atomic<bool>, rx_ch: std.
         .None => (),
         .Some(w) => {
             defer watch.Watch.close(move w)
-            if w.attach(repo_root) is .None { return }
+            for root in roots {
+                if w.attach(root) is .None { return }
+            }
             let batch: Vec<watch.Event> = []
             let over: Vec<watch.Overflow> = []
             while !stop.load(std.sync.Ordering.Acquire) {
@@ -36,7 +39,7 @@ pub fn run_watcher_loop(repo_root: str, stop: std.sync.Atomic<bool>, rx_ch: std.
                 let dirty = !over.is_empty()
                 if !dirty {
                     for ev in batch {
-                        if !is_ignored_noise(ev.path) {
+                        if pair || !is_ignored_noise(ev.path) {
                             dirty = true
                             break
                         }

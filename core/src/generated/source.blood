@@ -5,7 +5,7 @@ namespace bdiff_core.source
 pub const DEFAULT_CONTEXT: u64 = 3
 
 /// Maximum worktree or standalone file size read into memory (64 MiB).
-pub const MAX_FILE_BYTES: u64 = 67_108_864
+pub const MAX_FILE_BYTES: u64 = bdiff_core.model.MAX_FILE_BYTES
 
 /// Bounds for Pass-2 content-similarity rename detection.
 priv const RENAME_MAX_CANDIDATES: u64 = 64
@@ -43,7 +43,7 @@ priv fn io_err(err: std.sys.IoError) -> SourceError {
     SourceError.Io { message: if err.path.len() > 0 { "${err.path}: ${label}" } else { label } }
 }
 
-priv fn resolve_local_path(base: str, raw_path: str) -> str {
+pub fn resolve_local_path(base: str, raw_path: str) -> str {
     let flavor = std.path.host_flavor()
     if raw_path.len() == 0 || std.path.is_abs_in(flavor, raw_path) || base.len() == 0 || base == "." {
         raw_path.clone()
@@ -459,6 +459,10 @@ pub fn load_working_tree_tracked(cwd: str) -> bdiff_core.model.DiffSession needs
 
 priv fn load_session_inner(cwd: str, target: bdiff_core.model.DiffTarget) -> bdiff_core.model.DiffSession needs { std.sys.Fs } fails { SourceError, git.Error, std.sys.IoError } {
     match target {
+        .DirPair { old_dir, new_dir, follow_symlinks } => {
+            let files = bdiff_core.dir_diff.compare_dirs(resolve_local_path(cwd, old_dir), resolve_local_path(cwd, new_dir), follow_symlinks)?
+            bdiff_core.model.DiffSession { title: "${old_dir} .. ${new_dir}", repo_root: cwd.clone(), target: target.clone(), files }
+        }
         .FilePair { old_path, new_path } => load_file_pair_session(cwd, old_path, new_path)?,
         .WorkingTree => load_working_tree(cwd, true, .WorkingTree)?,
         .WorkingTreeTracked => load_working_tree(cwd, false, .WorkingTreeTracked)?,
@@ -598,6 +602,9 @@ priv fn try_synthesize_index_conflict(repo: git.Repo, mut store: git.object.Stor
 
 priv fn load_file_diff_inner(session: bdiff_core.model.DiffSession, summary: bdiff_core.model.FileSummary, context: u64, opts: bdiff_core.model.DiffOpts) -> bdiff_core.model.LoadedFileDiff needs { std.sys.Fs } fails { SourceError, git.Error, std.sys.IoError } {
     match session.target {
+        .DirPair { old_dir, new_dir, follow_symlinks } => {
+            bdiff_core.dir_diff.load_dir_diff(resolve_local_path(session.repo_root, old_dir), resolve_local_path(session.repo_root, new_dir), follow_symlinks, summary, context, opts)
+        }
         .FilePair { old_path, new_path } => {
             let old_bytes: Vec<u8> = {
                 if is_null_device(old_path) { [] } else {

@@ -1,0 +1,114 @@
+--- Hermetic directory scan, selection and reload checks.
+module bdiff_core.dir_diff_tests
+
+import bdiff_core.model (DiffOpts, DiffSession, DiffTarget, LoadedFileDiff)
+import bdiff_core.source (SourceError, load_file_diff_with, load_session)
+import bdiff_core.state (AppState, apply_loaded_diff, apply_session, update)
+import std.sys (Fs, MemFs, write_text)
+
+def selected(session : DiffSession, idx : u64) -> LoadedFileDiff
+  needs Fs
+  fails SourceError =
+  load_file_diff_with(session, idx, 3, DiffOpts {})?
+
+test "directory scan omits identical data, sorts relative paths and loads fresh text on selection" =
+  provide MemFs
+    Fs.make_dir_all("/work/a/src/deep")?
+    Fs.make_dir_all("/work/b/src/deep")?
+    write_text("/work/a/src/deep/f", "old\n")?
+    write_text("/work/b/src/deep/f", "new\n")?
+    write_text("/work/a/src/deep/same", "same\n")?
+    write_text("/work/b/src/deep/same", "same\n")?
+    write_text("/work/a/z", "gone\n")?
+    write_text("/work/b/src.txt", "new\n")?
+    Fs.write("/work/a/data", [0u8, 1u8])?
+    Fs.write("/work/b/data", [0u8, 2u8])?
+    Fs.write("/work/a/same.bin", [0u8])?
+    Fs.write("/work/b/same.bin", [0u8])?
+    let target = DiffTarget.DirPair { old_dir = "a", new_dir = "b" }
+    let session = load_session("/work", target)?
+    assert session.files.len() == 4
+    assert session.files[0].path == "data" and session.files[0].is_binary
+    assert selected(session, 0)?.is_binary
+    assert session.files[1].path == "src.txt" and session.files[1].status == .Added
+    assert selected(session, 1)?.added == 1
+    assert session.files[2].path == "src/deep/f" and session.files[2].status == .Modified
+    assert session.files[3].path == "z" and session.files[3].status == .Deleted
+    assert selected(session, 3)?.deleted == 1
+    let app = AppState.new(move session)
+    assert app.diffs[2] is .None and app.total_added == 0
+    let deleted = selected(app.session, 3)?
+    apply_loaded_diff(mut app, 3, move deleted)
+    assert app.total_deleted == 1
+    write_text("/work/b/src/deep/f", "new\nextra\n")?
+    let d = selected(app.session, 2)?
+    assert d.added == 2 and d.deleted == 1
+    apply_loaded_diff(mut app, 2, move d)
+    assert app.total_added == 2 and app.total_deleted == 2
+    assert app.session.files[2].added == 2
+    assert update(mut app, .ToggleIgnoreWhitespace) is .LoadFile { .. }
+    assert app.total_added == 0 and app.session.files[2].deleted == 0
+    write_text("/work/b/src/deep/f", "old\n")?
+    assert update(mut app, .Reload) is .Reload
+    let next = load_session("/work", app.session.target)?
+    assert apply_session(mut app, move next) == .LoadFile { idx = 0 }
+    assert app.session.files.len() == 3 and app.diffs[2] is .None
+    assert app.total_added == 0 and app.total_deleted == 0
+
+test "directory type transitions preserve descendants and empty entries" =
+  provide MemFs
+    Fs.make_dir_all("/a")?
+    Fs.make_dir_all("/b/item")?
+    Fs.make_dir_all("/b/empty")?
+    write_text("/a/item", "text")?
+    write_text("/b/item/child", "child")?
+    write_text("/a/link", "text")?
+    Fs.symlink("item/child", "/b/link")?
+    write_text("/a/zero", "")?
+    let session = load_session("/", .DirPair { old_dir = "/a", new_dir = "/b" })?
+    assert session.files.len() == 5
+    assert session.files[0].path == "empty" and session.files[0].status == .Added
+    assert session.files[1].path == "item" and session.files[1].status == .TypeChanged
+    assert selected(session, 1)?.deleted == 1
+    assert session.files[2].path == "item/child" and session.files[2].status == .Added
+    assert selected(session, 2)?.added == 1
+    assert session.files[3].path == "link" and session.files[3].status == .TypeChanged
+    assert selected(session, 3)?.rows[2].text == "item/child"
+    assert session.files[4].path == "zero" and session.files[4].status == .Deleted
+
+test "links compare raw targets by default, -L follows files and directory aliases, reports cycles and broken links" =
+  provide MemFs
+    Fs.make_dir_all("/a")?
+    Fs.make_dir_all("/b")?
+    Fs.make_dir_all("/outside")?
+    write_text("/outside/f", "equal")?
+    write_text("/outside/g", "equal")?
+    Fs.symlink("/outside/f", "/a/alias")?
+    Fs.symlink("/outside/g", "/b/alias")?
+    Fs.symlink("missing", "/a/broken")?
+    Fs.symlink("missing", "/b/broken")?
+    Fs.symlink(".", "/a/cycle")?
+    Fs.symlink("/outside", "/b/dir")?
+    write_text("/a/file", "before")?
+    write_text("/b/file", "after")?
+    Fs.symlink("file", "/a/same")?
+    Fs.symlink("file", "/b/same")?
+    let raw = load_session("/", .DirPair { old_dir = "/a", new_dir = "/b" })?
+    assert raw.files.len() == 4
+    assert raw.files[0].path == "alias"
+    assert selected(raw, 0)?.rows[1].text == "/outside/f"
+    assert selected(raw, 0)?.rows[2].text == "/outside/g"
+    let follow = load_session("/", .DirPair { old_dir = "/a", new_dir = "/b", follow_symlinks = true })?
+    assert follow.files.len() == 6
+    assert follow.files[0].path == "broken"
+    assert selected(follow, 0)?.rows[0].kind is .Notice
+    assert selected(follow, 0)?.rows[0].text.contains("broken symlink")
+    assert follow.files[1].path == "cycle"
+    assert selected(follow, 1)?.rows[0].text.contains("cycle")
+    assert follow.files[2].path == "dir/f" and selected(follow, 2)?.added == 1
+    assert follow.files[3].path == "dir/g"
+    assert follow.files[4].path == "file"
+    assert follow.files[5].path == "same" and selected(follow, 5)?.rows[2].text == "after"
+    Fs.remove("/b/file")?
+    let missing = selected(follow, 4)?
+    assert missing.rows[0].kind is .Notice and missing.rows[0].text.contains("Cannot read")
