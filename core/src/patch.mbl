@@ -122,6 +122,7 @@ record FileAcc
   has_old_hdr    : bool = false
   is_binary      : bool = false
   in_binary_body : bool = false
+  index_line     : str = ""
   similarity     : u8 = 0
   old_mode       : u32 = 0
   new_mode       : u32 = 0
@@ -155,6 +156,7 @@ def flush_file(move acc : FileAcc, mut summaries : Vec FileSummary, mut diffs : 
       let hunks = acc.hunks
       let split_rows = build_split_rows(mut rows, mut hunks)
       LoadedFileDiff { path = path.clone(), is_binary = false, added = acc.added, deleted = acc.deleted, max_line = acc.max_line, rows, split_rows, hunks }
+  if acc.is_binary then loaded.source_fingerprint = move acc.index_line
   summaries.push(FileSummary {
     path,
     status,
@@ -184,7 +186,8 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
           let (old_p, new_p) = parse_diff_git_paths(line[11..line.len])
           acc = FileAcc { active = true, old_path = old_p, new_path = new_p }
         else if acc.active and not acc.in_binary_body then
-          if starts_with(line, b"new file mode ") then
+          if starts_with(line, b"index ") then acc.index_line = from_utf8_lossy(line)
+          else if starts_with(line, b"new file mode ") then
             acc.status = .Added
             acc.new_mode = parse_radix(line[14..line.len], 8, 0).to_u32()
           else if starts_with(line, b"deleted file mode ") then

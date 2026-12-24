@@ -70,6 +70,8 @@ pub def map_event(
         .Help ->
           buf.pending = .None
           map_help_key(code, mods)
+        .SubmitPrReview { .. } if (is_ctrl_only(mods) and (code == 115 or code == 83)) or code == 19 ->
+          .Some(.OverlayConfirm)
         .None -> map_normal_key(mut buf, code, mods, ctx.focus, ctx.has_search, ctx.has_visual)
         _ ->
           buf.pending = .None
@@ -195,6 +197,7 @@ def map_normal_key(
     '<'       -> .Some(.ResizeSidebar { delta = -4 })
     '>'       -> .Some(.ResizeSidebar { delta = 4 })
     'c'       -> .Some(.OpenNoteEditor)
+    'P'       -> .Some(.OpenSubmitPrReview)
     'M'       -> .Some(.ExportNotesMarkdown)
     'a'       -> .Some(.StageCurrentHunk)
     'x'       -> .Some(.UnstageCurrentHunk)

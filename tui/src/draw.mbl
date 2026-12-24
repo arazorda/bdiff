@@ -18,6 +18,8 @@ import bdiff_core.model (
   rgba_r,
 )
 
+import bdiff_core.review (PrReviewEvent, comment_count, review_counts, review_summary)
+import bdiff_core.review_store (outdated_count)
 import bdiff_core.state (
   Action,
   AppState,
@@ -315,6 +317,7 @@ def draw_overlay(s : AppState, term_cols, term_rows : u64, mut v : View UiMsg) =
     .Picker { kind, query, cursor, hits } ->
       draw_picker_modal(s, term_cols, term_rows, kind == .Files, query, cursor, hits, mut v)
     .Search { query } -> draw_search_bar(s, term_cols, term_rows, query, mut v)
+    .SubmitPrReview { event, body } -> draw_submit_review(s, term_cols, term_rows, event, body, mut v)
     .NoteEditor { old_line, new_line, end_line, body } ->
       draw_note_editor(s, term_cols, term_rows, old_line, new_line, end_line, body, mut v)
     .Help -> draw_help_modal(s, term_cols, term_rows, mut v)
@@ -357,6 +360,7 @@ def draw_help_modal(s : AppState, term_cols, term_rows : u64, mut v : View UiMsg
     ("V / y / Esc", "Visual select / copy / clear"),
     ("v / ]v / U", "Viewed / next / unviewed only"),
     ("c / M", "Inline note / export Markdown"),
+    ("P", "Submit GitHub PR review"),
     ("Y", "Copy current hunk (OSC 52)"),
     ("a / x", "Stage / unstage hunk"),
     ("1 / 2 / 3", "Conflict: ours / theirs / both"),
@@ -661,6 +665,7 @@ def draw_inline_note(note : ReviewNote, num_w : u64, th : Theme, mut v : View Ui
     _ -> "┃ note: "
   v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = c(th.fg), background = c(th.note_bg) }) \(mut v) ->
     v.span(" ${repeat_spaces(num_w * 2 + 1)} ", Style { foreground = nb })
+    if note.outdated then v.span("[outdated] ", Style { foreground = c(th.status_modified), bold = true })
     v.span(tag, Style { foreground = nb, bold = true })
     v.span(sanitize_single_line(note.body), Style { foreground = c(th.fg), italic = true })
 
@@ -1126,6 +1131,8 @@ def draw_footer(s : AppState, chord : KeyBuffer, mut v : View UiMsg) =
       for (k, lbl) in hints
         v.span(k, key_st)
         v.span(lbl, lbl_st)
+    let stale = outdated_count(s.notes)
+    if stale > 0 then v.text("${stale} outdated", foreground = c(th.status_modified), bold = true)
     if not s.status_msg.is_empty() then
       v.text(fit(sanitize_single_line(s.status_msg), 40, .Right), foreground = c(th.status_modified), bold = true)
     else
@@ -1211,3 +1218,31 @@ pub def sanitize_code_line(s : str) -> str =
   let buf = std.bytes.Bytes.with_capacity(expanded.len())
   push_sanitized(mut buf, expanded, false)
   std.bytes.Bytes.into_str_lossy(move buf)
+
+def draw_submit_review(s : AppState, cols, rows : u64, event : PrReviewEvent, body : str, mut v : View UiMsg) =
+  let target = case s.session.target of
+    .PullRequest { reference } -> sanitize_single_line(reference)
+    _ -> return
+  let th = s.theme
+  let accent = c(th.accent)
+  let fg = c(th.fg)
+  let muted = c(th.fg_muted)
+  let count = comment_count(s.notes)
+  let summary = review_summary(event, body, count)
+  let width = if cols > 80 then 76 else if cols > 4 then cols - 2 else cols
+  v.overlay(
+    "submit_review",
+    TuiOverlay {
+      width = .fixed(width.to_u16()), height = .fixed(8u16), background = c(th.overlay_bg),
+      border = Border.Rounded, border_color = accent, padding = Insets.x(1),
+      anchor = Anchor.Center, backdrop = true, trap_focus = false,
+    },
+  ) \(mut v) ->
+    v.text("Submit PR review to GitHub", foreground = accent, bold = true)
+    v.text(target, width = .Fill, foreground = fg, cut = .Left)
+    v.text(review_counts(s.notes), foreground = if count < s.notes.len() then c(th.status_modified) else muted)
+    v.text("↑/↓  ${event.label()}", foreground = accent, bold = true)
+    let preview = if summary.is_empty() then "Summary…" else sanitize_single_line(summary)
+    v.text("> ${preview}▏", width = .Fill, foreground = if body.is_empty() then muted else fg, cut = .Left)
+    v.text("Enter or Ctrl+S submit · Esc cancel", foreground = muted)
+  v.on_backdrop_click(.Act { action = .CloseOverlay })

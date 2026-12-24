@@ -229,13 +229,15 @@ pub struct ConflictBlock {
 }
 
 /// An inline review note attached to a file and single diff line or multi-line visual range.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct ReviewNote {
     pub file_path: str
     pub old_line: Option<u64> = .None
     pub new_line: Option<u64> = .None
     pub end_line: Option<u64> = .None
     pub body: str
+    pub anchor_text: str = ""
+    pub outdated: bool = false
 }
 
 /// Index entry pointing to a hunk header row inside `LoadedFileDiff.rows` and `split_rows`.
@@ -260,6 +262,7 @@ pub struct LoadedFileDiff {
     pub rows: Vec<DiffRow> = []
     pub split_rows: Vec<SplitRow> = []
     pub hunks: Vec<HunkAnchor> = []
+    pub source_fingerprint: str = ""
     pub raw_old: Vec<u8> = []
     pub raw_new: Vec<u8> = []
     pub old_offsets: Vec<u64> = []
@@ -281,6 +284,7 @@ pub fn LoadedFileDiff.binary(path: str) -> LoadedFileDiff {
 @derive(Eq, Show)
 pub struct DiffSession {
     pub title: str
+    pub pr_head: str = ""
     pub repo_root: str
     pub target: DiffTarget
     pub files: Vec<FileSummary> = []

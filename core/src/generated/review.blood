@@ -121,10 +121,15 @@ pub fn format_notes_markdown(notes: Vec<bdiff_core.model.ReviewNote>, session_ti
     }
     let out = std.bytes.Bytes.with_capacity(256)
     if session_title.is_empty() { out.push_str("# Review Notes\n") } else { out.push_str("# Review Notes — ${session_title}\n") }
+    let stale = bdiff_core.review_store.outdated_count(notes)
+    if stale > 0 { out.push_str("\n${stale} outdated notes\n") }
     for g in groups {
         out.push_str("\n## `${g}`\n\n")
         for note in notes {
-            if note.file_path == g { out.push_str("- **${format_note_line(note)}**: ${note.body}\n") }
+            if note.file_path == g {
+                let badge = if note.outdated { "[outdated] " } else { "" }
+                out.push_str("- ${badge}**${format_note_line(note)}**: ${note.body}\n")
+            }
         }
     }
     std.text.from_utf8_lossy(out.view_of())
@@ -337,4 +342,72 @@ pub fn resolve_conflict_block(content: str, block_idx: u64, choice: bdiff_core.m
 pub fn synthesize_conflict_text(base: [u8], ours: [u8], theirs: [u8], path: str) -> str {
     let merged = diff.merge_lines_3way(base, ours, theirs, diff.Merge3Options { style: diff.ConflictStyle.Merge, base_label: "base:${path}", ours_label: "HEAD", theirs_label: "incoming" })
     std.text.from_utf8_lossy(merged.bytes.view_of())
+}
+
+/// Only explicit submission has an event. Pending/draft reviews are never created.
+@derive(Copy, Eq, Show)
+pub enum PrReviewEvent {
+    Comment
+    Approve
+    RequestChanges
+}
+
+pub fn PrReviewEvent.label(event: PrReviewEvent) -> str {
+    match event {
+        .Comment => "COMMENT",
+        .Approve => "APPROVE",
+        .RequestChanges => "REQUEST_CHANGES",
+    }
+}
+
+pub fn PrReviewEvent.cycle(event: PrReviewEvent, down: bool) -> PrReviewEvent {
+    match event {
+        .Comment => if down { .Approve } else { .RequestChanges },
+        .Approve => if down { .RequestChanges } else { .Comment },
+        .RequestChanges => if down { .Comment } else { .Approve },
+    }
+}
+
+priv fn comment_start(n: bdiff_core.model.ReviewNote) -> u64 {
+    n.new_line ?? n.old_line ?? 0
+}
+
+priv fn can_post(n: bdiff_core.model.ReviewNote) -> bool {
+    let start = comment_start(n)
+    !n.outdated && !n.file_path.is_empty() && !n.body.trim().is_empty() && start > 0 && (n.end_line ?? start) >= start
+}
+
+pub fn comment_count(notes: Vec<bdiff_core.model.ReviewNote>) -> u64 {
+    notes.fold(0u64, { n, note => if can_post(note) { n + 1 } else { n } })
+}
+
+pub fn review_counts(notes: Vec<bdiff_core.model.ReviewNote>) -> str {
+    let count = comment_count(notes)
+    let skipped = notes.len() - count
+    let label = if count == 1 { "1 inline comment" } else { "${count} inline comments" }
+    if skipped == 0 { label } else { "${label} · ${skipped} skipped (${bdiff_core.review_store.outdated_count(notes)} outdated)" }
+}
+
+/// GitHub requires a body for comments and change requests. Show this same default in the modal.
+pub fn review_summary(event: PrReviewEvent, body: str, count: u64) -> str {
+    if !body.trim().is_empty() { return body.clone() }
+    match event {
+        .Comment => if count > 0 { "See inline comments." } else { "" },
+        .Approve => "",
+        .RequestChanges => "Requesting changes.",
+    }
+}
+
+pub fn build_pr_review_payload(commit_id: str, event: PrReviewEvent, body: str, notes: Vec<bdiff_core.model.ReviewNote>) -> str {
+    let comments: Vec<str> = []
+    for n in notes {
+        if !can_post(n) { continue }
+        let start = comment_start(n)
+        let line = n.end_line ?? start
+        let side = if n.new_line.is_some() { "RIGHT" } else { "LEFT" }
+        let range = if line > start { ",\"start_line\":${start},\"start_side\":\"${side}\"" } else { "" }
+        comments.push("{\"path\":${std.json.encode(n.file_path)},\"body\":${std.json.encode(n.body)},\"line\":${line},\"side\":\"${side}\"${range}}")
+    }
+    let summary = review_summary(event, body, comments.len())
+    "{\"commit_id\":${std.json.encode(commit_id)},\"event\":\"${event.label()}\",\"body\":${std.json.encode(summary)},\"comments\":[${std.text.join(comments, ",")}]}"
 }

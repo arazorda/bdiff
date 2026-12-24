@@ -214,6 +214,7 @@ Median of 15 warm iterations reusing `out : Vec syntax.Span` across synthetic re
 | `V` | Toggle visual line-range selection (`y` copy lines, `c` multi-line `L..–L..` note, `Esc` cancel) |
 | `v` / `]v` / `U` | Toggle file viewed (`✓`) / jump to next unviewed / toggle unviewed-only sidebar filter |
 | `c` / `M` | Add or edit inline review note (single line or visual range) / export Markdown (OSC 52) |
+| `P` | Open the GitHub review confirmation dialog in a PR session |
 | `a` / `x` | Stage current hunk (`--cached`) / unstage current hunk (`--staged`) |
 | `1` / `2` / `3` | Resolve active merge conflict block (ours / theirs / both) |
 | `t` | Cycle built-in theme (`pierre-dark` → `pierre-light` → `github-dark` → `catppuccin-mocha`) |
@@ -235,6 +236,14 @@ Median of 15 warm iterations reusing `out : Vec syntax.Span` across synthetic re
 | `b`, `<` / `>` | Toggle file tree sidebar / resize sidebar width |
 | `r` | Reload diff |
 | `q` / `Ctrl+c` | Quit |
+
+## Review sessions
+
+Both apps save notes and viewed marks locally for each repository and diff target. Set `BDIFF_STATE_DIR` to choose a directory. Otherwise reviews go to `$XDG_STATE_HOME/bdiff/reviews` or `$HOME/.local/state/bdiff/reviews`. The JSON files include note bodies and the original lines of code.
+
+When a file loads, changed content clears its viewed mark. A note whose original line changed or disappeared gets an `[outdated]` badge. Export with `M` to see all notes, including those on missing lines. Use **Dismiss outdated notes** in the command palette to remove them.
+
+In a PR session, press `P` or choose **Submit PR review to GitHub**. Use ↑/↓ to choose `COMMENT`, `APPROVE`, or `REQUEST_CHANGES`. Check the target, comment count and summary. Outdated notes and notes without valid coordinates stay local. Press `Esc` to cancel or `Enter` / `Ctrl+S` to send through `gh`. If the PR head changed, reopen the PR before submitting. Local notes remain after submission, so submitting again can duplicate comments.
 
 ## Workspace layout
 
@@ -260,7 +269,7 @@ bdiff/
 │   ├── package.blood      # Depends only on `bdiff_core` (zero UI/TUI/terminal/watch deps)
 │   └── src/
 │       ├── cli.mbl        # Shared CLI parser, help, themes list & COLORFGBG detection
-│       └── ops.mbl        # `git apply --cached`, `git diff` fallback, parallel `gh pr` & watch fingerprint
+│       └── ops.mbl        # `git apply --cached`, `git diff` fallback, GitHub PR loading/submission & watch fingerprint
 ├── tui/                   # `bdiff_tui` — terminal frontend over `pkg/tui`, `pkg/terminal` & `pkg/watch`
 │   ├── package.blood      # Entry `bdiff_tui.main`
 │   └── src/

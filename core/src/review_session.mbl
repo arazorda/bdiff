@@ -1,0 +1,28 @@
+--- Shared host hooks. The state machine only marks changes and never writes to disk.
+module bdiff_core.review_session
+
+import bdiff_core.review_store (load_review, review_directory, review_session_key, save_review)
+import bdiff_core.state (AppState, apply_persisted_review, snapshot_review)
+import std.sys (Env, Fs, IoError)
+
+pub record ReviewStore
+  pub dir : str = ""
+  pub key : str = ""
+
+pub def open_review(mut app : AppState, pending_untracked : bool = false) -> ReviewStore
+  needs Env, Fs =
+  let store = ReviewStore { dir = review_directory(), key = review_session_key(app.session) }
+  if load_review(store.dir, store.key) is .Some(review) then
+    apply_persisted_review(mut app, move review, pending_untracked)
+    flush_review(store, mut app)
+  store
+
+pub def flush_review(store : ReviewStore, mut app : AppState)
+  needs Fs =
+  if not app.review_dirty then return
+  if store.dir.is_empty() then
+    app.status_msg = "Review unsaved. Set BDIFF_STATE_DIR"
+    return
+  case try save_review(store.dir, snapshot_review(app, store.key)) of
+    .Ok(_) -> app.review_dirty = false
+    .Err(IoError { kind, .. }) -> app.status_msg = "Review unsaved. ${kind.message()}"

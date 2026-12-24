@@ -651,3 +651,37 @@ test "v0.0.9 visual selection V+y copy, ranged note, help modal, resizable sideb
     let _ = send_key(mut s, mut kb, 63, 0)
     assert s.overlay == bdiff_core.state.Overlay.None
 }
+
+test "TUI marks outdated notes, previews PR review omissions and submits only on confirmation" {
+    let s = sample_state()
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    assert send_key(mut s, mut kb, 80, 0) == .None && s.overlay == .None
+    s.session.target = .PullRequest { reference: "42" }
+    s.cursor_row = 1
+    let _ = send_key(mut s, mut kb, 99, 0)
+    let _ = bdiff_core.state.update(mut s, .SetOverlayText { text: "Check this" })
+    let _ = send_key(mut s, mut kb, terminal.KEY_ENTER, 0)
+    let diff = sample_diff("src/greet.mbl")
+    diff.rows[1].text = "changed"
+    bdiff_core.state.apply_loaded_diff(mut s, 0, move diff)
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(120u16, 24u16)
+    let vl = bdiff_tui.draw.VListState {}
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.contains("[outdated]") && app.contains("1 outdated")
+    assert send_key(mut s, mut kb, 80, 0) == .None
+    assert (s.overlay is .SubmitPrReview { event: .Comment, .. })
+    assert send_key(mut s, mut kb, 106, terminal.MOD_CTRL) == .None
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.contains("Submit PR review to GitHub") && app.contains("APPROVE")
+    assert app.contains("0 inline comments") && app.contains("1 skipped (1 outdated)")
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert send_key(mut s, mut kb, terminal.KEY_ESCAPE, 0) == .None && s.overlay == .None
+    let _ = send_key(mut s, mut kb, 80, 0)
+    assert send_key(mut s, mut kb, terminal.KEY_ENTER, 0) == .None
+    let _ = send_key(mut s, mut kb, 107, terminal.MOD_CTRL)
+    let _ = send_key(mut s, mut kb, 120, 0)
+    let _ = send_key(mut s, mut kb, terminal.KEY_BACKSPACE, 0)
+    let _ = send_key(mut s, mut kb, 121, 0)
+    assert (send_key(mut s, mut kb, 115, terminal.MOD_CTRL) == .SubmitPrReview { reference: "42", event: .RequestChanges, body: "y" })
+    assert s.overlay == .None && send_key(mut s, mut kb, terminal.KEY_ENTER, 0) == .None
+}

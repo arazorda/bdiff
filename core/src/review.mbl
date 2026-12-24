@@ -12,6 +12,7 @@ import bdiff_core.model (
   LoadedFileDiff, ReviewNote, SplitRow,
 )
 
+import bdiff_core.review_store (outdated_count)
 import std.bytes (Bytes, find_byte)
 import std.text (from_utf8_lossy)
 
@@ -122,10 +123,14 @@ pub def format_notes_markdown(notes : Vec ReviewNote, session_title : str) -> st
   let out = Bytes.with_capacity(256)
   if session_title.is_empty() then out.push_str("# Review Notes\n")
   else out.push_str("# Review Notes — ${session_title}\n")
+  let stale = outdated_count(notes)
+  if stale > 0 then out.push_str("\n${stale} outdated notes\n")
   for g in groups
     out.push_str("\n## `${g}`\n\n")
     for note in notes
-      if note.file_path == g then out.push_str("- **${format_note_line(note)}**: ${note.body}\n")
+      if note.file_path == g then
+        let badge = if note.outdated then "[outdated] " else ""
+        out.push_str("- ${badge}**${format_note_line(note)}**: ${note.body}\n")
   from_utf8_lossy(out.view_of())
 
 -- ---------------------------------------------------------------------------
@@ -363,3 +368,56 @@ pub def synthesize_conflict_text(base, ours, theirs : [u8], path : str) -> str =
     Merge3Options { style = ConflictStyle.Merge, base_label = "base:${path}", ours_label = "HEAD", theirs_label = "incoming" },
   )
   from_utf8_lossy(merged.bytes.view_of())
+
+--- Only explicit submission has an event. Pending/draft reviews are never created.
+pub data PrReviewEvent = Comment | Approve | RequestChanges deriving Copy, Eq, Show
+
+pub def PrReviewEvent.label(event : PrReviewEvent) -> str =
+  case event of
+    .Comment -> "COMMENT"
+    .Approve -> "APPROVE"
+    .RequestChanges -> "REQUEST_CHANGES"
+
+pub def PrReviewEvent.cycle(event : PrReviewEvent, down : bool) -> PrReviewEvent =
+  case event of
+    .Comment -> if down then .Approve else .RequestChanges
+    .Approve -> if down then .RequestChanges else .Comment
+    .RequestChanges -> if down then .Comment else .Approve
+
+def comment_start(n : ReviewNote) -> u64 =
+  n.new_line ?? (n.old_line ?? 0)
+
+def can_post(n : ReviewNote) -> bool =
+  let start = comment_start(n)
+  not n.outdated and not n.file_path.is_empty() and not n.body.trim().is_empty()
+    and start > 0 and (n.end_line ?? start) >= start
+
+pub def comment_count(notes : Vec ReviewNote) -> u64 =
+  notes.fold(0u64) \(n, note) -> if can_post(note) then n + 1 else n
+
+pub def review_counts(notes : Vec ReviewNote) -> str =
+  let count = comment_count(notes)
+  let skipped = notes.len() - count
+  let label = if count == 1 then "1 inline comment" else "${count} inline comments"
+  if skipped == 0 then label
+  else "${label} · ${skipped} skipped (${outdated_count(notes)} outdated)"
+
+--- GitHub requires a body for comments and change requests. Show this same default in the modal.
+pub def review_summary(event : PrReviewEvent, body : str, count : u64) -> str =
+  if not body.trim().is_empty() then return body.clone()
+  case event of
+    .Comment -> if count > 0 then "See inline comments." else ""
+    .Approve -> ""
+    .RequestChanges -> "Requesting changes."
+
+pub def build_pr_review_payload(commit_id : str, event : PrReviewEvent, body : str, notes : Vec ReviewNote) -> str =
+  let comments : Vec str = []
+  for n in notes
+    if not can_post(n) then continue
+    let start = comment_start(n)
+    let line = n.end_line ?? start
+    let side = if n.new_line.is_some() then "RIGHT" else "LEFT"
+    let range = if line > start then ",\"start_line\":${start},\"start_side\":\"${side}\"" else ""
+    comments.push("{\"path\":${std.json.encode(n.file_path)},\"body\":${std.json.encode(n.body)},\"line\":${line},\"side\":\"${side}\"${range}}")
+  let summary = review_summary(event, body, comments.len())
+  "{\"commit_id\":${std.json.encode(commit_id)},\"event\":\"${event.label()}\",\"body\":${std.json.encode(summary)},\"comments\":[${std.text.join(comments, ",")}]}"

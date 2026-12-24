@@ -3,6 +3,7 @@ namespace bdiff_tui
 
 /// Mutable state carried through the `tui.run` event loop.
 pub struct ShellState {
+    pub reviews: bdiff_core.review_session.ReviewStore = bdiff_core.review_session.ReviewStore {}
     pub cwd: str
     pub app: bdiff_core.state.AppState
     pub backend: bdiff_shell.cli.ReloadBackend = .Native
@@ -83,7 +84,11 @@ priv fn try_reopen_stdin_tty() -> bool needs { std.os.Libc } {
 }
 
 priv fn run_effect(mut sh: ShellState, move eff: bdiff_core.state.Effect) -> tui.Action needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    match move eff {
+    let result = match move eff {
+        .SubmitPrReview { reference, event, body } => {
+            bdiff_shell.ops.submit_confirmed_review(mut sh.app, reference, event, body)
+            tui.Action.Redraw
+        }
         .None => tui.Action.Redraw,
         .Quit => tui.Action.Quit,
         .LoadFile { idx } => {
@@ -115,21 +120,22 @@ priv fn run_effect(mut sh: ShellState, move eff: bdiff_core.state.Effect) -> tui
             tui.Action.Redraw
         }
     }
+    bdiff_core.review_session.flush_review(sh.reviews, mut sh.app)
+    result
 }
 
 priv fn run_untracked_scan(repo_root: str, rx_ch: std.sync.Channel<bdiff_tui.draw.UiMsg>, waker: terminal.Waker) needs { std.sys.Fs, terminal.TermWakeSys } {
     match (try bdiff_core.source.load_untracked_files(repo_root)) {
         .Ok(files) => {
-            if !files.is_empty() {
-                let _ = rx_ch.try_send(.UntrackedLoaded { files })
-                let _ = waker.wake()
-            }
+            let _ = rx_ch.try_send(.UntrackedLoaded { files })
+            let _ = waker.wake()
         }
         .Err(_) => (),
     }
 }
 
 priv fn launch_tui(mut sh: ShellState, options: bdiff_shell.cli.CliOptions, enable_watch: bool, async_untracked: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    sh.reviews = bdiff_core.review_session.open_review(mut sh.app, async_untracked)
     let _ = bdiff_core.state.update(mut sh.app, .SetViewMode { mode: options.view_mode })
     sh.app.wrap_lines = options.wrap_lines
     sh.app.watching = enable_watch
@@ -198,7 +204,8 @@ priv fn run_tui_loop(mut rt: tui.Runtime<bdiff_tui.draw.UiMsg>, mut sh: ShellSta
                 if added && !bdiff_core.state.has_active_diff(st.app) && !st.app.session.files.is_empty() {
                     bdiff_shell.ops.load_file_into_app(mut st.app, st.app.selected_file)
                 }
-                if added { tui.Action.Redraw } else { tui.Action.None }
+                bdiff_core.review_session.flush_review(st.reviews, mut st.app)
+                tui.Action.Redraw
             }
             .WatchChanged => {
                 let eff = bdiff_core.state.request_reload(mut st.app)

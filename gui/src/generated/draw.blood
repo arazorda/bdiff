@@ -51,7 +51,7 @@ priv fn press_tint(base: ui.Color, light: bool) -> ui.Color {
 
 /// Draws the complete native GPU `bdiff` window from `AppState`, `ViewPrefs`, and active chord prefix.
 pub fn draw(s: bdiff_core.state.AppState, prefs: ViewPrefs, chord: u8, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
-    bdiff_gui.keys.register_keys(s, chord, mut v)
+    if (s.overlay is .None | .Search { .. }) { bdiff_gui.keys.register_keys(s, chord, mut v) }
     let vp = v.vp()
     let th = s.theme
     let bg = c(th.bg)
@@ -691,6 +691,7 @@ priv fn draw_inline_note(note: bdiff_core.model.ReviewNote, idx: u64, th: bdiff_
     v.row("note_${idx}", ui.Box { w: .Fill, h: .fixed(24.0), gap: 8.0, align: .Center, style: card_st }, { mut v =>
         v.spacer("pad", .fixed(76.0), .fixed(1.0))
         v.rect("bar", ui.Box { w: .fixed(3.0), h: .fixed(16.0), style: bar_st })
+        if note.outdated { v.text("outdated", "[outdated]", hdr_st) }
         v.text("tag", tag, hdr_st)
         v.text("body", note.body, body_st)
     })
@@ -792,6 +793,8 @@ priv fn draw_status_bar(s: bdiff_core.state.AppState, prefs: ViewPrefs, chord: u
     let msg_st = v.style(ui.Style { color: .Some(c(th.status_modified)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     let accent_st = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     v.row("status", ui.Box { w: .Fill, h: .fixed(STATUS_H), gap: 10.0, align: .Center, style: bar_st }, { mut v =>
+        let stale = bdiff_core.review_store.outdated_count(s.notes)
+        if stale > 0 { v.text("stale", "${stale} outdated", msg_st) }
         v.text("hints", "scroll/j/k · ]c/[c hunk · ]f/[f file · s split · t theme · ⌘+/- zoom · ⌘P files · Space cmds · / search · v viewed · c note · ? help · q quit", hint_st)
         v.space()
         if chord == ']' { v.text("ch", "]…", accent_st) } else if chord == '[' { v.text("ch", "[…", accent_st) }
@@ -830,6 +833,9 @@ priv fn draw_modal_overlay(s: bdiff_core.state.AppState, vp_w: f32, vp_h: f32, m
             let w: f32 = if vp_w > 640.0 { 580.0 } else if vp_w > 120.0 { vp_w - 48.0 } else { 280.0 };
             ("modal_bg", if kind == .Files { "file_picker" } else { "cmd_palette" }, w, 72.0, th.overlay_border, 14.0)
         }
+        .SubmitPrReview { .. } => {
+            ("review_bg", "submit_review", if vp_w > 640.0 { 580.0 } else { vp_w - 32.0 }, 96.0, th.accent, 16.0)
+        }
         .NoteEditor { .. } => {
             ("note_bg", "note_editor", if vp_w > 600.0 { 520.0 } else { 300.0 }, 96.0, th.note_border, 14.0)
         }
@@ -844,9 +850,11 @@ priv fn draw_modal_overlay(s: bdiff_core.state.AppState, vp_w: f32, vp_h: f32, m
         v.on_click(.Act { action: .CloseOverlay })
         v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, style: center_st }, { mut v =>
             v.col(card_key, ui.Box { w: .fixed(card_w), h: .Hug, gap: 10.0, style: card_st }, { mut v =>
+                bdiff_gui.keys.register_keys(s, 0, mut v)
                 match s.overlay {
                     .Help => draw_help_body(s, mut v),
                     .Picker { kind, query, cursor, hits } => draw_picker_body(s, vp_h, kind == .Files, query, cursor, hits, mut v),
+                    .SubmitPrReview { event, body } => draw_submit_review(s, event, body, mut v),
                     .NoteEditor { old_line, new_line, end_line, body } => draw_note_body(s, old_line, new_line, end_line, body, mut v),
                     _ => (),
                 }
@@ -860,7 +868,7 @@ priv fn draw_help_body(s: bdiff_core.state.AppState, mut v: ui.View<bdiff_gui.ke
     let title_st = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
     let key_st = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(12.0, ui.FACE_MONO) })
     let desc_st = v.style(ui.Style { color: .Some(c(th.fg)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let rows: Vec<(str, str, str, str)> = [("j / k, ↑ / ↓", "Move diff cursor", "V / y / Esc", "Visual select / copy / clear"), ("d / u, PgDn/Up", "Half-page scroll", "v / ]v / U", "Viewed / next / unviewed only"), ("g / G", "Jump top / bottom", "c / M", "Inline note / export Markdown"), ("]c / [c, n / N", "Next / prev hunk or match", "a / x", "Stage / unstage current hunk"), ("]f / [f, } / {", "Next / prev file", "1 / 2 / 3", "Conflict: ours / theirs / both"), ("s / w", "Split view / soft wrap", "⌘P / f", "Fuzzy file picker"), ("b / < / >", "Toggle / resize sidebar", "Space / ⌘K", "Command palette"), ("⌘+ / ⌘- / ⌘0", "Zoom font in / out / reset", "/ / t / r / ? / q", "Search / theme / reload / help / quit")]
+    let rows: Vec<(str, str, str, str)> = [("j / k, ↑ / ↓", "Move diff cursor", "V / y / Esc", "Visual select / copy / clear"), ("d / u, PgDn/Up", "Half-page scroll", "v / ]v / U", "Viewed / next / unviewed only"), ("g / G", "Jump top / bottom", "c / M", "Inline note / export Markdown"), ("P", "Submit GitHub PR review", "↑ / ↓", "Cycle review event"), ("]c / [c, n / N", "Next / prev hunk or match", "a / x", "Stage / unstage current hunk"), ("]f / [f, } / {", "Next / prev file", "1 / 2 / 3", "Conflict: ours / theirs / both"), ("s / w", "Split view / soft wrap", "⌘P / f", "Fuzzy file picker"), ("b / < / >", "Toggle / resize sidebar", "Space / ⌘K", "Command palette"), ("⌘+ / ⌘- / ⌘0", "Zoom font in / out / reset", "/ / t / r / ? / q", "Search / theme / reload / help / quit")]
     v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, { mut v =>
         v.text("t", "bdiff-gui v${bdiff_core.model.VERSION} · Keybindings", title_st)
         v.space()
@@ -992,5 +1000,33 @@ priv fn draw_note_body(s: bdiff_core.state.AppState, old_line: Option<u64>, new_
     v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: ui.Justify.End }, { mut v =>
         draw_pill_btn(mut v, "cancel", "Cancel", false, th, .Act { action: .CloseOverlay })
         draw_pill_btn(mut v, "save", "Save", true, th, .Act { action: .OverlayConfirm })
+    })
+}
+
+priv fn draw_submit_review(s: bdiff_core.state.AppState, event: bdiff_core.review.PrReviewEvent, body: str, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
+    let target = match s.session.target {
+        .PullRequest { reference } => reference,
+        _ => return,
+    }
+    let th = s.theme
+    let count = bdiff_core.review.comment_count(s.notes)
+    let summary = bdiff_core.review.review_summary(event, "", count)
+    let title = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let normal = v.style(ui.Style { color: .Some(c(th.fg)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let warning = v.style(ui.Style { color: .Some(c(th.status_modified)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let field = v.style(ui.Style { bg: .Some(c(th.surface)), color: .Some(c(th.fg)), border: .Some(c(th.border)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    v.text("title", "Submit PR review to GitHub", title)
+    v.text("target", target, normal)
+    v.text("count", bdiff_core.review.review_counts(s.notes), if count < s.notes.len() { warning } else { normal })
+    v.row("event", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
+        draw_pill_btn(mut v, "cycle", event.label(), true, th, .Act { action: .OverlayDown })
+        v.text("hint", "Click or use ↑/↓ to change", normal)
+    })
+    v.field("summary", if summary.is_empty() { "Review summary…" } else { summary }, body, ui.FieldSpec { style: field }, { move text =>
+        bdiff_gui.keys.UiMsg.Act { action: .SetOverlayText { text } }
+    })
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: ui.Justify.End }, { mut v =>
+        draw_pill_btn(mut v, "cancel", "Cancel (Esc)", false, th, .Act { action: .CloseOverlay })
+        draw_pill_btn(mut v, "submit", "Submit (Enter / Ctrl+S)", true, th, .Act { action: .OverlayConfirm })
     })
 }

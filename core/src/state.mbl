@@ -10,7 +10,11 @@ import bdiff_core.model (
   FuzzyHit, HunkAnchor, LoadedFileDiff, PickerKind, ReviewNote, SearchMatch, SpaceMode, ViewMode,
 )
 
-import bdiff_core.review (build_hunk_patch, format_notes_markdown)
+import bdiff_core.review (PrReviewEvent, build_hunk_patch, comment_count, format_notes_markdown)
+import bdiff_core.review_store (
+  PersistedReview, ViewedEntry, file_fingerprint, outdated_count, prune_outdated,
+  reconcile_notes, reconcile_viewed,
+)
 import bdiff_core.tree (FileTree, fuzzy_filter_files)
 
 --- Which pane currently receives keyboard navigation.
@@ -21,6 +25,7 @@ pub data Overlay
   = None
   | Picker { kind : PickerKind, query : str, cursor : u64, hits : Vec FuzzyHit }
   | Search { query : str }
+  | SubmitPrReview { event : PrReviewEvent, body : str }
   | NoteEditor { old_line : Option u64, new_line : Option u64, end_line : Option u64, body : str }
   | Help
   deriving Eq, Show
@@ -84,6 +89,8 @@ pub data Action
   | ToggleUnviewedFilter
   | NextUnviewedFile
   | ClearAllViewed
+  | OpenSubmitPrReview
+  | DismissOutdated
   | OpenNoteEditor
   | ExportNotesMarkdown
   | StageCurrentHunk
@@ -106,6 +113,7 @@ pub record CommandSpec
 pub data Effect
   = None
   | LoadFile { idx : u64 }
+  | SubmitPrReview { reference : str, event : PrReviewEvent, body : str }
   | CopyText { text : str, label : str }
   | GitApplyPatch { repo_root : str, patch : str, cached : bool, reverse : bool, label : str }
   | ResolveConflict { file_idx : u64, block_idx : u64, choice : ConflictChoice }
@@ -151,6 +159,8 @@ pub record AppState
   pub search_matches : Vec SearchMatch = []
   pub active_match : Option u64 = .None
   pub notes : Vec ReviewNote = []
+  pub viewed_files : Vec ViewedEntry = []
+  pub review_dirty : bool = false
   saved_pos : Vec (u64, u64) = []
 
 --- Built-in command palette catalog.
@@ -174,6 +184,7 @@ pub def default_commands() -> Vec CommandSpec =
     CommandSpec { title = "Clear all viewed marks", shortcut = "", category = "Review", action = .ClearAllViewed },
     CommandSpec { title = "Toggle visual line selection", shortcut = "V", category = "Select", action = .ToggleVisual },
     CommandSpec { title = "Copy selected lines", shortcut = "y", category = "Copy", action = .CopySelection },
+    CommandSpec { title = "Dismiss outdated notes", shortcut = "", category = "Review", action = .DismissOutdated },
     CommandSpec { title = "Add or edit review note", shortcut = "c", category = "Review", action = .OpenNoteEditor },
     CommandSpec { title = "Export review notes (Markdown)", shortcut = "M", category = "Review", action = .ExportNotesMarkdown },
     CommandSpec { title = "Stage current hunk", shortcut = "a", category = "Git", action = .StageCurrentHunk },
@@ -214,6 +225,8 @@ pub def AppState.new(move session : DiffSession, move theme : Theme = Theme.pier
     commands = default_commands(),
     saved_pos = empty_saved_pos(n),
   }
+  if s.session.target is .PullRequest { .. } then
+    s.commands.push(CommandSpec { title = "Submit PR review to GitHub", shortcut = "P", category = "Review", action = .OpenSubmitPrReview })
   sync_tree_scroll(mut s)
   s
 
@@ -254,6 +267,44 @@ pub def AppState.from_patch_reloadable(
   s.is_static_patch = false
   s
 
+--- Restore both eager patch diffs and lazy native sessions. A later file load
+--- checks its saved fingerprint before retaining the provisional viewed mark.
+pub def apply_persisted_review(mut s : AppState, move review : PersistedReview, pending_untracked : bool = false) =
+  s.notes = move review.notes
+  s.viewed_files = move review.viewed_files
+  s.diff_rev += 1
+  for slot in s.diffs
+    if slot is .Some(d) then
+      if reconcile_notes(mut s.notes, d) then s.review_dirty = true
+      if reconcile_viewed(mut s.viewed_files, d) then s.review_dirty = true
+  restore_marks(mut s)
+  if not pending_untracked then reconcile_missing_paths(mut s)
+  recount_totals(mut s)
+  if s.filter_unviewed then rebuild_tree(mut s)
+
+def restore_marks(mut s : AppState) =
+  let paths : Set str = Set.new()
+  for entry in s.viewed_files
+    paths.insert(entry.path.clone())
+  for f in mut s.session.files
+    f.viewed = paths.contains(f.path)
+
+def reconcile_missing_paths(mut s : AppState) =
+  if s.notes.is_empty() and s.viewed_files.is_empty() then return
+  let paths : Set str = Set.new()
+  for f in s.session.files
+    paths.insert(f.path.clone())
+  let count = s.viewed_files.len()
+  s.viewed_files = [e.clone() for e in s.viewed_files if paths.contains(e.path)]
+  if s.viewed_files.len() != count then s.review_dirty = true
+  for n in mut s.notes
+    if not n.outdated and not paths.contains(n.file_path) then
+      n.outdated = true
+      s.review_dirty = true
+
+pub def snapshot_review(s : AppState, key : str) -> PersistedReview =
+  PersistedReview { session_key = key.clone(), notes = s.notes.clone(), viewed_files = s.viewed_files.clone() }
+
 --- Requests a reload, deferring it into `s.pending_reload` while an overlay or visual selection is active.
 pub def request_reload(mut s : AppState) -> Effect =
   if s.is_static_patch then
@@ -288,6 +339,7 @@ pub def apply_session(mut s : AppState, move session : DiffSession) -> Effect =
   s.diff_rev += 1
   s.pending_reload = false
   s.session = move session
+  reconcile_missing_paths(mut s)
   if not viewed_set.is_empty() then
     for f in mut s.session.files
       if viewed_set.contains(f.path) then f.viewed = true
@@ -322,7 +374,6 @@ pub def apply_session(mut s : AppState, move session : DiffSession) -> Effect =
 --- Merges asynchronously loaded untracked files into `s.session.files` in O(N + M) using a
 --- `Set str`, preserving `selected_file`, `diffs` cache, `saved_pos`, `scroll_y`, and `viewed`.
 pub def merge_untracked_files(mut s : AppState, move untracked : Vec FileSummary) -> bool =
-  if untracked.is_empty() then return false
   let known : Set str = Set.new()
   for f in s.session.files
     known.insert(f.path.clone())
@@ -331,7 +382,9 @@ pub def merge_untracked_files(mut s : AppState, move untracked : Vec FileSummary
     if not known.contains(f.path) then
       known.insert(f.path.clone())
       fresh.push(move f)
-  if fresh.is_empty() then return false
+  if fresh.is_empty() then
+    reconcile_missing_paths(mut s)
+    return false
   sort_files_if_needed(mut fresh)
   if files_are_sorted(s.session.files) then
     let old_n = s.session.files.len()
@@ -375,6 +428,8 @@ pub def merge_untracked_files(mut s : AppState, move untracked : Vec FileSummary
       s.session.files.push(move f)
       s.diffs.push(.None)
       s.saved_pos.push((0, 0))
+  reconcile_missing_paths(mut s)
+  if not s.viewed_files.is_empty() then restore_marks(mut s)
   recount_totals(mut s)
   rebuild_tree(mut s)
   true
@@ -382,7 +437,13 @@ pub def merge_untracked_files(mut s : AppState, move untracked : Vec FileSummary
 --- Highlights `loaded`, installs it into `s.diffs[idx]` (zero duplicate clone), and syncs stats.
 pub def apply_loaded_diff(mut s : AppState, idx : u64, move loaded : LoadedFileDiff) =
   highlight_file_diff(mut loaded, s.theme)
+  if reconcile_notes(mut s.notes, loaded) then s.review_dirty = true
   if idx < s.session.files.len() then
+    if reconcile_viewed(mut s.viewed_files, loaded) then
+      s.review_dirty = true
+      if s.session.files[idx].viewed and s.viewed_total > 0 then s.viewed_total -= 1
+      s.session.files[idx].viewed = false
+      if s.filter_unviewed then rebuild_tree(mut s)
     s.total_added = s.total_added - s.session.files[idx].added + loaded.added
     s.total_deleted = s.total_deleted - s.session.files[idx].deleted + loaded.deleted
     s.session.files[idx].added = loaded.added
@@ -541,6 +602,14 @@ pub def update(mut s : AppState, action : Action) -> Effect =
     .ToggleViewed ->
       if s.selected_file < s.session.files.len() then
         let next = not s.session.files[s.selected_file].viewed
+        let path = s.session.files[s.selected_file].path.clone()
+        if next then
+          if active_diff(s) is .Some(d) then
+            let fingerprint = file_fingerprint(d)
+            s.viewed_files.push(ViewedEntry { path, fingerprint })
+        else
+          s.viewed_files = [e.clone() for e in s.viewed_files if e.path != path]
+        s.review_dirty = true
         s.session.files[s.selected_file].viewed = next
         if next then s.viewed_total += 1 else if s.viewed_total > 0 then s.viewed_total -= 1
         if s.filter_unviewed then rebuild_tree(mut s)
@@ -553,9 +622,22 @@ pub def update(mut s : AppState, action : Action) -> Effect =
     .ClearAllViewed ->
       for f in mut s.session.files
         f.viewed = false
+      s.viewed_files = []
+      s.review_dirty = true
       s.viewed_total = 0
       if s.filter_unviewed then rebuild_tree(mut s)
       s.status_msg = "Cleared all viewed marks"
+    .OpenSubmitPrReview ->
+      if s.session.target is .PullRequest { .. } then
+        s.overlay = .SubmitPrReview { event = .Comment, body = "" }
+      else s.status_msg = "Open a GitHub PR to submit a review"
+    .DismissOutdated ->
+      let count = outdated_count(s.notes)
+      if count > 0 then
+        prune_outdated(mut s.notes)
+        s.review_dirty = true
+        s.diff_rev += 1
+      s.status_msg = "Dismissed ${count} outdated notes"
     .OpenNoteEditor -> open_note_editor(mut s)
     .ExportNotesMarkdown ->
       let md = format_notes_markdown(s.notes, s.session.title)
@@ -1017,7 +1099,9 @@ def expand_active(mut s : AppState, gap_opt : Option u64) =
       let changed = case gap_opt of
         .Some(g) -> expand_gap(mut loaded, g, EXPAND_STEP)
         .None    -> expand_all_gaps(mut loaded)
-      if changed then highlight_file_diff(mut loaded, s.theme)
+      if changed then
+        highlight_file_diff(mut loaded, s.theme)
+        if reconcile_notes(mut s.notes, loaded) then s.review_dirty = true
       s.diffs[idx] = .Some(move loaded)
       if changed then
         s.diff_rev += 1
@@ -1099,6 +1183,8 @@ def set_overlay_text(mut s : AppState, text : str) =
       s.overlay = .Search { query = text.clone() }
       s.search_query = text.clone()
       refresh_search(mut s, true)
+    .SubmitPrReview { event, .. } ->
+      s.overlay = .SubmitPrReview { event, body = text.clone() }
     .NoteEditor { old_line, new_line, end_line, .. } ->
       s.overlay = .NoteEditor { old_line, new_line, end_line, body = text.clone() }
 
@@ -1120,6 +1206,9 @@ def overlay_edit(mut s : AppState, ch_opt : Option u32) =
       if changed then
         s.search_query = sq
         refresh_search(mut s, true)
+    .SubmitPrReview { event, body } ->
+      let _ = edit_text(mut body, ch_opt)
+      s.overlay = .SubmitPrReview { event, body }
     .NoteEditor { old_line, new_line, end_line, body } ->
       let _ = edit_text(mut body, ch_opt)
       s.overlay = .NoteEditor { old_line, new_line, end_line, body }
@@ -1127,6 +1216,8 @@ def overlay_edit(mut s : AppState, ch_opt : Option u32) =
 def overlay_move(mut s : AppState, down : bool) =
   case s.overlay of
     .None | .NoteEditor { .. } | .Help -> ()
+    .SubmitPrReview { event, body } ->
+      s.overlay = .SubmitPrReview { event = event.cycle(down), body = body.clone() }
     .Search { .. } -> jump_match(mut s, down)
     .Picker { .. } ->
       let cur = move s.overlay
@@ -1146,6 +1237,15 @@ def overlay_confirm(mut s : AppState) -> Effect =
   s.overlay = .None
   let eff : Effect = case move cur of
     .None | .Search { .. } | .Help -> .None
+    .SubmitPrReview { event, body } ->
+      case s.session.target of
+        .PullRequest { reference } ->
+          if event == .Comment and body.trim().is_empty() and comment_count(s.notes) == 0 then
+            s.status_msg = "Enter a summary or add inline comments"
+            s.overlay = .SubmitPrReview { event, body }
+            .None
+          else .SubmitPrReview { reference = reference.clone(), event, body }
+        _ -> .None
     .NoteEditor { old_line, new_line, end_line, body } ->
       save_note(mut s, old_line, new_line, end_line, body)
       .None
@@ -1326,7 +1426,18 @@ def open_note_editor(mut s : AppState) =
             case (first_u, last_u) of
               (.Some(a), .Some(b)) ->
                 let (s_u, e_u) = if a <= b then (a, b) else (b, a)
-                let end_ln : Option u64 = if e_u != s_u then line_num_of(d.rows[e_u].old_line, d.rows[e_u].new_line) else .None
+                let end_ln : Option u64 = if e_u == s_u then .None
+                else if s.session.target is .PullRequest { .. } then
+                  let last = if d.rows[s_u].new_line.is_some() then d.rows[e_u].new_line else d.rows[e_u].old_line
+                  if last.is_none() then
+                    s.status_msg = "Select lines on one side of the PR"
+                    return
+                  for i in s_u..e_u
+                    if d.rows[i].kind is .HunkHeader then
+                      s.status_msg = "Select lines within one PR hunk"
+                      return
+                  last
+                else line_num_of(d.rows[e_u].old_line, d.rows[e_u].new_line)
                 (d.rows[s_u].old_line, d.rows[s_u].new_line, end_ln)
               _ -> (.None, .None, .None)
           .None ->
@@ -1355,14 +1466,24 @@ def save_note(mut s : AppState, old_line, new_line, end_line : Option u64, raw_b
         if i != rm_idx then kept.push(s.notes[i].clone())
       s.notes = kept
       s.diff_rev += 1
+      s.review_dirty = true
       s.status_msg = "Removed note"
     return
+  let anchor_text = case active_diff(s) of
+    .Some(d) ->
+      for row in d.rows
+        if row.old_line == old_line and row.new_line == new_line then break row.text.clone()
+      else ""
+    .None -> ""
+  s.review_dirty = true
   case existing of
     .Some(ex_idx) ->
+      s.notes[ex_idx].anchor_text = anchor_text
+      s.notes[ex_idx].outdated = false
       s.notes[ex_idx].body = body
       s.notes[ex_idx].end_line = end_line
     .None ->
-      s.notes.push(ReviewNote { file_path = path, old_line, new_line, end_line, body })
+      s.notes.push(ReviewNote { file_path = path, old_line, new_line, end_line, body, anchor_text })
   s.diff_rev += 1
   s.status_msg = "Saved note"
 
