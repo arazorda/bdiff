@@ -24,6 +24,7 @@ priv const ZSH_COMPLETION: str = """
       '(-V --version)'{-V,--version}'[print version]' \\
       '--list-themes[list available built-in themes]' \\
       '(--staged --cached)'{--staged,--cached}'[diff staged changes against HEAD]' \\
+      '(--tracked -uno)'{--tracked,-uno}'[skip untracked files for fast monorepo startup]' \\
       '(-s --split -u --unified)'{-s,--split}'[start in side-by-side split view]' \\
       '(-u --unified -s --split)'{-u,--unified}'[start in unified diff view]' \\
       '(-w --wrap)'{-w,--wrap}'[enable soft line wrapping]' \\
@@ -61,7 +62,7 @@ priv const BASH_COMPLETION: str = """
       prev="$${COMP_WORDS[COMP_CWORD-1]}"
     fi
 
-    opts="--staged --cached --split -s --unified -u --wrap -w --watch -W --ignore-space -b --minimal --theme -T --list-themes --git-cli --completions --help -h --version -V"
+    opts="--staged --cached --tracked -uno --split -s --unified -u --wrap -w --watch -W --ignore-space -b --minimal --theme -T --list-themes --git-cli --completions --help -h --version -V pr"
     themes="pierre-dark pierre-light github-dark catppuccin-mocha auto"
     shells="zsh bash fish"
 
@@ -114,6 +115,9 @@ priv const FISH_COMPLETION: str = """
   complete -c pdiff -l list-themes -d 'List available built-in themes'
   complete -c pdiff -l staged -d 'Diff staged changes against HEAD'
   complete -c pdiff -l cached -d 'Diff staged changes against HEAD (alias for --staged)'
+  complete -c pdiff -l tracked -d 'Skip untracked files for fast monorepo startup'
+  complete -c pdiff -o uno -d 'Skip untracked files (alias for --tracked)'
+  complete -c pdiff -n '__fish_use_subcommand' -a 'pr' -d 'Review a GitHub PR via gh CLI (pdiff pr <num|url>)'
   complete -c pdiff -s s -l split -d 'Start in side-by-side split view'
   complete -c pdiff -s u -l unified -d 'Start in unified diff view'
   complete -c pdiff -s w -l wrap -d 'Enable soft line wrapping'

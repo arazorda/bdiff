@@ -2,7 +2,7 @@
 module pdiff_tui.git_ops
 
 import pdiff_core.model (AlgoMode, ConflictChoice, DiffOpts, DiffSession, DiffTarget, ParsedPatch, SpaceMode)
-import pdiff_core.patch (parse_patch)
+import pdiff_core.patch (format_pr_title, parse_patch)
 import pdiff_core.review (resolve_conflict_block)
 import pdiff_core.source (SourceError, read_worktree_text, worktree_file_path)
 
@@ -181,3 +181,41 @@ pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> Pa
   let detail = from_utf8_lossy(out.stderr).trim()
   let msg = if detail.is_empty() then "git ${subcmd} exited with error" else detail
   fail GitOpError.Failed { message = "git ${subcmd}: ${msg}" }
+
+--- Loads a GitHub pull request diff via `gh pr diff` and best-effort `gh pr view` metadata.
+pub def load_pr_diff(cwd, reference : str) -> ParsedPatch
+  needs Process
+  fails GitOpError =
+  reject_flag_ref(reference)?
+  let diff_cmd = Command {
+    program = "gh",
+    args = ["pr", "diff", reference.clone()],
+    cwd = cwd.clone(),
+    stdout = Stream.Capture,
+    stderr = Stream.Capture,
+    timeout_ns = 30_000_000_000u64,
+  }
+  let diff_out =
+    try run_bytes(diff_cmd, 0)?
+    catch
+      IoError { kind, path } ->
+        fail GitOpError.Failed { message = "gh CLI failed (${path}): ${kind.message()} (install GitHub CLI `gh` to use `pdiff pr`)" }
+  if diff_out.timed_out then fail GitOpError.Failed { message = "gh pr diff timed out" }
+  if diff_out.truncated then fail GitOpError.Failed { message = "gh pr diff output exceeded capture limit" }
+  if diff_out.status != Exit.Code { code = 0 } then
+    let detail = from_utf8_lossy(diff_out.stderr).trim()
+    let msg = if detail.is_empty() then "gh pr diff failed for '${reference}'" else detail
+    fail GitOpError.Failed { message = msg }
+  let meta_cmd = Command {
+    program = "gh",
+    args = ["pr", "view", reference.clone(), "--json", "number,title,headRefName,baseRefName"],
+    cwd = cwd.clone(),
+    stdout = Stream.Capture,
+    stderr = Stream.Capture,
+    timeout_ns = 10_000_000_000u64,
+  }
+  let meta_json = case try run_bytes(meta_cmd, 0) of
+    .Ok(mo) if mo.status == Exit.Code { code = 0 } -> from_utf8_lossy(mo.stdout)
+    _ -> ""
+  let title = format_pr_title(meta_json, reference)
+  parse_patch(title, diff_out.stdout)

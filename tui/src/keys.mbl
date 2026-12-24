@@ -45,13 +45,19 @@ pub def KeyBuffer.hint(buf : KeyBuffer) -> str =
 pub def diff_viewport_rows(term_rows : u64) -> u64 =
   if term_rows > 3 then term_rows - 3 else 1
 
+--- Focus and active-mode flags passed to `map_event`.
+pub record KeyCtx
+  pub focus      : FocusPane = .Diff
+  pub has_search : bool = false
+  pub has_visual : bool = false
+  deriving Copy, Eq, Show
+
 --- Maps one `terminal.Event` with modal overlay priority into an optional `pdiff_core.state.Action`.
 pub def map_event(
   mut buf : KeyBuffer,
   ev : Event,
-  focus : FocusPane,
   overlay : Overlay,
-  has_search : bool,
+  ctx : KeyCtx,
 ) -> Option Action =
   case ev of
     .Resize { cols, rows, .. } ->
@@ -60,11 +66,14 @@ pub def map_event(
       else .None
     .Key { code, mods, kind, .. } ->
       if kind == KEY_RELEASE then return .None
-      if not (overlay is .None) then
-        buf.pending = .None
-        map_overlay_key(code, mods)
-      else
-        map_normal_key(mut buf, code, mods, focus, has_search)
+      case overlay of
+        .Help ->
+          buf.pending = .None
+          map_help_key(code, mods)
+        .None -> map_normal_key(mut buf, code, mods, ctx.focus, ctx.has_search, ctx.has_visual)
+        _ ->
+          buf.pending = .None
+          map_overlay_key(code, mods)
     .Mouse { kind, .. } ->
       if not (overlay is .None) then .None
       else if kind == MOUSE_SCROLL_UP then .Some(.ScrollBy { delta = -3 })
@@ -85,6 +94,11 @@ def is_plain(mods : u8) -> bool =
 def is_ctrl_c(code : u32, mods : u8) -> bool =
   (is_ctrl_only(mods) and (code == 99 or code == 67 or code == 3))
     or (code == 3 and (mods & (MOD_ALT | MOD_SUPER)) == 0)
+
+def map_help_key(code : u32, mods : u8) -> Option Action =
+  if is_ctrl_c(code, mods) or code == KEY_ESCAPE then return .Some(.CloseOverlay)
+  if not is_plain(mods) then return .None
+  if code == KEY_ENTER or code == 63 or code == 113 then .Some(.CloseOverlay) else .None
 
 def map_overlay_key(code : u32, mods : u8) -> Option Action =
   if is_ctrl_c(code, mods) or code == KEY_ESCAPE then return .Some(.CloseOverlay)
@@ -107,6 +121,7 @@ def map_normal_key(
   mods : u8,
   focus : FocusPane,
   has_search : bool,
+  has_visual : bool,
 ) -> Option Action =
   let plain = is_plain(mods)
   if buf.pending != .None then
@@ -131,9 +146,12 @@ def map_normal_key(
       117 | 85 | 21 -> .Some(.PageUp)
       _ -> .None
   if not plain then return .None
-  if code == KEY_ESCAPE then return if has_search then .Some(.ClearSearch) else .None
-  if code == KEY_DOWN then return if focus == .Sidebar then .Some(.SidebarDown) else .Some(.ScrollBy { delta = 1 })
-  if code == KEY_UP then return if focus == .Sidebar then .Some(.SidebarUp) else .Some(.ScrollBy { delta = -1 })
+  if code == KEY_ESCAPE then
+    return if has_visual then .Some(.ClearVisual)
+    else if has_search then .Some(.ClearSearch)
+    else .None
+  if code == KEY_DOWN then return if focus == .Sidebar then .Some(.SidebarDown) else .Some(.MoveCursor { delta = 1 })
+  if code == KEY_UP then return if focus == .Sidebar then .Some(.SidebarUp) else .Some(.MoveCursor { delta = -1 })
   if code == KEY_ENTER then return if focus == .Sidebar then .Some(.SidebarOpen) else .None
   if code == KEY_LEFT then return .Some(.ScrollX { delta = -4 })
   if code == KEY_RIGHT then return .Some(.ScrollX { delta = 4 })
@@ -153,8 +171,8 @@ def map_normal_key(
     'g' ->
       buf.pending = .G
       .None
-    'j'       -> if focus == .Sidebar then .Some(.SidebarDown) else .Some(.ScrollBy { delta = 1 })
-    'k'       -> if focus == .Sidebar then .Some(.SidebarUp) else .Some(.ScrollBy { delta = -1 })
+    'j'       -> if focus == .Sidebar then .Some(.SidebarDown) else .Some(.MoveCursor { delta = 1 })
+    'k'       -> if focus == .Sidebar then .Some(.SidebarUp) else .Some(.MoveCursor { delta = -1 })
     'h'       -> .Some(.ScrollX { delta = -4 })
     'l'       -> .Some(.ScrollX { delta = 4 })
     '0'       -> .Some(.ScrollXReset)
@@ -168,9 +186,14 @@ def map_normal_key(
     'f'       -> .Some(.OpenFilePicker)
     ' ' | ':' -> .Some(.OpenCommandPalette)
     '/'       -> .Some(.OpenSearch)
-    'y'       -> .Some(.CopyFilePath)
+    '?'       -> .Some(.OpenHelp)
+    'V'       -> .Some(.ToggleVisual)
+    'y'       -> if has_visual then .Some(.CopySelection) else .Some(.CopyFilePath)
     'Y'       -> .Some(.CopyCurrentHunk)
     'v'       -> .Some(.ToggleViewed)
+    'U'       -> .Some(.ToggleUnviewedFilter)
+    '<'       -> .Some(.ResizeSidebar { delta = -4 })
+    '>'       -> .Some(.ResizeSidebar { delta = 4 })
     'c'       -> .Some(.OpenNoteEditor)
     'M'       -> .Some(.ExportNotesMarkdown)
     'a'       -> .Some(.StageCurrentHunk)

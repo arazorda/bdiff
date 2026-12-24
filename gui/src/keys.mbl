@@ -17,6 +17,7 @@ pub data UiMsg
   | ZoomIn
   | ZoomOut
   | ZoomReset
+  | WatchTick
   | CloseModal
   | Quit
   deriving Eq, Show

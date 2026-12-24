@@ -11,13 +11,15 @@ import pdiff_core.source (
   load_file_diff_with,
   load_patch_file,
   load_session,
+  load_untracked_files,
+  load_working_tree_tracked,
 )
 
-import pdiff_core.state (AppState, Effect, apply_loaded_diff, apply_session, set_theme, update)
+import pdiff_core.state (AppState, Effect, apply_loaded_diff, apply_session, has_active_diff, merge_untracked_files, set_theme, update)
 import pdiff_tui.completions (generate as generate_completions)
 import pdiff_tui.draw (UiMsg, VListState, draw_with_vlist, sanitize_single_line)
-import pdiff_tui.git_ops (GitOpError, PatchApplyRequest, apply_patch, fallback_git_diff, resolve_conflict_file)
-import pdiff_tui.keys (KeyBuffer, map_event)
+import pdiff_tui.git_ops (GitOpError, PatchApplyRequest, apply_patch, fallback_git_diff, load_pr_diff, resolve_conflict_file)
+import pdiff_tui.keys (KeyBuffer, KeyCtx, map_event)
 import pdiff_tui.watcher (run_watcher_loop)
 import std.bytes (Bytes)
 import std.num (parse_u64)
@@ -26,18 +28,20 @@ import std.sync (Atomic, Channel, Ordering)
 import std.sys (Clock, Env, FileKind, Fs, IoError, Process, Stdio)
 import std.tasks (Tasks)
 import std.text (ascii_lower_str, eq_ignore_ascii_case)
-import terminal (Event, HostSys, Mux, TermWakeCtlSys, TermWakeSys, WakeChannel, caps_from_env, clip_seq_for)
+import terminal (Event, HostSys, Mux, TermWakeCtlSys, TermWakeSys, WakeChannel, Waker, caps_from_env, clip_seq_for)
 import tui (Action as TuiAction, RunConfig, Runtime, run as tui_run)
 import ui.tokens (Theme as TokenTheme)
 
-pub const VERSION : str = "0.0.8"
+pub const VERSION : str = "0.0.9"
 
 const USAGE : str = """
-  pdiff — terminal diff viewer (v0.0.8)
+  pdiff — terminal diff viewer (v0.0.9)
 
   usage:
-    pdiff [OPTIONS]                   diff working tree (or read piped diff on stdin)
+    pdiff [OPTIONS]                   diff working tree (tracked instant, untracked async)
+    pdiff [OPTIONS] --tracked         diff tracked changes only (alias: -uno; skips untracked scan)
     pdiff [OPTIONS] --staged          diff staged changes against HEAD (alias: --cached)
+    pdiff [OPTIONS] pr <num|url>      review a GitHub pull request via `gh` CLI
     pdiff [OPTIONS] <rev>             show diff introduced by commit <rev>
     pdiff [OPTIONS] <from>..<to>      diff tree <from> to tree <to>
     pdiff [OPTIONS] <from>...<to>     diff merge-base(from, to) to <to>
@@ -53,6 +57,7 @@ const USAGE : str = """
     -T, --theme <name|path> color theme (built-in, `auto`, or VS Code JSON/JSONC path)
     --list-themes           list available built-in themes and exit
     --completions <shell>   print shell completion script (zsh, bash, fish) and exit
+    --tracked, -uno         skip untracked files for fast monorepo startup
     -s, --split             start in side-by-side split view
     -u, --unified           start in unified diff view (default)
     -w, --wrap              enable soft line wrapping
@@ -65,29 +70,28 @@ const USAGE : str = """
     PDIFF_THEME             default theme name or VS Code JSON/JSONC path when --theme is unset
 
   keys:
+    ?                       floating keybinding help cheat sheet
     Ctrl-p / f              fuzzy file picker
     Space / :               command palette
     /                       search inside active diff (n / N jump, Esc clears)
     t                       cycle color theme (pierre-dark/light, github-dark, catppuccin-mocha)
-    v / ]v                  toggle file viewed / jump to next unviewed file
-    c / M                   add/edit inline review note / export notes as Markdown (OSC 52)
+    V / y / Esc             visual line-range select / copy lines (or file path) / clear
+    v / ]v / U              toggle file viewed / next unviewed / unviewed-only filter
+    c / M                   add/edit inline review note (single or visual range) / export Markdown
     a / x                   stage current hunk (working tree) / unstage hunk (--staged)
     1 / 2 / 3               resolve active merge conflict (ours / theirs / both)
-    y / Y                   copy active file path / current hunk (OSC 52)
-    j / k, Down / Up        scroll diff (or move cursor in file tree)
+    Y                       copy current hunk (OSC 52)
+    j / k, Down / Up        move diff cursor (or cursor in file tree); click any diff line
     h / l, Left / Right     horizontal scroll (when wrap is off); 0 resets
     d / u, Ctrl-d / Ctrl-u  half-page down / up (also PageDown / PageUp)
     gg / G, Home / End      jump to top / bottom
     ]c / [c                 next / previous hunk (n / N when not searching)
     ]f / [f, } / {          next / previous file
-    s                       toggle unified / side-by-side split view
-    w                       toggle soft line wrapping
-    W                       toggle ignore all whitespace
-    A                       toggle minimal / standard diff algorithm
+    s / w                   toggle split view / soft line wrapping
+    W / A                   toggle ignore whitespace / minimal diff algorithm
     e / E                   expand nearest hidden context gap / expand all
-    Tab                     toggle focus between file tree and diff pane
-    Enter                   open file or toggle folder in tree
-    b                       toggle file tree sidebar
+    Tab / Enter             switch focus / open file or toggle folder
+    b / < / >               toggle sidebar / shrink or widen sidebar
     r                       reload diff
     q / Ctrl-c              quit
 
@@ -134,6 +138,7 @@ pub record ShellState
 pub def parse_args(args : Vec str) -> CliCmd =
   let opts = CliOptions {}
   let staged = false
+  let tracked_only = false
   let stop_flags = false
   let positionals : Vec str = []
   let i : u64 = 0
@@ -150,6 +155,10 @@ pub def parse_args(args : Vec str) -> CliCmd =
         "--list-themes"    -> return .ListThemes
         "--staged" | "--cached" ->
           staged = true
+          i += 1
+          continue
+        "--tracked" | "-uno" ->
+          tracked_only = true
           i += 1
           continue
         "-s" | "--split" ->
@@ -215,8 +224,12 @@ pub def parse_args(args : Vec str) -> CliCmd =
     if not positionals.is_empty() then
       return .BadArgs { message = "unexpected argument after --staged: ${positionals[0]} (run `pdiff --help` for usage)" }
     return .Run { target = .Staged, options = opts }
+  if positionals.len() == 2 and positionals[0] == "pr" then
+    return .Run { target = .PullRequest { reference = positionals[1].clone() }, options = opts }
+  if positionals.len() == 1 and positionals[0] == "pr" then
+    return .BadArgs { message = "`pr` requires a pull request number or URL (e.g. `pdiff pr 42`)" }
   case positionals.len() of
-    0 -> .Run { target = .WorkingTree, options = opts }
+    0 -> .Run { target = if tracked_only then .WorkingTreeTracked else .WorkingTree, options = opts }
     1 -> parse_single_target(positionals[0], move opts)
     2 -> .Run { target = .FilePair { old_path = positionals[0].clone(), new_path = positionals[1].clone() }, options = opts }
     _ -> .BadArgs { message = "too many arguments (run `pdiff --help` for usage)" }
@@ -447,7 +460,16 @@ def run_effect(mut sh : ShellState, move eff : Effect) -> TuiAction
       reload_session_with_msg(mut sh, "Reloaded")
       TuiAction.Redraw
 
-def launch_tui(mut sh : ShellState, options : CliOptions, enable_watch : bool) -> u8
+def run_untracked_scan(repo_root : str, rx_ch : Channel UiMsg, waker : Waker)
+  needs Fs, TermWakeSys =
+  case try load_untracked_files(repo_root) of
+    .Ok(files) ->
+      if not files.is_empty() then
+        let _ = rx_ch.try_send(.UntrackedLoaded { files })
+        let _ = waker.wake()
+    .Err(_) -> ()
+
+def launch_tui(mut sh : ShellState, options : CliOptions, enable_watch, async_untracked : bool) -> u8
   needs Fs, Env, Stdio, Process, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
   let _ = update(mut sh.app, .SetViewMode { mode = options.view_mode })
   sh.app.wrap_lines = options.wrap_lines
@@ -463,16 +485,33 @@ def launch_tui(mut sh : ShellState, options : CliOptions, enable_watch : bool) -
   defer WakeChannel.close(move wch)
   let rx_ch = Channel.new @UiMsg(16)
   defer Channel.release(move rx_ch)
-  let rc : i32 = if enable_watch then
+  let scan_root = sh.app.session.repo_root.clone()
+  let do_scan = async_untracked and not scan_root.is_empty()
+  let rc : i32 = if enable_watch or do_scan then
     let stop = Atomic.new(false)
-    let waker = wch.waker()
+    let waker_w = wch.waker()
+    let waker_u = wch.waker()
     let watch_root = sh.app.session.repo_root.clone()
     scope
-      let worker = fork run_watcher_loop(watch_root, stop, rx_ch, waker)
-      let code = run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
-      stop.store(true, Ordering.Release)
-      worker.join_ok()
-      code
+      if enable_watch and do_scan then
+        let w1 = fork run_watcher_loop(watch_root, stop, rx_ch, waker_w)
+        let w2 = fork run_untracked_scan(scan_root, rx_ch, waker_u)
+        let code = run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
+        stop.store(true, Ordering.Release)
+        w1.join_ok()
+        w2.join_ok()
+        code
+      else if enable_watch then
+        let w1 = fork run_watcher_loop(watch_root, stop, rx_ch, waker_w)
+        let code = run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
+        stop.store(true, Ordering.Release)
+        w1.join_ok()
+        code
+      else
+        let w2 = fork run_untracked_scan(scan_root, rx_ch, waker_u)
+        let code = run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
+        w2.join_ok()
+        code
   else
     run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
   if rc == 0 then 0 else 1
@@ -503,6 +542,11 @@ def run_tui_loop(
           let _ = update(mut st.app, .CloseOverlay)
           let eff = update(mut st.app, action)
           run_effect(mut st, move eff)
+        .UntrackedLoaded { files } ->
+          let added = merge_untracked_files(mut st.app, move files)
+          if added and not has_active_diff(st.app) and not st.app.session.files.is_empty() then
+            load_file_into_state(mut st, st.app.selected_file)
+          if added then TuiAction.Redraw else TuiAction.None
         .WatchChanged ->
           let eff = update(mut st.app, .Reload)
           run_effect(mut st, move eff),
@@ -516,8 +560,12 @@ def run_tui_loop(
           return TuiAction.None
         _ -> ()
       let had_pending = st.keys.pending != .None
-      let has_search = not st.app.search_query.is_empty()
-      case map_event(mut st.keys, ev, st.app.focus, st.app.overlay, has_search) of
+      let ctx = KeyCtx {
+        focus = st.app.focus,
+        has_search = not st.app.search_query.is_empty(),
+        has_visual = st.app.visual_anchor is .Some(_),
+      }
+      case map_event(mut st.keys, ev, st.app.overlay, ctx) of
         .Some(action) ->
           if action is .CycleTheme | .SetTheme { .. } then st.auto_theme = false
           let eff = update(mut st.app, action)
@@ -538,7 +586,7 @@ def launch_patch(
   let app = AppState.from_patch(move parsed.session, move parsed.diffs, move theme)
   if not status_msg.is_empty() then app.status_msg = status_msg.clone()
   let sh = ShellState { cwd = cwd.clone(), app, backend = backend.clone(), auto_theme }
-  launch_tui(mut sh, options, false)
+  launch_tui(mut sh, options, false, false)
 
 def run_stdin_patch(explicit : bool, options : CliOptions, move theme : Theme, auto_theme : bool, cwd : str) -> u8
   needs Fs, Env, Stdio, Process, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
@@ -590,8 +638,14 @@ def run_cli(args : Vec str) -> u8
             .Err(err) ->
               Stdio.eprintln("pdiff: ${err.describe()}")
               1
+        .PullRequest { reference } ->
+          return case try load_pr_diff(cwd, reference) of
+            .Ok(parsed) -> launch_patch(move parsed, options, move resolved_theme, auto_theme, cwd, "", .StaticPatch)
+            .Err(GitOpError.Failed { message }) ->
+              Stdio.eprintln("pdiff: ${message}")
+              1
         _ -> ()
-      let is_git = target is .WorkingTree | .Staged | .Commit { .. } | .Range { .. } | .MergeBase { .. }
+      let is_git = target is .WorkingTree | .WorkingTreeTracked | .Staged | .Commit { .. } | .Range { .. } | .MergeBase { .. }
       if options.git_cli and is_git then
         return case try fallback_git_diff(cwd, target, options.diff_opts) of
           .Ok(parsed) ->
@@ -599,7 +653,9 @@ def run_cli(args : Vec str) -> u8
           .Err(GitOpError.Failed { message }) ->
             Stdio.eprintln("pdiff: ${message}")
             1
-      let session = case try load_session(cwd, target) of
+      let async_untracked = target is .WorkingTree
+      let load_res = if async_untracked then try load_working_tree_tracked(cwd) else try load_session(cwd, target)
+      let session = case move load_res of
         .Ok(s) -> move s
         .Err(err) ->
           case target of
@@ -618,13 +674,14 @@ def run_cli(args : Vec str) -> u8
               .Err(_) -> ()
           Stdio.eprintln("pdiff: ${err.describe()}")
           return 1
+      if async_untracked then session.target = .WorkingTree
       let has_files = not session.files.is_empty()
       let watch_ok = options.watch and not session.repo_root.is_empty()
       let app = AppState.new(move session, move resolved_theme)
       app.diff_opts = options.diff_opts
       let sh = ShellState { cwd = cwd.clone(), app, auto_theme }
       if has_files then load_file_into_state(mut sh, 0)
-      launch_tui(mut sh, options, watch_ok)
+      launch_tui(mut sh, options, watch_ok, async_untracked)
 
 pub def main() -> () =
   provide std.sys.Host, std.tasks.PoolTasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup

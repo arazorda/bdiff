@@ -157,3 +157,30 @@ pub fn fallback_git_diff(cwd: str, target: pdiff_core.model.DiffTarget, opts: pd
     let msg = if detail.is_empty() { "git ${subcmd} exited with error" } else { detail }
     fail GitOpError.Failed { message: "git ${subcmd}: ${msg}" }
 }
+
+/// Loads a GitHub pull request diff via `gh pr diff` and best-effort `gh pr view` metadata.
+pub fn load_pr_diff(cwd: str, reference: str) -> pdiff_core.model.ParsedPatch needs { std.sys.Process } fails { GitOpError } {
+    reject_flag_ref(reference)?
+    let diff_cmd = std.sys.Command { program: "gh", args: ["pr", "diff", reference.clone()], cwd: cwd.clone(), stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: 30_000_000_000u64 }
+    let diff_out = {
+        try { std.sys.run_bytes(diff_cmd, 0)? } catch {
+            std.sys.IoError { kind, path } => {
+                fail GitOpError.Failed { message: "gh CLI failed (${path}): ${kind.message()} (install GitHub CLI `gh` to use `pdiff pr`)" }
+            }
+        }
+    }
+    if diff_out.timed_out { fail GitOpError.Failed { message: "gh pr diff timed out" } }
+    if diff_out.truncated { fail GitOpError.Failed { message: "gh pr diff output exceeded capture limit" } }
+    if (diff_out.status != std.sys.Exit.Code { code: 0 }) {
+        let detail = std.text.from_utf8_lossy(diff_out.stderr).trim()
+        let msg = if detail.is_empty() { "gh pr diff failed for '${reference}'" } else { detail }
+        fail GitOpError.Failed { message: msg }
+    }
+    let meta_cmd = std.sys.Command { program: "gh", args: ["pr", "view", reference.clone(), "--json", "number,title,headRefName,baseRefName"], cwd: cwd.clone(), stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: 10_000_000_000u64 }
+    let meta_json = match (try std.sys.run_bytes(meta_cmd, 0)) {
+        .Ok(mo) if (mo.status == std.sys.Exit.Code { code: 0 }) => std.text.from_utf8_lossy(mo.stdout),
+        _ => "",
+    }
+    let title = pdiff_core.patch.format_pr_title(meta_json, reference)
+    pdiff_core.patch.parse_patch(title, diff_out.stdout)
+}

@@ -4,7 +4,7 @@ module pdiff_gui.gui_tests
 import pdiff_core.diff_view (build_file_diff)
 import pdiff_core.highlight (Theme)
 import pdiff_core.model (DiffRow, DiffSession, FileSummary, LoadedFileDiff, ViewMode)
-import pdiff_core.state (AppState, Overlay, apply_loaded_diff, set_theme, update)
+import pdiff_core.state (AppState, Overlay, apply_loaded_diff, set_theme, sticky_hunk_needed, update)
 import pdiff_gui (CliOptions, GuiState, VERSION, apply_overlay_text, apply_wheel_diff, apply_wheel_sidebar, apply_zoom, parse_args)
 import pdiff_gui.draw (FONT_DEFAULT, FONT_MAX, FONT_MIN, ViewPrefs, draw)
 import pdiff_gui.keys (UiMsg)
@@ -62,9 +62,12 @@ def apply_test_msg(mut app : AppState, move msg : UiMsg, move cmds : Cmds UiMsg)
   move cmds
 
 test "gui renders dark and light themes and clicking sidebar file switches selection" =
-  assert VERSION == "0.0.8"
+  assert VERSION == "0.0.9"
   assert parse_args(["--split", "--staged"]) == .Run { target = .Staged, options = CliOptions { view_mode = .Split } }
+  assert parse_args(["--tracked", "-W"]) == .Run { target = .WorkingTreeTracked, options = CliOptions { watch = true } }
+  assert parse_args(["pr", "42"]) == .Run { target = .PullRequest { reference = "42" }, options = CliOptions {} }
   let app = multi_file_state()
+  assert not sticky_hunk_needed(app)
   let scene = Scene.open @UiMsg(256, 1280.0, 820.0)
   let sh = FakeShell {}
   let _ = scene.step_with(app, mut sh, OutlineText {}, draw_default)
@@ -155,3 +158,11 @@ test "gui wheel scrolling, sidebar wheel, font zoom bounds, and 10k-row v.list v
   let sh = FakeShell {}
   let _ = scene.step_with(st, mut sh, OutlineText {}) \(gs, mut v) -> draw(gs.app, gs.prefs, mut v)
   assert scene.node_count() < 900
+  -- Verify soft-wrap, visual selection, Help modal, and unviewed filter render cleanly in GUI.
+  let _ = update(mut st.app, .ToggleWrap)
+  let _ = update(mut st.app, .ToggleVisual)
+  let _ = update(mut st.app, .OpenHelp)
+  scene.invalidate()
+  let _ = scene.step_with(st, mut sh, OutlineText {}) \(gs, mut v) -> draw(gs.app, gs.prefs, mut v)
+  assert st.app.overlay == Overlay.Help
+  assert scene.node_count() > 20

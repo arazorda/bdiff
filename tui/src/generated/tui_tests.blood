@@ -6,8 +6,8 @@ priv fn key_ev(code: u32, mods: u8) -> terminal.Event {
 }
 
 priv fn send_key(mut s: pdiff_core.state.AppState, mut kb: pdiff_tui.keys.KeyBuffer, code: u32, mods: u8) -> pdiff_core.state.Effect {
-    let has_search = !s.search_query.is_empty()
-    match pdiff_tui.keys.map_event(mut kb, key_ev(code, mods), s.focus, s.overlay, has_search) {
+    let ctx = pdiff_tui.keys.KeyCtx { focus: s.focus, has_search: !s.search_query.is_empty(), has_visual: s.visual_anchor is .Some(_) }
+    match pdiff_tui.keys.map_event(mut kb, key_ev(code, mods), s.overlay, ctx) {
         .Some(act) => pdiff_core.state.update(mut s, act),
         .None => .None,
     }
@@ -63,7 +63,7 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" {
     assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
     assert tui.audit_focus(app.rt).is_empty()
     let screen = app.text()
-    assert screen.contains("pdiff v0.0.8")
+    assert screen.contains("pdiff v0.0.9")
     assert screen.contains("src/greet.mbl")
     assert screen.contains("+3")
     assert screen.contains("-1")
@@ -311,8 +311,12 @@ test "terminal hazard escapes are sanitized across unified, split, scrolled, wra
     assert (pdiff_tui.draw.sanitize_code_line("\t\u{1b}[31mhi\u{1b}[0m") == "    hi")
 }
 
-test "cli argument parser handles v0.0.8 flags, completions, git-cli, theme, patch/pipe, and merge-base targets" {
-    assert pdiff_tui.VERSION == "0.0.8"
+test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cli, theme, patch/pipe, and merge-base targets" {
+    assert pdiff_tui.VERSION == "0.0.9"
+    assert (pdiff_tui.parse_args(["--tracked"]) == .Run { target: .WorkingTreeTracked, options: pdiff_tui.CliOptions {} })
+    assert (pdiff_tui.parse_args(["-uno"]) == .Run { target: .WorkingTreeTracked, options: pdiff_tui.CliOptions {} })
+    assert (pdiff_tui.parse_args(["pr", "42"]) == .Run { target: .PullRequest { reference: "42" }, options: pdiff_tui.CliOptions {} })
+    assert (pdiff_tui.parse_args(["pr"]) is .BadArgs { .. })
     assert (pdiff_tui.parse_args(["--completions", "zsh"]) == .Completions { shell: "zsh" })
     assert (pdiff_tui.parse_args(["--completions=bash"]) == .Completions { shell: "bash" })
     assert (pdiff_tui.parse_args(["--completions", "fish"]) == .Completions { shell: "fish" })
@@ -551,10 +555,10 @@ test "patch mode, rename display, and W/A diff option toggles render cleanly" {
 
 test "chord cancel clears pending buffer and asymmetric gutter aligns wide line numbers" {
     let kb = pdiff_tui.keys.KeyBuffer {}
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(93, 0), .Diff, .None, false) is .None
+    assert (pdiff_tui.keys.map_event(mut kb, key_ev(93, 0), .None, pdiff_tui.keys.KeyCtx {}) is .None)
     assert kb.pending == pdiff_tui.keys.ChordPrefix.RightBracket
     assert kb.hint() == "]…"
-    assert pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_ESCAPE, 0), .Diff, .None, false) is .None
+    assert (pdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_ESCAPE, 0), .None, pdiff_tui.keys.KeyCtx {}) is .None)
     assert kb.pending == pdiff_tui.keys.ChordPrefix.None
     assert kb.hint() == ""
     let s = pdiff_core.state.AppState.new(pdiff_core.model.DiffSession { title: "Wide lines", repo_root: "/repo", target: .WorkingTree, files: [pdiff_core.model.FileSummary { path: "wide.mbl", status: .Modified, added: 1, deleted: 1 }] })
@@ -563,7 +567,7 @@ test "chord cancel clears pending buffer and asymmetric gutter aligns wide line 
     let app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(80u16, 10u16)
     let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
     assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
-    assert app.contains("       10050 + new_line")
+    assert app.contains("▎      10050 + new_line")
     assert app.contains("   999       - old_line")
 }
 
@@ -600,4 +604,51 @@ test "1,000-file virtualized sidebar and 10,000-row diff stay under 250 nodes an
     assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
     assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
     assert app.contains("mod_999.mbl")
+}
+
+test "v0.0.9 visual selection V+y copy, ranged note, help modal, resizable sidebar, and unviewed filter" {
+    let s = sample_state()
+    let vl = pdiff_tui.draw.VListState {}
+    let kb = pdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(120u16, 24u16)
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    let _ = send_key(mut s, mut kb, 106, 0)
+    let _ = send_key(mut s, mut kb, 86, 0)
+    let _ = send_key(mut s, mut kb, 106, 0)
+    let _ = send_key(mut s, mut kb, 106, 0)
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("[VISUAL 3 lines]")
+    match send_key(mut s, mut kb, 121, 0) {
+        .CopyText { text, .. } => {
+            assert text.contains("def greet") && text.contains("let greeting")
+            assert (terminal.clip_seq(text).starts_with("\u{1b}]52;c;"))
+        }
+        _ => { assert false }
+    }
+    let _ = send_key(mut s, mut kb, 86, 0)
+    let _ = send_key(mut s, mut kb, 107, 0)
+    let _ = send_key(mut s, mut kb, 99, 0)
+    for ch in [114u32, 97u32, 110u32, 103u32, 101u32] {
+        let _ = send_key(mut s, mut kb, ch, 0)
+    }
+    let _ = send_key(mut s, mut kb, terminal.KEY_ENTER, 0)
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("range")
+    let _ = send_key(mut s, mut kb, 62, 0)
+    assert s.sidebar_width == 34
+    let _ = send_key(mut s, mut kb, 118, 0)
+    let _ = send_key(mut s, mut kb, 85, 0)
+    assert s.filter_unviewed
+    let _ = send_key(mut s, mut kb, 63, 0)
+    assert s.overlay == pdiff_core.state.Overlay.Help
+    let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("pdiff v0.0.9 · Keybindings")
+    assert app.contains("[unviewed]")
+    let _ = send_key(mut s, mut kb, 63, 0)
+    assert s.overlay == pdiff_core.state.Overlay.None
 }
