@@ -50,11 +50,17 @@
 .bdiff-view[data-mode="split"][data-wrap="false"] .bdiff-grid {
   grid-template-columns: repeat(2, 1fr);
 }
-.bdiff-grid > :is(.bdiff-cell, .bdiff-filler, .bdiff-notice, .bdiff-hunk) {
+.bdiff-view[data-wrap="true"]
+  .bdiff-grid
+  > :is(.bdiff-cell, .bdiff-filler, .bdiff-notice, .bdiff-hunk) {
   content-visibility: auto;
   contain-intrinsic-size: auto 22px;
 }
+.bdiff-cell[data-side] {
+  background: var(--bdiff-filler-bg);
+}
 .bdiff-line {
+  background: var(--line-bg, var(--bdiff-bg));
   display: flex;
   align-items: baseline;
   min-height: 1.65em;
@@ -62,7 +68,7 @@
   padding-right: 1em;
 }
 .bdiff-line:hover {
-  background: color-mix(in srgb, var(--bdiff-accent) 9%, transparent);
+  background: color-mix(in srgb, var(--bdiff-accent) 9%, var(--line-bg, var(--bdiff-bg)));
 }
 .bdiff-line code,
 .bdiff-notice code {
@@ -70,9 +76,33 @@
   white-space: pre;
 }
 .bdiff-view[data-wrap="true"] code {
-  white-space: pre-wrap;
+  white-space: break-spaces;
   overflow-wrap: anywhere;
   min-width: 0;
+}
+.bdiff-view[data-wrap="true"] .bdiff-line {
+  container-type: inline-size;
+}
+.bdiff-view[data-wrap="true"] .bdiff-line code {
+  flex: 1;
+  --hang: min(var(--bdiff-indent, 0ch), 12ch, 20cqi);
+  padding-inline-start: var(--hang);
+  text-indent: calc(-1 * var(--hang));
+}
+/* Keep an indented long word on its first line. Very narrow panes may need to
+   break inside indentation itself. */
+.bdiff-indent {
+  tab-size: 0;
+}
+@container (min-width: 25ch) {
+  .bdiff-indent {
+    white-space: pre;
+  }
+}
+@container (width < 25ch) {
+  .bdiff-view[data-wrap="true"] .bdiff-line code {
+    word-break: break-all;
+  }
 }
 .bdiff-number,
 .bdiff-sign {
@@ -91,12 +121,12 @@
   font-weight: 600;
 }
 .bdiff-cell[data-kind="added"] {
-  background: var(--bdiff-add-bg);
+  --line-bg: var(--bdiff-add-bg);
   --word: var(--bdiff-add-word-bg);
   --sign: var(--bdiff-add-gutter-fg);
 }
 .bdiff-cell[data-kind="deleted"] {
-  background: var(--bdiff-del-bg);
+  --line-bg: var(--bdiff-del-bg);
   --word: var(--bdiff-del-word-bg);
   --sign: var(--bdiff-del-gutter-fg);
 }
@@ -105,7 +135,10 @@
   padding-block: 0.12em;
 }
 .bdiff-cell[data-selected] {
-  background: var(--bdiff-visual-bg);
+  --line-bg: var(--bdiff-visual-bg);
+  background: var(--line-bg);
+}
+.bdiff-cell[data-selected] > .bdiff-line {
   box-shadow: inset 3px 0 var(--bdiff-accent);
 }
 .bdiff-cell[data-selected] .bdiff-number {
@@ -177,6 +210,7 @@
 }
 .bdiff-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;
 }
@@ -203,7 +237,7 @@
 }
 .bdiff-multi {
   display: grid;
-  grid-template-columns: minmax(14rem, 24%) minmax(0, 1fr);
+  grid-template-columns: minmax(min(14rem, 100%), 24%) minmax(0, 1fr);
   overflow: hidden;
   container-type: inline-size;
 }
@@ -253,6 +287,11 @@
   padding: 0 0 0 10px;
   margin-left: 13px;
   border-left: 1px solid var(--bdiff-border);
+}
+.bdiff-tree ul ul ul ul ul {
+  padding-left: 0;
+  margin-left: 0;
+  border-left: none;
 }
 .bdiff-tree button,
 .bdiff-file {

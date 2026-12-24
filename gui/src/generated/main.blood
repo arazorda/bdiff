@@ -26,9 +26,9 @@ pub struct GuiState {
 pub fn compute_viewport(win_w: f32, win_h: f32, prefs: bdiff_gui.draw.ViewPrefs, sidebar_open: bool, sidebar_width: u16) -> (u64, u64) {
     let (_, _, diff_pane_w) = bdiff_gui.draw.pane_widths(win_w, sidebar_open, sidebar_width)
     let chrome_h = bdiff_gui.draw.TOOLBAR_H + bdiff_gui.draw.STATUS_H + bdiff_gui.draw.STICKY_H + 2.0
-    let rows_h = if win_h > chrome_h { win_h - chrome_h } else { prefs.row_height() * 4.0 }
+    let rows_h = if win_h > chrome_h { win_h - chrome_h } else { prefs.row_height() }
     let rows_raw = (rows_h / prefs.row_height()).to_u64()
-    let rows: u64 = if rows_raw < 4 { 4 } else { rows_raw }
+    let rows: u64 = if rows_raw < 1 { 1 } else { rows_raw }
     let char_w = prefs.font_size * 0.62
     let cols_raw = if char_w > 0.0 { (diff_pane_w / char_w).to_u64() } else { 80 }
     let cols: u64 = if cols_raw < 20 { 20 } else { cols_raw };
@@ -38,8 +38,21 @@ pub fn compute_viewport(win_w: f32, win_h: f32, prefs: bdiff_gui.draw.ViewPrefs,
 /// Syncs `AppState.viewport_rows` and `viewport_cols` from `GuiState`'s current window geometry and zoom.
 pub fn sync_viewport(mut st: GuiState) {
     let (rows, cols) = compute_viewport(st.win_w, st.win_h, st.prefs, st.app.sidebar_open, st.app.sidebar_width)
+    let (_, _, width) = bdiff_gui.draw.pane_widths(st.win_w, st.app.sidebar_open, st.app.sidebar_width)
+    let widths = bdiff_gui.draw.code_widths(width, st.prefs.font_size, st.app.show_line_numbers)
+    let changed = st.app.code_widths != widths
+    st.app.code_widths = widths
+    let capacity = bdiff_gui.draw.sidebar_rows(st.win_h - bdiff_gui.draw.TOOLBAR_H - bdiff_gui.draw.STATUS_H - 2.0)
+    if capacity != st.app.tree_rows {
+        st.app.tree_rows = capacity
+        bdiff_core.state.sync_tree_scroll(mut st.app)
+    }
     if st.app.viewport_rows != rows || st.app.viewport_cols != cols {
+        st.prefs.sub_scroll_y = 0.0
         let _ = bdiff_core.state.update(mut st.app, .SetViewport { rows, cols })
+    } else if changed {
+        st.prefs.sub_scroll_y = 0.0
+        bdiff_core.state.reflow(mut st.app)
     }
 }
 
@@ -111,13 +124,14 @@ pub fn apply_wheel_diff(mut st: GuiState, dx: f32, dy: f32, precise: bool) {
             delta_rows -= 1
             acc += row_h
         }
+        let overshoot = delta_rows < 0 && bdiff_core.state.past_top(st.app, (-delta_rows).to_u64())
         if delta_rows != 0 {
             let _ = bdiff_core.state.update(mut st.app, .ScrollBy { delta: delta_rows })
         }
-        let limit = bdiff_core.state.max_scroll(st.app)
-        if st.app.scroll_y == 0 && step_y < 0.0 {
+        let (limit, sub) = bdiff_core.state.bottom_position(st.app)
+        if overshoot {
             st.prefs.sub_scroll_y = 0.0
-        } else if st.app.scroll_y >= limit && step_y > 0.0 {
+        } else if st.app.scroll_y > limit || st.app.scroll_y == limit && st.app.scroll_sub >= sub {
             st.prefs.sub_scroll_y = 0.0
         } else {
             st.prefs.sub_scroll_y = if acc < 0.0 { 0.0 } else if acc >= row_h { 0.0 } else { acc }
@@ -145,7 +159,8 @@ pub fn apply_wheel_diff(mut st: GuiState, dx: f32, dy: f32, precise: bool) {
 /// Applies trackpad/mouse-wheel scrolling cleanly to the virtualized sidebar file tree.
 pub fn apply_wheel_sidebar(mut st: GuiState, dy: f32, precise: bool) {
     let vis_n = st.app.tree.visible_len()
-    if vis_n <= 1 || dy == 0.0 { return }
+    let rows = bdiff_gui.draw.sidebar_rows(st.win_h - bdiff_gui.draw.TOOLBAR_H - bdiff_gui.draw.STATUS_H - 2.0)
+    if vis_n <= rows || dy == 0.0 { return }
     let step_y = if precise { dy } else { dy * 26.0 }
     let acc = st.sidebar_wheel_y + step_y
     let delta: i64 = 0
@@ -160,10 +175,13 @@ pub fn apply_wheel_sidebar(mut st: GuiState, dy: f32, precise: bool) {
     st.sidebar_wheel_y = acc
     if delta > 0 {
         let next = st.app.tree_scroll + delta.to_u64()
-        st.app.tree_scroll = if next < vis_n { next } else { vis_n - 1 }
+        st.app.tree_scroll = if next < vis_n - rows { next } else { vis_n - rows }
     } else if delta < 0 {
         let back = (-delta).to_u64()
         st.app.tree_scroll = if st.app.tree_scroll > back { st.app.tree_scroll - back } else { 0 }
+    }
+    if st.app.tree_scroll == vis_n - rows && acc > 0.0 || st.app.tree_scroll == 0 && acc < 0.0 {
+        st.sidebar_wheel_y = 0.0
     }
 }
 
@@ -224,14 +242,15 @@ pub fn handle_msg(mut st: GuiState, move msg: bdiff_gui.keys.UiMsg, mut cmds: ui
             st.wheel_x = 0.0
             st.app.overlay = .None
             let eff = bdiff_core.state.update(mut st.app, action)
-            if (action is .ToggleSidebar | .ResizeSidebar { .. }) { sync_viewport(mut st) }
+            if (action is .ToggleSidebar | .ResizeSidebar { .. } | .ToggleLineNumbers) { sync_viewport(mut st) }
             run_effect(mut st, move eff, mut cmds)
         }
         .Act { action } => {
             st.chord = 0
+            st.wheel_x = 0.0
             st.prefs.sub_scroll_y = 0.0
             let eff = bdiff_core.state.update(mut st.app, action)
-            if (action is .ToggleSidebar | .ResizeSidebar { .. }) { sync_viewport(mut st) }
+            if (action is .ToggleSidebar | .ResizeSidebar { .. } | .ToggleLineNumbers) { sync_viewport(mut st) }
             run_effect(mut st, move eff, mut cmds)
         }
     }

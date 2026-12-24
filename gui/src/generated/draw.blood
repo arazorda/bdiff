@@ -65,7 +65,7 @@ pub fn draw(s: bdiff_core.state.AppState, prefs: ViewPrefs, chord: u8, mut v: ui
     let root_st = v.style(ui.Style { bg: .Some(bg) })
     let div_st = v.style(ui.Style { bg: .Some(border) })
     let (show_sidebar, sb_w, diff_pane_w) = pane_widths(vp.w, s.sidebar_open, s.sidebar_width)
-    let body_h = if vp.h > TOOLBAR_H + STATUS_H + 2.0 { vp.h - TOOLBAR_H - STATUS_H - 2.0 } else { 200.0 }
+    let body_h = if vp.h > TOOLBAR_H + STATUS_H + 2.0 { vp.h - TOOLBAR_H - STATUS_H - 2.0 } else { 0.0 }
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
         v.col("chrome", ui.Box { w: .Fill, h: .Fill }, { mut v =>
             draw_toolbar(s, vp.w, mut v)
@@ -108,10 +108,22 @@ priv fn draw_view_segment(s: bdiff_core.state.AppState, mut v: ui.View<bdiff_gui
             v.text("lbl", "Unified", if !is_split { act_st } else { idle_st })
         })
         v.row("btn_split", ui.Box { w: .Hug, h: .Hug, align: .Center, style: if is_split { act_st } else { idle_st } }, { mut v =>
-            v.on_click(.Act { action: .ToggleViewMode })
+            v.on_click(.Act { action: .SetViewMode { mode: .Split } })
             v.text("lbl", "Split", if is_split { act_st } else { idle_st })
         })
     })
+}
+
+priv fn fit_label(label: str, width: f32, font: ui.Font, cut: ui.tokens.Cut, mut v: ui.View<bdiff_gui.keys.UiMsg>) -> str {
+    if width <= 0.0 { return "" }
+    if v.measure_text(label, font) <= width { return label.clone() }
+    let lo: u64 = 0
+    let hi = label.len()
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if v.measure_text(ui.tokens.fit(label, mid, cut), font) <= width { lo = mid } else { hi = mid - 1 }
+    }
+    ui.tokens.fit(label, lo, cut)
 }
 
 priv fn draw_toolbar(s: bdiff_core.state.AppState, vp_w: f32, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
@@ -126,39 +138,47 @@ priv fn draw_toolbar(s: bdiff_core.state.AppState, vp_w: f32, mut v: ui.View<bdi
     let hunk_st = v.style(ui.Style { color: .Some(c(th.hunk_fg)), font: ui.Font.sized(11.5, ui.FACE_MONO) })
     let viewed_st = v.style(ui.Style { color: .Some(c(th.viewed_fg)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
     v.row("toolbar", ui.Box { w: .Fill, h: .fixed(TOOLBAR_H), gap: 8.0, align: .Center, style: bar_st }, { mut v =>
-        v.text("brand", "bdiff", brand_pill)
-        v.text("ver", "v${bdiff_core.model.VERSION}", ver_st)
+        if vp_w >= 380.0 { v.text("brand", "bdiff", brand_pill) }
+        if vp_w >= 660.0 { v.text("ver", "v${bdiff_core.model.VERSION}", ver_st) }
         match bdiff_core.state.selected_summary(s) {
             .Some(sm) => {
-                let path_max: u64 = if vp_w > 1050.0 { 44 } else if vp_w > 780.0 { 28 } else { 18 }
-                v.text("path", ui.tokens.fit(sm.path, path_max, .Left), path_st)
-                v.text("add", "+${sm.added}", add_pill)
-                v.text("del", "-${sm.deleted}", del_pill)
+                if vp_w >= 800.0 {
+                    let available = vp_w - (if vp_w >= 1060.0 { 985.0 } else { 735.0 })
+                    v.text("path", fit_label(sm.path, available, ui.Font.sized(13.0, ui.FACE_SEMIBOLD), .Left, mut v), path_st)
+                }
+                if vp_w >= 660.0 {
+                    v.text("add", "+${sm.added}", add_pill)
+                    v.text("del", "-${sm.deleted}", del_pill)
+                }
                 let h_tot = bdiff_core.state.hunk_count(s)
                 if h_tot > 0 && vp_w >= 860.0 {
                     v.text("hunk", "hunk ${(bdiff_core.state.current_hunk_index(s) ?? 0) + 1}/${h_tot}", hunk_st)
                 }
                 let vc = bdiff_core.state.viewed_count(s)
-                if vc > 0 && vp_w >= 960.0 {
+                if vc > 0 && vp_w >= 1160.0 {
                     v.text("viewed", "✓ ${vc}/${s.session.files.len()}", viewed_st)
                 }
             }
             .None => {
-                v.text("empty", "0 files", ver_st)
+                if vp_w >= 660.0 { v.text("empty", "0 files", ver_st) }
             }
         }
         v.space()
         draw_view_segment(s, mut v)
         draw_pill_btn(mut v, "btn_wrap", "Wrap", s.wrap_lines, th, .Act { action: .ToggleWrap })
-        draw_pill_btn(mut v, "btn_unv", "Unviewed", s.filter_unviewed, th, .Act { action: .ToggleUnviewedFilter })
-        draw_pill_btn(mut v, "btn_theme", if th.name.is_empty() { "Theme" } else { th.name }, false, th, .Act { action: .CycleTheme })
-        if vp_w >= 920.0 {
+        if vp_w >= 600.0 { draw_pill_btn(mut v, "btn_unv", "Unviewed", s.filter_unviewed, th, .Act { action: .ToggleUnviewedFilter }) }
+        if vp_w >= 490.0 { draw_pill_btn(mut v, "btn_theme", if th.name.is_empty() { "Theme" } else { ui.tokens.fit(th.name, 16, .Right) }, false, th, .Act { action: .CycleTheme }) }
+        if vp_w >= 1060.0 {
             draw_pill_btn(mut v, "btn_jump", "Files ⌘P", false, th, .Act { action: .OpenFilePicker })
             draw_pill_btn(mut v, "btn_search", "Find /", !s.search_query.is_empty(), th, .Act { action: .OpenSearch })
             draw_pill_btn(mut v, "btn_help", "?", s.overlay == .Help, th, .Act { action: .OpenHelp })
             draw_pill_btn(mut v, "btn_reload", "↻", false, th, .Act { action: .Reload })
         }
     })
+}
+
+pub fn sidebar_rows(body_h: f32) -> u64 {
+    if body_h < STICKY_H + SIDEBAR_ROW_H { 1 } else { ((body_h - STICKY_H) / SIDEBAR_ROW_H).to_u64() }
 }
 
 priv fn draw_sidebar(s: bdiff_core.state.AppState, sb_w: f32, body_h: f32, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
@@ -178,8 +198,7 @@ priv fn draw_sidebar(s: bdiff_core.state.AppState, sb_w: f32, body_h: f32, mut v
     let note_st = v.style(ui.Style { color: .Some(c(th.note_border)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     let file_n = s.session.files.len()
     let vis_n = s.tree.visible_len()
-    let rows_avail = if body_h > STICKY_H { ((body_h - STICKY_H) / SIDEBAR_ROW_H).to_u64() + 1 } else { 16 }
-    let list_rows: u64 = if rows_avail < 8 { 8 } else if rows_avail > 80 { 80 } else { rows_avail }
+    let list_rows = sidebar_rows(body_h)
     let win_start: u64 = if vis_n <= list_rows { 0 } else {
         let max_start = vis_n - list_rows
         if s.tree_scroll > max_start { max_start } else { s.tree_scroll }
@@ -187,7 +206,7 @@ priv fn draw_sidebar(s: bdiff_core.state.AppState, sb_w: f32, body_h: f32, mut v
     let win_end: u64 = if win_start + list_rows < vis_n { win_start + list_rows } else { vis_n }
     let scroll_ind = if win_start > 0 && win_end < vis_n { " ↑↓" } else if win_start > 0 { " ↑" } else if win_end < vis_n { " ↓" } else { "" }
     let filter_ind = if s.filter_unviewed { " [unviewed]" } else { "" }
-    let sb_chars: u64 = if sb_w > 120.0 { ((sb_w - 86.0) / 7.2).to_u64() } else { 12 }
+    let stat_font = ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
     v.col("sidebar", ui.Box { w: .fixed(sb_w), h: .Fill, style: sb_st }, { mut v =>
         v.row("sb_hdr", ui.Box { w: .Fill, h: .fixed(STICKY_H), gap: 6.0, align: .Center, style: hdr_st }, { mut v =>
             v.text("lbl", "FILES (${file_n})${filter_ind}${scroll_ind}", hdr_lbl)
@@ -222,12 +241,18 @@ priv fn draw_sidebar(s: bdiff_core.state.AppState, sb_w: f32, body_h: f32, mut v
                 let row_st = v.style(ui.Style { bg: .Some(rbg), hover_bg: .Some(hover_tint(rbg, th.is_light)), pressed_bg: .Some(press_tint(rbg, th.is_light)), pad: ui.Insets { left: indent, top: 0.0, right: 8.0, bottom: 0.0, specified: true } })
                 let n_add = s.tree.added[node_idx]
                 let n_del = s.tree.deleted[node_idx]
-                let max_ch = if sb_chars > depth * 2 { sb_chars - depth * 2 } else { 8 }
+                let room = sb_w - indent - 36.0
+                let badges = if file_notes > 0 { v.measure_text("·${file_notes}", ui.Font.sized(11.0, ui.FACE_SEMIBOLD)) + 6.0 } else { 0.0 }
+                if n_add > 0 { badges += v.measure_text("+${n_add}", stat_font) + 6.0 }
+                if n_del > 0 { badges += v.measure_text("-${n_del}", stat_font) + 6.0 }
+                let show_stats = room >= badges + 32.0
+                let font = ui.Font.sized(12.0, if is_dir || is_selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                let name = fit_label(s.tree.label[node_idx], if show_stats { room - badges } else { room }, font, if is_dir { .Right } else { .Left }, mut v)
                 v.row_ix(vrow, ui.Box { w: .Fill, h: .fixed(SIDEBAR_ROW_H), gap: 6.0, align: .Center, style: row_st }, { mut v =>
                     if is_dir {
                         v.on_click(.Act { action: .ToggleTreeNode { node_idx } })
                         v.text("chv", if s.tree.collapsed[node_idx] { "▸" } else { "▾" }, dir_st)
-                        v.text("name", ui.tokens.fit(s.tree.label[node_idx], max_ch, .Right), dir_st)
+                        v.text("name", name, dir_st)
                     } else {
                         match s.tree.file_idx[node_idx] {
                             .Some(fidx) => v.on_click(.Act { action: .SelectFile { idx: fidx } }),
@@ -236,12 +261,12 @@ priv fn draw_sidebar(s: bdiff_core.state.AppState, sb_w: f32, body_h: f32, mut v
                         let st = s.tree.status[node_idx]
                         let badge_st = v.style(ui.Style { color: .Some(if is_viewed { c(th.viewed_fg) } else { c(bdiff_core.highlight.status_color(st, th)) }), font: ui.Font.sized(11.0, ui.FACE_MONO) })
                         v.text("bdg", if is_viewed { "✓" } else { st.badge() }, badge_st)
-                        v.text("name", ui.tokens.fit(s.tree.label[node_idx], max_ch, .Left), if is_selected { sel_lbl } else if is_viewed { viewed_st } else { idle_lbl })
+                        v.text("name", name, if is_selected { sel_lbl } else if is_viewed { viewed_st } else { idle_lbl })
                     }
                     v.space()
-                    if file_notes > 0 { v.text("nt", "·${file_notes}", note_st) }
-                    if n_add > 0 { v.text("a", "+${n_add}", add_st) }
-                    if n_del > 0 { v.text("d", "-${n_del}", del_st) }
+                    if show_stats && file_notes > 0 { v.text("nt", "·${file_notes}", note_st) }
+                    if show_stats && n_add > 0 { v.text("a", "+${n_add}", add_st) }
+                    if show_stats && n_del > 0 { v.text("d", "-${n_del}", del_st) }
                 })
                 vrow += 1
             }
@@ -255,7 +280,7 @@ priv fn draw_sidebar(s: bdiff_core.state.AppState, sb_w: f32, body_h: f32, mut v
     })
 }
 
-priv fn draw_sticky_bar(s: bdiff_core.state.AppState, lang_name: str, narrow_fallback: bool, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
+priv fn draw_sticky_bar(s: bdiff_core.state.AppState, lang_name: str, narrow_fallback: bool, width: f32, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
     let th = s.theme
     let bar_st = v.style(ui.Style { bg: .Some(c(th.sticky_bg)), pad: ui.Insets.xy(12.0, 0.0) })
     let path_st = v.style(ui.Style { color: .Some(c(th.fg)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
@@ -263,24 +288,25 @@ priv fn draw_sticky_bar(s: bdiff_core.state.AppState, lang_name: str, narrow_fal
     let muted_st = v.style(ui.Style { color: .Some(c(th.fg_muted)), font: ui.Font.sized(11.0, ui.FACE_MONO) })
     let accent_st = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     let warn_st = v.style(ui.Style { color: .Some(c(th.status_modified)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
-    let match_st = v.style(ui.Style { color: .Some(c(th.search_active_bg)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let match_st = v.style(ui.Style { color: .Some(c(if th.is_light { th.status_modified } else { th.search_active_bg })), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     let watch_st = v.style(ui.Style { color: .Some(c(th.status_added)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     v.row("sticky", ui.Box { w: .Fill, h: .fixed(STICKY_H), gap: 8.0, align: .Center, style: bar_st }, { mut v =>
+        let hdr = if bdiff_core.state.sticky_hunk_needed(s) { bdiff_core.state.active_hunk_header(s) ?? "" } else { "" }
+        let reserve: f32 = if width >= 600.0 { 260.0 } else { 152.0 }
+        let hdr_w = if width > reserve + 110.0 { (width - reserve) * 0.55 } else { 0.0 }
+        let header = fit_label(hdr, hdr_w, ui.Font.sized(11.5, ui.FACE_MONO), .Right, mut v)
+        let path_w = width - reserve - v.measure_text(header, ui.Font.sized(11.5, ui.FACE_MONO))
         match bdiff_core.state.selected_summary(s) {
             .Some(sm) => {
-                match sm.old_path {
-                    .Some(op) => v.text("p", "${op} → ${sm.path}", path_st),
-                    .None => v.text("p", sm.path, path_st),
+                let path = match sm.old_path {
+                    .Some(op) => "${op} → ${sm.path}",
+                    .None => sm.path.clone(),
                 }
+                v.text("p", fit_label(path, path_w, ui.Font.sized(12.0, ui.FACE_SEMIBOLD), .Left, mut v), path_st)
             }
             .None => v.text("p", "No file selected", muted_st),
         }
-        if bdiff_core.state.sticky_hunk_needed(s) {
-            match bdiff_core.state.active_hunk_header(s) {
-                .Some(hdr) => v.text("hdr", ui.tokens.fit(hdr, 64, .Right), hunk_st),
-                .None => (),
-            }
-        }
+        if !header.is_empty() { v.text("hdr", header, hunk_st) }
         v.space()
         match bdiff_core.state.visual_range(s) {
             .Some((lo, hi)) => v.text("b_vis", "[VISUAL ${hi - lo + 1} lines]", accent_st),
@@ -289,7 +315,7 @@ priv fn draw_sticky_bar(s: bdiff_core.state.AppState, lang_name: str, narrow_fal
         if s.watching { v.text("b_watch", "[watch]", watch_st) }
         if s.diff_opts.space == .IgnoreAll { v.text("b_ws", "[ignore-ws]", warn_st) }
         if s.diff_opts.algo == .Minimal { v.text("b_min", "[minimal]", accent_st) }
-        if !lang_name.is_empty() && lang_name != "plain" { v.text("b_lang", "[${lang_name}]", hunk_st) }
+        if width >= 600.0 && !lang_name.is_empty() && lang_name != "plain" { v.text("b_lang", "[${lang_name}]", hunk_st) }
         if !s.search_query.is_empty() {
             let tot = s.search_matches.len()
             if tot == 0 { v.text("b_srch", "[0 matches]", warn_st) } else { v.text("b_srch", "[match ${(s.active_match ?? 0) + 1}/${tot}]", match_st) }
@@ -313,34 +339,19 @@ priv fn code_cols(width: f32, fs: f32, split: bool, numbers: bool) -> u64 {
     wrap_cols_for_width((if split { (width - 1.0) * 0.5 } else { width }) - gutter, fs)
 }
 
-priv fn row_wrapped_lines(diff: bdiff_core.model.LoadedFileDiff, row_opt: Option<u64>, cols: u64, tab_width: u64) -> u64 {
-    match row_opt {
-        .Some(i) if i < diff.rows.len() => {
-            let r = diff.rows[i]
-            if r.kind is .HunkHeader | .Notice | .ConflictMarker { 1 } else {
-                let disp = if r.text.contains("\t") { bdiff_core.view_helpers.expand_tabs_slice(r.text, 0, r.text.len(), tab_width) } else { r.text.clone() }
-                bdiff_core.view_helpers.wrap_line_segments(disp, cols).len()
-            }
-        }
-        _ => 1,
-    }
+pub fn code_widths(width: f32, fs: f32, numbers: bool) -> bdiff_core.state.CodeWidths {
+    let side = code_cols(width, fs, true, numbers)
+    bdiff_core.state.CodeWidths { full: code_cols(width, fs, false, numbers), left: side, right: side }
 }
 
-priv fn wrapped_end(diff: bdiff_core.model.LoadedFileDiff, split: bool, start: u64, total: u64, budget: u64, cols: u64, tab_width: u64) -> u64 {
+priv fn wrapped_end(s: bdiff_core.state.AppState, start: u64, total: u64, budget: u64, widths: bdiff_core.state.CodeWidths) -> u64 {
     let used: u64 = 0
     let i = start
     while i < total && used < budget {
-        used += if !split { row_wrapped_lines(diff, .Some(i), cols, tab_width) } else { match diff.split_rows[i] {
-            .Full { row_idx } => row_wrapped_lines(diff, .Some(row_idx), cols, tab_width),
-            .Pair { left, right } => {
-                let l = row_wrapped_lines(diff, left, cols, tab_width)
-                let r = row_wrapped_lines(diff, right, cols, tab_width)
-                if l > r { l } else { r }
-            }
-        } }
+        used += bdiff_core.state.visual_height(s, i, widths)
         i += 1
     }
-    if i == start && start < total { start + 1 } else { i }
+    i
 }
 
 priv fn draw_diff_pane(s: bdiff_core.state.AppState, prefs: ViewPrefs, diff_pane_w: f32, body_h: f32, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
@@ -354,12 +365,12 @@ priv fn draw_diff_pane(s: bdiff_core.state.AppState, prefs: ViewPrefs, diff_pane
         .None => "",
     }
     let row_h = prefs.row_height()
-    let rows_h = if body_h > STICKY_H { body_h - STICKY_H } else { row_h * 6.0 }
-    let raw_vis = (rows_h / row_h).to_u64() + 2
-    let vp_rows: u64 = if raw_vis < 8 { 8 } else if raw_vis > 82 { 82 } else { raw_vis }
+    let rows_h = if body_h > STICKY_H { body_h - STICKY_H } else { row_h }
+    let vp_rows = if rows_h > row_h { (rows_h / row_h).to_u64() } else { 1 }
+    let list_h = vp_rows.to_f32() * row_h
     let narrow_fallback = s.view_mode == .Split && eff_mode == .Unified
     v.col("diff_pane", ui.Box { w: .Fill, h: .Fill, style: pane_st }, { mut v =>
-        draw_sticky_bar(s, lang_name, narrow_fallback, mut v)
+        draw_sticky_bar(s, lang_name, narrow_fallback, diff_pane_w, mut v)
         let empty_st = v.style(ui.Style { color: .Some(c(th.fg_muted)), pad: ui.Insets.xy(16.0, 12.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
         match bdiff_core.state.active_diff(s) {
             .None => {
@@ -372,10 +383,12 @@ priv fn draw_diff_pane(s: bdiff_core.state.AppState, prefs: ViewPrefs, diff_pane
                     let effective_split = eff_mode == .Split && !diff.split_rows.is_empty()
                     let total = if effective_split { diff.split_rows.len() } else { diff.rows.len() }
                     let start = if s.scroll_y < total { s.scroll_y } else { 0 }
-                    let wrap_cols = code_cols(diff_pane_w, prefs.font_size, effective_split, s.show_line_numbers)
-                    let end_row = if s.wrap_lines { wrapped_end(diff, effective_split, start, total, vp_rows, wrap_cols, s.tab_width) } else if start + vp_rows < total { start + vp_rows } else { total }
-                    let list_at = ui.ListAt { first: start, end: end_row, anchor: start, top: -prefs.sub_scroll_y, sticky: .None, count: total }
-                    v.list("diff_rows", ui.Box { w: .Fill, h: .Fill, style: clip_st }, list_at, { mut v =>
+                    let widths = code_widths(diff_pane_w, prefs.font_size, s.show_line_numbers)
+                    let wrap_cols = if effective_split { widths.left } else { widths.full }
+                    let budget = vp_rows + s.scroll_sub + (if prefs.sub_scroll_y > 0.0 { 1 } else { 0 })
+                    let end_row = wrapped_end(s, start, total, budget, widths)
+                    let list_at = ui.ListAt { first: start, end: end_row, anchor: start, top: -(prefs.sub_scroll_y + s.scroll_sub.to_f32() * row_h), sticky: .None, count: total }
+                    v.list("diff_rows", ui.Box { w: .Fill, h: .fixed(list_h), style: clip_st }, list_at, { mut v =>
                         if effective_split { draw_split_rows(s, diff, prefs, diff_pane_w, start, end_row, wrap_cols, clip_st, mut v) } else { draw_unified_rows(s, diff, prefs, start, end_row, wrap_cols, clip_st, mut v) }
                     })
                 }
@@ -422,7 +435,7 @@ priv fn draw_unified_rows(s: bdiff_core.state.AppState, diff: bdiff_core.model.L
         draw_unified_row(diff.rows[idx], idx, idx, diff, s, prefs, wrap_cols, s.scroll_x, clip_st, mut v)
         if has_notes {
             match bdiff_core.state.note_at_row(s, path, idx) {
-                .Some(note) => draw_inline_note(note, idx, s.theme, mut v),
+                .Some(note) => draw_inline_note(note, idx, prefs.row_height(), s.theme, mut v),
                 .None => (),
             }
         }
@@ -444,7 +457,7 @@ priv fn draw_split_rows(s: bdiff_core.state.AppState, diff: bdiff_core.model.Loa
                     draw_unified_row(diff.rows[row_idx], row_idx, si, diff, s, prefs, full_cols, 0, clip_st, mut v)
                     if has_notes {
                         match bdiff_core.state.note_at_row(s, path, row_idx) {
-                            .Some(note) => draw_inline_note(note, row_idx, s.theme, mut v),
+                            .Some(note) => draw_inline_note(note, row_idx, row_h, s.theme, mut v),
                             .None => (),
                         }
                     }
@@ -465,9 +478,9 @@ priv fn draw_split_rows(s: bdiff_core.state.AppState, diff: bdiff_core.model.Loa
                     let pair_h = row_h * (if ll >= rl { ll } else { rl }).to_f32()
                     v.row_ix(si, ui.Box { w: .Fill, h: .fixed(pair_h) }, { mut v =>
                         v.on_click(.Act { action: .ClickDiffRow { display_row: si } })
-                        draw_split_side_wrapped(diff, left, true, si, s, prefs, lt, lsp, lsegs, clip_st, mut v)
+                        draw_split_side_wrapped(diff, left, true, si, s, prefs, pair_h, side_cols, lt, lsp, lsegs, clip_st, mut v)
                         v.rect("sep", ui.Box { w: .fixed(1.0), h: .Fill, style: div_st })
-                        draw_split_side_wrapped(diff, right, false, si, s, prefs, rt, rsp, rsegs, clip_st, mut v)
+                        draw_split_side_wrapped(diff, right, false, si, s, prefs, pair_h, side_cols, rt, rsp, rsegs, clip_st, mut v)
                     })
                 } else {
                     v.row_ix(si, ui.Box { w: .Fill, h: .fixed(row_h) }, { mut v =>
@@ -478,22 +491,11 @@ priv fn draw_split_rows(s: bdiff_core.state.AppState, diff: bdiff_core.model.Loa
                     })
                 }
                 if has_notes {
-                    let n_opt: Option<bdiff_core.model.ReviewNote> = match left {
-                        .Some(li) => match bdiff_core.state.note_at_row(s, path, li) {
-                            .Some(note) => .Some(move note),
-                            .None => match right {
-                                .Some(ri) if right != left => bdiff_core.state.note_at_row(s, path, ri),
-                                _ => .None,
-                            },
-                        },
-                        .None => match right {
-                            .Some(ri) => bdiff_core.state.note_at_row(s, path, ri),
-                            .None => .None,
-                        },
+                    if (left is .Some(li)) && (bdiff_core.state.note_at_row(s, path, li) is .Some(note)) {
+                        draw_inline_note(note, li, row_h, s.theme, mut v)
                     }
-                    match n_opt {
-                        .Some(note) => draw_inline_note(note, si, s.theme, mut v),
-                        .None => (),
+                    if right != left && (right is .Some(ri)) && (bdiff_core.state.note_at_row(s, path, ri) is .Some(note)) {
+                        draw_inline_note(note, ri, row_h, s.theme, mut v)
                     }
                 }
             }
@@ -539,6 +541,23 @@ priv fn eff_row_bg(kind: bdiff_core.model.DiffRowKind, disp_row: u64, s: bdiff_c
     (bg, is_cursor)
 }
 
+priv fn segment_window(s: bdiff_core.state.AppState, disp_row: u64, lines: u64) -> (u64, u64) {
+    let first = if disp_row != s.scroll_y { 0 } else if s.scroll_sub < lines { s.scroll_sub } else { lines }
+    let end = first + s.viewport_rows + 1;
+    (first, if end < lines { end } else { lines })
+}
+
+priv fn continuation_marks(window: (u64, u64), sign_w: f32, row_h: f32, fs: f32, th: bdiff_core.highlight.Theme, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
+    let (first, end) = window
+    if end <= 1 { return }
+    if first > 1 { v.spacer("skip", .fixed(1.0), .fixed((first - 1).to_f32() * row_h)) }
+    let mark = v.style(ui.Style { color: .Some(c(th.fg_muted)), font: ui.Font.sized(fs, ui.FACE_MONO) })
+    let start = if first > 0 { first } else { 1 }
+    for k in start..end {
+        v.text_box("cont_${k}", "·", .fixed(sign_w), .fixed(row_h), mark)
+    }
+}
+
 priv fn draw_unified_row(row: bdiff_core.model.DiffRow, row_idx: u64, disp_row: u64, diff: bdiff_core.model.LoadedFileDiff, s: bdiff_core.state.AppState, prefs: ViewPrefs, wrap_cols: u64, scroll_x: u64, clip_st: ui.StyleId, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
     let th = s.theme
     let fs = prefs.font_size
@@ -562,7 +581,7 @@ priv fn draw_unified_row(row: bdiff_core.model.DiffRow, row_idx: u64, disp_row: 
         .Some(g) if g < diff.gaps.len() => diff.gaps[g].hidden_lines() > 0,
         _ => false,
     }
-    v.row_ix(row_idx, ui.Box { w: .Fill, h: .fixed(total_h), gap: 6.0, align: if wrap_active { .Start } else { .Center }, style: row_st }, { mut v =>
+    v.row_ix(disp_row, ui.Box { w: .Fill, h: .fixed(total_h), gap: 6.0, align: if wrap_active { .Start } else { .Center }, style: row_st }, { mut v =>
         if !has_gap && !(row.kind is .ConflictMarker) {
             v.on_click(.Act { action: .ClickDiffRow { display_row: disp_row } })
         }
@@ -588,20 +607,24 @@ priv fn draw_unified_row(row: bdiff_core.model.DiffRow, row_idx: u64, disp_row: 
             if row.kind is .ConflictMarker {
                 for cf in diff.conflicts {
                     if cf.start_row == row_idx {
-                        draw_pill_btn(mut v, "c_ours", "Ours", false, th, .Act { action: .ResolveActiveConflict { choice: bdiff_core.model.ConflictChoice.Ours } })
-                        draw_pill_btn(mut v, "c_theirs", "Theirs", false, th, .Act { action: .ResolveActiveConflict { choice: bdiff_core.model.ConflictChoice.Theirs } })
-                        draw_pill_btn(mut v, "c_both", "Both", false, th, .Act { action: .ResolveActiveConflict { choice: bdiff_core.model.ConflictChoice.Both } })
+                        draw_pill_btn(mut v, "c_ours", "Ours", false, th, .Act { action: .ResolveAtRow { display_row: disp_row, choice: bdiff_core.model.ConflictChoice.Ours } })
+                        draw_pill_btn(mut v, "c_theirs", "Theirs", false, th, .Act { action: .ResolveAtRow { display_row: disp_row, choice: bdiff_core.model.ConflictChoice.Theirs } })
+                        draw_pill_btn(mut v, "c_both", "Both", false, th, .Act { action: .ResolveAtRow { display_row: disp_row, choice: bdiff_core.model.ConflictChoice.Both } })
                         break
                     }
                 }
             }
         } else if wrap_active {
-            v.row("gut", ui.Box { w: .Hug, h: .fixed(row_h), gap: 6.0, align: .Center }, { mut v =>
-                if s.show_line_numbers { v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st) }
-                if s.show_line_numbers { v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st) }
-                v.text_box("sign", bdiff_core.view_helpers.row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
+            let window = segment_window(s, disp_row, w_segs.len())
+            v.col("gutter", ui.Box { w: .Hug, h: .Fill, align: .End }, { mut v =>
+                v.row("gut", ui.Box { w: .Hug, h: .fixed(row_h), gap: 6.0, align: .Center }, { mut v =>
+                    if s.show_line_numbers { v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st) }
+                    if s.show_line_numbers { v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st) }
+                    v.text_box("sign", bdiff_core.view_helpers.row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
+                })
+                continuation_marks(window, sign_w, row_h, fs, th, mut v)
             })
-            draw_code_wrapped(w_text, w_spans, w_segs, code_font(s, fs), default_fg, row_h, clip_st, mut v)
+            draw_code_wrapped(w_text, w_spans, w_segs, window, wrap_cols, code_font(s, fs), default_fg, row_h, clip_st, mut v)
         } else {
             if s.show_line_numbers { v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st) }
             if s.show_line_numbers { v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st) }
@@ -654,7 +677,7 @@ priv fn draw_split_side(diff: bdiff_core.model.LoadedFileDiff, row_opt: Option<u
     }
 }
 
-priv fn draw_split_side_wrapped(diff: bdiff_core.model.LoadedFileDiff, row_opt: Option<u64>, is_left: bool, disp_row: u64, s: bdiff_core.state.AppState, prefs: ViewPrefs, w_text: str, w_spans: Vec<bdiff_core.model.StyledSpan>, w_segs: Vec<(u64, u64)>, clip_st: ui.StyleId, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
+priv fn draw_split_side_wrapped(diff: bdiff_core.model.LoadedFileDiff, row_opt: Option<u64>, is_left: bool, disp_row: u64, s: bdiff_core.state.AppState, prefs: ViewPrefs, pair_h: f32, side_cols: u64, w_text: str, w_spans: Vec<bdiff_core.model.StyledSpan>, w_segs: Vec<(u64, u64)>, clip_st: ui.StyleId, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
     let th = s.theme
     let fs = prefs.font_size
     let row_h = prefs.row_height()
@@ -673,21 +696,29 @@ priv fn draw_split_side_wrapped(diff: bdiff_core.model.LoadedFileDiff, row_opt: 
             let bar_st = v.style(ui.Style { bg: .Some(if is_left && is_cursor { c(th.cursor_gutter_fg) } else { row_bg }) })
             let gut_st = v.style(ui.Style { color: .Some(gutter_fg), font: ui.Font.sized(fs - 1.0, ui.FACE_TABULAR_MONO) })
             let sign_st = v.style(ui.Style { color: .Some(gutter_fg), font: ui.Font.sized(fs, ui.FACE_MONO) })
-            v.row(key, ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Start, style: row_st }, { mut v =>
-                if is_left { v.rect("cur", ui.Box { w: .fixed(3.0), h: .Fill, style: bar_st }) } else { v.spacer("sp", .fixed(4.0), .fixed(1.0)) }
-                v.row("gut", ui.Box { w: .Hug, h: .fixed(row_h), gap: 5.0, align: .Center }, { mut v =>
-                    if s.show_line_numbers { v.text_box("ln", fmt_line(if is_left { row.old_line } else { row.new_line }), .fixed(fs * 3.0), .Hug, gut_st) }
-                    v.text_box("sg", bdiff_core.view_helpers.row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
+            let occupied = row_h * w_segs.len().to_f32()
+            let window = segment_window(s, disp_row, w_segs.len())
+            v.col(key, ui.Box { w: .Fill, h: .Fill }, { mut v =>
+                v.row("content", ui.Box { w: .Fill, h: .fixed(occupied), gap: 5.0, align: .Start, style: row_st }, { mut v =>
+                    if is_left { v.rect("cur", ui.Box { w: .fixed(3.0), h: .Fill, style: bar_st }) } else { v.spacer("sp", .fixed(4.0), .fixed(1.0)) }
+                    v.col("gutter", ui.Box { w: .Hug, h: .Fill, align: .End }, { mut v =>
+                        v.row("gut", ui.Box { w: .Hug, h: .fixed(row_h), gap: 5.0, align: .Center }, { mut v =>
+                            if s.show_line_numbers { v.text_box("ln", fmt_line(if is_left { row.old_line } else { row.new_line }), .fixed(fs * 3.0), .Hug, gut_st) }
+                            v.text_box("sg", bdiff_core.view_helpers.row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
+                        })
+                        continuation_marks(window, fs, row_h, fs, th, mut v)
+                    })
+                    draw_code_wrapped(w_text, w_spans, w_segs, window, side_cols, code_font(s, fs), default_fg, row_h, clip_st, mut v)
                 })
-                draw_code_wrapped(w_text, w_spans, w_segs, code_font(s, fs), default_fg, row_h, clip_st, mut v)
+                if occupied < pair_h { draw_split_filler("pad", is_left, is_cursor, in_visual, th, mut v) }
             })
         }
         _ => draw_split_filler(key, is_left, is_cursor, in_visual, th, mut v),
     }
 }
 
-priv fn draw_inline_note(note: bdiff_core.model.ReviewNote, idx: u64, th: bdiff_core.highlight.Theme, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
-    let card_st = v.style(ui.Style { bg: .Some(c(th.note_bg)), pad: ui.Insets.xy(12.0, 2.0) })
+priv fn draw_inline_note(note: bdiff_core.model.ReviewNote, idx: u64, row_h: f32, th: bdiff_core.highlight.Theme, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
+    let card_st = v.style(ui.Style { bg: .Some(c(th.note_bg)), pad: ui.Insets.xy(12.0, 0.0), clip_children: true })
     let bar_st = v.style(ui.Style { bg: .Some(c(th.note_border)), radius: 2.0 })
     let hdr_st = v.style(ui.Style { color: .Some(c(th.note_border)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
     let body_st = v.style(ui.Style { color: .Some(c(th.fg)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
@@ -699,7 +730,7 @@ priv fn draw_inline_note(note: bdiff_core.model.ReviewNote, idx: u64, th: bdiff_
         (.Some(sl), .Some(el)) if el != sl => "note (L${sl}–L${el}):",
         _ => "note:",
     }
-    v.row("note_${idx}", ui.Box { w: .Fill, h: .fixed(24.0), gap: 8.0, align: .Center, style: card_st }, { mut v =>
+    v.row("note_${idx}", ui.Box { w: .Fill, h: .fixed(row_h), gap: 8.0, align: .Center, style: card_st }, { mut v =>
         v.spacer("pad", .fixed(76.0), .fixed(1.0))
         v.rect("bar", ui.Box { w: .fixed(3.0), h: .fixed(16.0), style: bar_st })
         if note.outdated { v.text("outdated", "[outdated]", hdr_st) }
@@ -708,15 +739,18 @@ priv fn draw_inline_note(note: bdiff_core.model.ReviewNote, idx: u64, th: bdiff_
     })
 }
 
-priv fn draw_code_wrapped(text: str, spans_ref: Vec<bdiff_core.model.StyledSpan>, segs: Vec<(u64, u64)>, mono: ui.Font, default_fg: ui.Color, row_h: f32, clip_st: ui.StyleId, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
+priv fn draw_code_wrapped(text: str, spans_ref: Vec<bdiff_core.model.StyledSpan>, segs: Vec<(u64, u64)>, window: (u64, u64), cols: u64, mono: ui.Font, default_fg: ui.Color, row_h: f32, clip_st: ui.StyleId, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
     if text.is_empty() { return }
     let base_st = v.style(ui.Style { color: .Some(default_fg), font: mono })
     if segs.len() > 1 {
+        let indent = bdiff_core.view_helpers.hanging_indent(text, cols)
         v.col("code_wrap", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.Start, style: clip_st }, { mut v =>
-            let k: u64 = 0
-            while k < segs.len() {
+            let (k, end) = window
+            if k > 0 { v.spacer("skip", .fixed(1.0), .fixed(k.to_f32() * row_h)) }
+            while k < end {
                 let (sb, eb) = segs[k]
                 v.row_ix(k, ui.Box { w: .fixed(16000.0), h: .fixed(row_h), gap: 0.0, align: .Center }, { mut v =>
+                    if k > 0 && indent > 0 { v.text_box("indent", text[0..indent], .Hug, .Hug, base_st) }
                     emit_token_range(text, spans_ref, sb, eb, 0, default_fg, mono, base_st, mut v)
                 })
                 k += 1
@@ -745,12 +779,14 @@ priv fn draw_code_unwrapped(row: bdiff_core.model.DiffRow, row_idx: u64, s: bdif
         v.row("code", ui.Box { w: .fixed(16000.0), h: .Hug, gap: 0.0, align: .Center }, { mut v =>
             if has_tab && scroll_x > 0 {
                 let (exp, mapped) = bdiff_core.view_helpers.expand_tabs_with_spans(text, spans_ref, s.tab_width)
-                let (start_b, _) = bdiff_core.view_helpers.col_skip_byte(exp, scroll_x)
+                let (start_b, pad) = bdiff_core.view_helpers.col_skip_byte(exp, scroll_x)
+                if pad > 0 { v.text_box("pad", " ", .Hug, .Hug, base_st) }
                 if start_b < exp.len() {
                     emit_token_range(exp, mapped, start_b, exp.len(), 0, default_fg, mono, base_st, mut v)
                 }
             } else {
-                let (start_b, _) = bdiff_core.view_helpers.col_skip_byte(text, scroll_x)
+                let (start_b, pad) = bdiff_core.view_helpers.col_skip_byte(text, scroll_x)
+                if pad > 0 { v.text_box("pad", " ", .Hug, .Hug, base_st) }
                 if start_b < text.len() {
                     emit_token_range(text, spans_ref, start_b, text.len(), if has_tab { s.tab_width } else { 0 }, default_fg, mono, base_st, mut v)
                 }
@@ -785,7 +821,11 @@ priv fn emit_token_range(text: str, spans_ref: Vec<bdiff_core.model.StyledSpan>,
             let fg = if sp.style.fg == 0 { default_fg } else { c(sp.style.fg) }
             let bg_opt: Option<ui.Color> = if sp.style.bg == 0 { .None } else { .Some(c(sp.style.bg)) }
             let st = v.style(ui.Style { color: .Some(fg), bg: bg_opt, radius: if sp.style.bg == 0 { 0.0 } else { 3.0 }, font: mono })
-            if tab_width > 0 { v.text_box("t${tok_i}", bdiff_core.view_helpers.expand_tabs_slice(text, s0, e0, tab_width), .Hug, .Hug, st) } else { v.text_box("t${tok_i}", text[s0..e0], .Hug, .Hug, st) }
+            if sp.style.bg != 0 {
+                v.row("t${tok_i}", ui.Box { w: .Hug, h: .Hug, style: st }, { mut v =>
+                    if tab_width > 0 { v.text("highlight", bdiff_core.view_helpers.expand_tabs_slice(text, s0, e0, tab_width), st) } else { v.text("highlight", text[s0..e0], st) }
+                })
+            } else if tab_width > 0 { v.text_box("t${tok_i}", bdiff_core.view_helpers.expand_tabs_slice(text, s0, e0, tab_width), .Hug, .Hug, st) } else { v.text_box("t${tok_i}", text[s0..e0], .Hug, .Hug, st) }
             tok_i += 1
             pos = e0
         }
@@ -836,8 +876,8 @@ priv fn draw_overlay(s: bdiff_core.state.AppState, vp_w: f32, vp_h: f32, mut v: 
 
 priv fn draw_modal_overlay(s: bdiff_core.state.AppState, vp_w: f32, vp_h: f32, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
     let th = s.theme
-    let (bg_key, card_key, card_w, top_pad, border_col, pad_pt): (str, str, f32, f32, u32, f32) = match s.overlay {
-        .Help => ("help_bg", "help_card", if vp_w > 740.0 { 680.0 } else { 360.0 }, 72.0, th.overlay_border, 16.0),
+    let (bg_key, card_key, desired_w, requested_top, border_col, pad_pt): (str, str, f32, f32, u32, f32) = match s.overlay {
+        .Help => ("help_bg", "help_card", if vp_w > 740.0 { 704.0 } else { 396.0 }, 72.0, th.overlay_border, 16.0),
         .Picker { kind, .. } => {
             let w: f32 = if vp_w > 640.0 { 580.0 } else if vp_w > 120.0 { vp_w - 48.0 } else { 280.0 };
             ("modal_bg", if kind == .Files { "file_picker" } else { "cmd_palette" }, w, 72.0, th.overlay_border, 14.0)
@@ -850,6 +890,9 @@ priv fn draw_modal_overlay(s: bdiff_core.state.AppState, vp_w: f32, vp_h: f32, m
         }
         _ => return,
     }
+    let max_w = if vp_w > 32.0 { vp_w - 32.0 } else { vp_w }
+    let card_w = if desired_w > max_w || desired_w < 0.0 { max_w } else { desired_w }
+    let top_pad = if vp_h < 580.0 { 16.0 } else { requested_top }
     let overlay_wrap = v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true })
     let scrim_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.45)) })
     let center_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: top_pad, right: 0.0, bottom: 24.0, specified: true } })
@@ -861,7 +904,15 @@ priv fn draw_modal_overlay(s: bdiff_core.state.AppState, vp_w: f32, vp_h: f32, m
             v.col(card_key, ui.Box { w: .fixed(card_w), h: .Hug, gap: 10.0, style: card_st }, { mut v =>
                 bdiff_gui.keys.register_keys(s, 0, mut v)
                 match s.overlay {
-                    .Help => draw_help_body(s, mut v),
+                    .Help => {
+                        let room = vp_h - top_pad - 64.0
+                        let narrow = card_w < 680.0
+                        let needed: f32 = if narrow { 510.0 } else { 300.0 }
+                        let height = if room < 40.0 { 40.0 } else if room < needed { room } else { needed }
+                        v.scroll("bindings", ui.Box { w: .Fill, h: .fixed(height), gap: 8.0 }, { mut v =>
+                            draw_help_body(s, narrow, card_w, mut v)
+                        })
+                    }
                     .Picker { kind, query, cursor, hits } => draw_picker_body(s, vp_h, kind == .Files, query, cursor, hits, mut v),
                     .SubmitPrReview { event, body } => draw_submit_review(s, event, body, mut v),
                     .NoteEditor { old_line, new_line, end_line, body } => draw_note_body(s, old_line, new_line, end_line, body, mut v),
@@ -872,7 +923,7 @@ priv fn draw_modal_overlay(s: bdiff_core.state.AppState, vp_w: f32, vp_h: f32, m
     })
 }
 
-priv fn draw_help_body(s: bdiff_core.state.AppState, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
+priv fn draw_help_body(s: bdiff_core.state.AppState, narrow: bool, card_w: f32, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
     let th = s.theme
     let title_st = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
     let key_st = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(12.0, ui.FACE_MONO) })
@@ -886,16 +937,28 @@ priv fn draw_help_body(s: bdiff_core.state.AppState, mut v: ui.View<bdiff_gui.ke
     let i: u64 = 0
     while i < rows.len() {
         let (lk, ld, rk, rd) = rows[i]
-        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center }, { mut v =>
-            v.row("l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
+        if narrow {
+            let label_w = card_w - 160.0
+            v.row_ix(i * 2, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
                 v.text_box("k", lk, .fixed(114.0), .Hug, key_st)
-                v.text("d", ld, desc_st)
+                v.text("d", fit_label(ld, label_w, ui.Font.sized(12.0, ui.FACE_REGULAR), .Right, mut v), desc_st)
             })
-            v.row("r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
-                v.text_box("k", rk, .fixed(112.0), .Hug, key_st)
-                v.text("d", rd, desc_st)
+            v.row_ix(i * 2 + 1, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
+                v.text_box("k", rk, .fixed(114.0), .Hug, key_st)
+                v.text("d", fit_label(rd, label_w, ui.Font.sized(12.0, ui.FACE_REGULAR), .Right, mut v), desc_st)
             })
-        })
+        } else {
+            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center }, { mut v =>
+                v.row("l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
+                    v.text_box("k", lk, .fixed(114.0), .Hug, key_st)
+                    v.text("d", ld, desc_st)
+                })
+                v.row("r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
+                    v.text_box("k", rk, .fixed(112.0), .Hug, key_st)
+                    v.text("d", rd, desc_st)
+                })
+            })
+        }
         i += 1
     }
 }
@@ -967,7 +1030,7 @@ priv fn draw_search_overlay(s: bdiff_core.state.AppState, vp_w: f32, query: str,
     let bar_w: f32 = if vp_w > 540.0 { 460.0 } else { 300.0 }
     let card_st = v.style(ui.Style { bg: .Some(c(th.overlay_bg)), border: .Some(c(th.overlay_border)), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(10.0, 8.0), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.3, fade_enter: true })
     let field_st = v.style(ui.Style { bg: .Some(c(th.surface)), border: .Some(c(th.border)), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(8.0, 4.0), color: .Some(c(th.fg)), font: ui.Font.sized(12.0, ui.FACE_MONO) })
-    let cnt_st = v.style(ui.Style { color: .Some(c(th.search_active_bg)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let cnt_st = v.style(ui.Style { color: .Some(c(if th.is_light { th.status_modified } else { th.search_active_bg })), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     v.col("search_wrap", ui.Box { w: .Fill, h: .Fill, align: .End, style: wrap_st }, { mut v =>
         v.row("search_bar", ui.Box { w: .fixed(bar_w), h: .Hug, gap: 6.0, align: .Center, style: card_st }, { mut v =>
             v.field("search_q", "Search diff…", query, ui.FieldSpec { h: .fixed(28.0), style: field_st }, { move text =>

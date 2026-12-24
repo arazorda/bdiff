@@ -82,6 +82,11 @@ test "gui clicking Split toggle and hunk gap expander updates state cleanly" {
         })
         assert st.app.view_mode == bdiff_core.model.ViewMode.Split
         let _ = scene.step_with(st, mut sh, ui.OutlineText {}, draw_state)
+        scene.input_with(mut st, .Activate { id: split_btn }, draw_state, { mut s, move msg, move cmds =>
+            bdiff_gui.handle_msg(mut s, move msg, mut cmds)
+            move cmds
+        })
+        assert st.app.view_mode == bdiff_core.model.ViewMode.Split
         assert scene.node_count() > 15
     }
 }
@@ -162,6 +167,10 @@ test "gui wheel scrolling, sidebar wheel, font zoom bounds, and 10k split+wrap s
     assert st.app.scroll_x == 3
     bdiff_gui.apply_wheel_sidebar(mut st, 60.0, true)
     assert st.app.tree_scroll >= 2
+    bdiff_gui.apply_wheel_sidebar(mut st, 2600.0, true)
+    assert st.app.tree_scroll + st.app.tree_rows == st.app.tree.visible_len()
+    bdiff_gui.apply_wheel_sidebar(mut st, -26.0, true)
+    assert st.app.tree_scroll + st.app.tree_rows + 1 == st.app.tree.visible_len()
     bdiff_gui.apply_zoom(mut st, 50.0, false)
     assert st.prefs.font_size == bdiff_gui.draw.FONT_MAX
     bdiff_gui.apply_zoom(mut st, -50.0, false)
@@ -238,12 +247,12 @@ test "gui split view keeps cursor bar on added-only filler row and top-aligns wr
         .None => { assert false }
     }
     assert cur_r.w >= 2.5 && cur_r.h >= row_r.h - 1.0
-    let gut_r = match scene.rect_of(row2.child("right").child("gut")) {
+    let gut_r = match scene.rect_of(row2.child("right").child("content").child("gutter").child("gut")) {
         .Some(r) => r,
         .None => { assert false }
     }
     assert gut_r.y <= row_r.y + 1.0
-    let wrap_r = match scene.rect_of(row2.child("right").child("code_wrap")) {
+    let wrap_r = match scene.rect_of(row2.child("right").child("content").child("code_wrap")) {
         .Some(r) => r,
         .None => { assert false }
     }
@@ -298,7 +307,7 @@ test "GUI user face, configured zoom, rendered tabs and I / # key bindings" {
         let _ = bdiff_core.state.update(mut st.app, .ToggleWrap)
         scene.invalidate()
         let _ = scene.step_with(st, mut sh, ui.OutlineText {}, draw_state)
-        let gut = rows.index(1u64).child("right").child("gut")
+        let gut = rows.index(1u64).child("right").child("content").child("gutter").child("gut")
         assert scene.rect_of(gut.child("sg")) is .Some(_)
         assert scene.rect_of(gut.child("ln")) is .None
     }
@@ -370,4 +379,149 @@ test "gui displays stale review badges and exposes a cancellable PR confirmation
         assert (bdiff_core.state.update(mut st.app, .OverlayConfirm) == .SubmitPrReview { reference: "9", event: .Comment, body: "Summary" })
         assert st.app.overlay == .None
     }
+}
+
+test "gui split padding keeps the cursor, continuation indent and both notes with hidden numbers" {
+    let st = multi_file_state()
+    let long = "\tabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"
+    bdiff_core.state.apply_loaded_diff(mut st.app, 0, bdiff_core.diff_view.build_file_diff("src/app.mbl", "short\n", "${long}\n", 3))
+    st.app.notes = [bdiff_core.model.ReviewNote { file_path: "src/app.mbl", old_line: .Some(1), body: "old note" }, bdiff_core.model.ReviewNote { file_path: "src/app.mbl", new_line: .Some(1), body: "new note", outdated: true }]
+    st.app.show_line_numbers = false
+    st.app.tab_width = 3
+    bdiff_gui.sync_viewport(mut st)
+    let _ = bdiff_core.state.update(mut st.app, .ToggleViewMode)
+    let _ = bdiff_core.state.update(mut st.app, .ToggleWrap)
+    st.app.cursor_row = 1
+    let scene = ui.Scene.open<bdiff_gui.keys.UiMsg>(256, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, draw_state)
+    let rows = ui.key("root").child("chrome").child("body").child("diff_pane").child("diff_rows")
+    let pair = rows.index(1u64)
+    let left = pair.child("left")
+    let right = pair.child("right").child("content")
+    let assert .Some(content) = scene.rect_of(left.child("content"))
+    let assert .Some(pad) = scene.rect_of(left.child("pad"))
+    let assert .Some(cur) = scene.rect_of(left.child("pad").child("cur"))
+    let assert .Some(full) = scene.rect_of(right)
+    assert content.h == st.prefs.row_height() && pad.h == cur.h
+    assert content.h + pad.h == full.h && pad.y == content.y + content.h
+    assert scene.rect_of(right.child("gutter").child("gut").child("ln")).is_none()
+    assert scene.rect_of(right.child("gutter").child("cont_1")).is_some()
+    let assert .Some(indent) = scene.rect_of(right.child("code_wrap").index(1u64).child("indent"))
+    assert indent.w > 0.0
+    let assert .Some(n1) = scene.rect_of(rows.child("note_1"))
+    let assert .Some(n2) = scene.rect_of(rows.child("note_2"))
+    assert n1.y >= full.y + full.h - 0.1 && n2.y >= n1.y + n1.h - 0.1
+    assert scene.rect_of(rows.child("note_2").child("outdated")).is_some()
+}
+
+test "gui wheel reveals an oversized line, clamps fractional scroll and draws only whole rows at rest" {
+    let st = multi_file_state()
+    let text = std.text.with_capacity(6000)
+    for i in 0u64..200 {
+        text.push("abcdefghijklmnopqrstuvwxyz${i}")
+    }
+    bdiff_core.state.apply_loaded_diff(mut st.app, 0, bdiff_core.diff_view.build_file_diff("plain.txt", "", "${text}\n", 3))
+    st.win_h = 164.0
+    bdiff_gui.sync_viewport(mut st)
+    let _ = bdiff_core.state.update(mut st.app, .ToggleViewMode)
+    let _ = bdiff_core.state.update(mut st.app, .ToggleWrap)
+    let h = st.prefs.row_height()
+    assert st.app.viewport_rows == 3
+    bdiff_gui.apply_wheel_diff(mut st, 0.0, h * 2.5, true)
+    assert st.app.scroll_y == 1 && st.app.scroll_sub == 1 && st.prefs.sub_scroll_y > 0.0
+    bdiff_gui.apply_wheel_diff(mut st, 0.0, h * 1000.0, true)
+    assert st.app.scroll_y == 1 && st.app.scroll_sub > 1 && st.prefs.sub_scroll_y == 0.0
+    let scene = ui.Scene.open<bdiff_gui.keys.UiMsg>(256, 1280.0, 164.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, draw_state)
+    let rows = ui.key("root").child("chrome").child("body").child("diff_pane").child("diff_rows")
+    let assert .Some(list) = scene.rect_of(rows)
+    let assert .Some(row) = scene.rect_of(rows.index(1u64))
+    assert scene.node_count() < 256
+    assert list.h == h * 3.0 && row.y < list.y
+    assert row.y + row.h >= list.y + list.h - 0.1 && row.y + row.h <= list.y + list.h + 0.1
+    bdiff_gui.apply_wheel_diff(mut st, 0.0, -h * 1000.5, true)
+    assert st.app.scroll_y == 0 && st.app.scroll_sub == 0 && st.prefs.sub_scroll_y == 0.0
+    let _ = bdiff_core.state.update(mut st.app, .ToggleWrap)
+    assert st.app.scroll_y == 0 && st.app.scroll_sub == 0
+    bdiff_gui.apply_wheel_diff(mut st, 0.0, 1.0, true)
+    assert st.prefs.sub_scroll_y == 0.0
+}
+
+test "gui painted match covers both wrapped segments and stays aligned after tab expansion" {
+    let st = multi_file_state()
+    st.app.show_line_numbers = false
+    st.app.tab_width = 2
+    bdiff_gui.sync_viewport(mut st)
+    let cols = st.app.code_widths.right
+    let text = std.text.with_capacity(cols + 16)
+    text.push("\t")
+    for _ in 0u64..(cols - 4) {
+        text.push("a")
+    }
+    text.push("hello")
+    bdiff_core.state.apply_loaded_diff(mut st.app, 0, bdiff_core.diff_view.build_file_diff("plain.txt", "", "${text}\n", 3))
+    let _ = bdiff_core.state.update(mut st.app, .ToggleViewMode)
+    let _ = bdiff_core.state.update(mut st.app, .ToggleWrap)
+    let _ = bdiff_core.state.update(mut st.app, .OpenSearch)
+    let _ = bdiff_core.state.update(mut st.app, .SetOverlayText { text: "hello" })
+    let _ = bdiff_core.state.update(mut st.app, .OverlayConfirm)
+    let scene = ui.Scene.open<bdiff_gui.keys.UiMsg>(256, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, draw_state)
+    let pair = ui.key("root").child("chrome").child("body").child("diff_pane").child("diff_rows").index(1u64)
+    let code = pair.child("right").child("content").child("code_wrap")
+    let assert .Some(a) = scene.rect_of(code.index(0u64).child("t1").child("highlight"))
+    let assert .Some(b) = scene.rect_of(code.index(1u64).child("t0").child("highlight"))
+    assert a.x > b.x && a.y < b.y && a.w > 0.0 && b.w > a.w
+}
+
+test "light toolbar, sidebar, hunk, note, modal and highlighted syntax retain readable contrast" {
+    let th = bdiff_core.highlight.Theme.pierre_light()
+    for (fg, bg) in [(th.fg_muted, th.header_bg), (th.fg_muted, th.surface_alt), (th.viewed_fg, th.surface), (th.hunk_fg, th.hunk_bg), (th.status_modified, th.sticky_bg), (th.note_border, th.note_bg), (th.add_gutter_fg, th.add_bg), (th.del_gutter_fg, th.del_bg), (th.fg, th.overlay_bg), (th.comment, th.del_word_bg), (th.keyword, th.del_word_bg), (th.func, th.add_word_bg)] {
+        assert ui.tokens.meets_aa(fg / 256, bg / 256)
+    }
+}
+
+test "narrow GUI keeps toolbar controls and single-column help inside the window" {
+    let st = multi_file_state()
+    st.win_w = 410.0
+    st.win_h = 370.0
+    bdiff_gui.sync_viewport(mut st)
+    let _ = bdiff_core.state.update(mut st.app, .OpenHelp)
+    let scene = ui.Scene.open<bdiff_gui.keys.UiMsg>(512, st.win_w, st.win_h)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, draw_state)
+    let root = ui.key("root")
+    let assert .Some(wrap) = scene.rect_of(root.child("chrome").child("toolbar").child("btn_wrap"))
+    assert wrap.x + wrap.w <= st.win_w
+    let card = root.child("help_bg").child("center").child("help_card")
+    let assert .Some(rect) = scene.rect_of(card)
+    assert rect.x >= 0.0 && rect.x + rect.w <= st.win_w && rect.y + rect.h <= st.win_h
+    assert scene.rect_of(card.child("bindings").index(19u64).child("d")).is_some()
+}
+
+test "GUI sidebar truncates long names before badges and keeps the active file visible" {
+    let files: Vec<bdiff_core.model.FileSummary> = []
+    for i in 0u64..24 {
+        files.push(bdiff_core.model.FileSummary { path: "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW${i}.mbl", status: .Modified, added: 231, deleted: 123 })
+    }
+    let app = bdiff_core.state.AppState.new(bdiff_core.model.DiffSession { title: "Paths", repo_root: "/repo", target: .WorkingTree, files })
+    let st = bdiff_gui.GuiState { cwd: "/repo", app, win_h: 360.0 }
+    bdiff_gui.sync_viewport(mut st)
+    let _ = bdiff_core.state.update(mut st.app, .SelectFile { idx: 23 })
+    assert st.app.tree_cursor < st.app.tree_scroll + st.app.tree_rows
+    let scene = ui.Scene.open<bdiff_gui.keys.UiMsg>(512, st.win_w, st.win_h)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, draw_state)
+    let sidebar = ui.key("root").child("chrome").child("body").child("sidebar")
+    let row = sidebar.index(st.app.tree_cursor)
+    let assert .Some(sb) = scene.rect_of(sidebar)
+    let assert .Some(label) = scene.rect_of(row.child("name"))
+    let assert .Some(plus) = scene.rect_of(row.child("a"))
+    let assert .Some(minus) = scene.rect_of(row.child("d"))
+    assert label.x + label.w <= plus.x && minus.x + minus.w <= sb.x + sb.w
+    assert label.y + label.h <= sb.y + sb.h
 }

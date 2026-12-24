@@ -235,3 +235,92 @@ test("unrelated annotated rows do not render again on selection", () => {
   fireEvent.click(line(3));
   expect(renderAnnotation).toHaveBeenCalledTimes(initial);
 });
+
+test("vertical split navigation keeps the source side, skips fillers and preserves a single tab stop", () => {
+  const { container } = render(
+    <DiffViewer
+      path={path}
+      oldText={"before\nx\ny\nafter\n"}
+      newText={"before\nnew\nafter\n"}
+      viewMode="split"
+      wrapLines
+    />,
+  );
+  const move = (from: HTMLElement, key: string, to: HTMLElement) => {
+    fireEvent.keyDown(from, { key });
+    expect(document.activeElement).toBe(to);
+    expect([...container.querySelectorAll('.bdiff-line[tabindex="0"]')]).toEqual([to]);
+  };
+  move(line(1, "old"), "ArrowDown", line(2, "old"));
+  move(line(2, "old"), "ArrowRight", line(2));
+  move(line(2), "ArrowDown", line(3));
+  move(line(3), "ArrowUp", line(2));
+  move(line(2), "ArrowLeft", line(2, "old"));
+  move(line(2, "old"), "ArrowDown", line(3, "old"));
+  move(line(3, "old"), "ArrowRight", line(3, "old"));
+});
+
+test("file navigation follows visible buttons and preserves full paths on truncated directories", () => {
+  const { files } = parsePatch(patch);
+  render(<FileTree files={files} />);
+  const dir = screen.getByTitle("lib/");
+  fireEvent.keyDown(dir, { key: "ArrowDown" });
+  expect(document.activeElement).toBe(screen.getByTitle("lib/nested/"));
+  fireEvent.click(dir);
+  fireEvent.keyDown(dir, { key: "ArrowUp" });
+  expect(document.activeElement).toBe(screen.getByTitle(path));
+});
+
+test("empty comparisons announce an empty diff", () => {
+  const { rerender } = render(
+    <DiffViewer path={path} oldText="same" newText="same" viewMode="split" />,
+  );
+  expect(screen.getByRole("status").textContent).toBe("No text differences");
+  rerender(<DiffViewer diff={{ ...diffFiles(request), rows: [], splitRows: [] }} />);
+  expect(screen.getByRole("status").textContent).toBe("Empty diff.");
+});
+
+test("wrapped split rows paint each line over neutral filler in both palettes", async () => {
+  const sheet = document.createElement("style");
+  sheet.textContent = await readFile(resolve(import.meta.dirname, "../src/styles.css"), "utf8");
+  document.head.append(sheet);
+  try {
+    const input = { path, oldText: "\t" + "猫".repeat(120), newText: "short" };
+    const { rerender } = render(<DiffViewer {...input} wrapLines viewMode="split" tabWidth={3} />);
+    for (const theme of ["pierre-dark", "pierre-light"] as const) {
+      rerender(<DiffViewer {...input} wrapLines viewMode="split" theme={theme} tabWidth={3} />);
+      const cell = line(1).parentElement!;
+      const expected = getTheme(theme);
+      const color = (rgba: number) => {
+        const node = document.createElement("span");
+        node.style.backgroundColor = "#" + rgba.toString(16).padStart(8, "0");
+        return node.style.backgroundColor;
+      };
+      expect(getComputedStyle(cell).backgroundColor).toBe(color(expected.fillerBg));
+      expect(getComputedStyle(line(1)).backgroundColor).toBe(color(expected.addBg));
+      expect(getComputedStyle(line(1, "old")).backgroundColor).toBe(color(expected.delBg));
+      const code = line(1, "old").querySelector("code")!;
+      expect(code.textContent).toBe(input.oldText);
+      expect(getComputedStyle(code).overflowWrap).toBe("anywhere");
+      expect(code.style.getPropertyValue("--bdiff-indent")).toBe("3ch");
+    }
+  } finally {
+    sheet.remove();
+  }
+});
+
+test("wrapped mixed indentation keeps its bytes and uses fixed tab widths across syntax spans", () => {
+  const oldText = " \t " + "identifier".repeat(30);
+  const { rerender } = render(
+    <DiffViewer path={path} oldText={oldText} newText="x" wrapLines tabWidth={4} />,
+  );
+  const code = line(1, "old").querySelector("code")!;
+  expect(code.textContent).toBe(oldText);
+  expect(code.style.getPropertyValue("--bdiff-indent")).toBe("6ch");
+  const leading = [...code.querySelectorAll<HTMLElement>(".bdiff-indent")];
+  expect(leading.map((span) => span.textContent).join("")).toBe(" \t ");
+  expect(leading.some((span) => span.style.paddingInlineEnd === "4ch")).toBe(true);
+  rerender(<DiffViewer path={path} oldText={oldText} newText="x" tabWidth={4} />);
+  expect(code.querySelector(".bdiff-indent")).toBeNull();
+  expect(code.textContent).toBe(oldText);
+});

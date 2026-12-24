@@ -960,3 +960,81 @@ test "apply refuses symlink outputs and distinguishes I/O from patch errors" {
         assert bdiff_tui.apply.run_apply("/base", "/base", .Check) == 1
     }
 }
+
+test "split wrap paints neutral padding, preserves visual selection and shows both anchored notes" {
+    let d = bdiff_core.diff_view.build_file_diff("a", "short\n", "\tabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n", 3)
+    let s = bdiff_core.state.AppState.from_patch(bdiff_core.model.DiffSession { title: "Wrap", repo_root: "/repo", target: .WorkingTree, files: [bdiff_core.model.FileSummary { path: "a", status: .Modified }] }, [move d])
+    s.sidebar_open = false
+    s.show_line_numbers = false
+    s.tab_width = 3
+    s.wrap_lines = true
+    s.view_mode = .Split
+    s.cursor_row = 1
+    s.notes = [bdiff_core.model.ReviewNote { file_path: "a", old_line: .Some(1), body: "left-only" }, bdiff_core.model.ReviewNote { file_path: "a", new_line: .Some(1), body: "right-only", outdated: true }]
+    let vl = bdiff_tui.draw.VListState {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(81u16, 12u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert vl.vl.total_rows() == 5
+    assert app.contains("left-only") && app.contains("right-only") && app.contains("[outdated]")
+    assert app.contains("·    IJK")
+    assert app.ansi_str().contains("48;2;17;21;29")
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    let _ = bdiff_core.state.update(mut s, .ToggleVisual)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert !app.ansi_str().contains("48;2;17;21;29")
+    let tiny = tui.TestApp.new<bdiff_tui.draw.UiMsg>(81u16, 4u16)
+    let _ = tiny.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    let _ = bdiff_core.state.update(mut s, .JumpBottom)
+    let _ = tiny.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert s.scroll_y == 1 && s.scroll_sub == 3
+    assert tiny.contains("right-only") && !tiny.contains("left-only")
+}
+
+test "wrapped conflict sides keep their signs and marker as a single full-width row" {
+    let source = "<<<<<<< ours\n    abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n=======\nshort\n>>>>>>> theirs\n"
+    let s = bdiff_core.state.AppState.from_patch(bdiff_core.model.DiffSession { title: "Merge", repo_root: "/repo", target: .WorkingTree, files: [bdiff_core.model.FileSummary { path: "a", status: .Conflicted }] }, [bdiff_core.review.parse_conflict_file("a", source)])
+    s.sidebar_open = false
+    s.wrap_lines = true
+    s.view_mode = .Split
+    let vl = bdiff_tui.draw.VListState {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(91u16, 12u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert app.contains("<<<<<<< ours") && app.contains(">>>>>>> theirs")
+    assert app.contains("<     abc") && app.contains("> short")
+    assert vl.vl.total_rows() == 4 && vl.vl.len() == 3
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+}
+
+test "TUI search scrolls to a late match in a wrapped tabbed line and shows its highlight" {
+    let text = std.text.with_capacity(360)
+    text.push("\t")
+    for _ in 0u64..8 {
+        text.push("abcdefghijklmnopqrstuvwxyz")
+    }
+    text.push("TARGET")
+    let s = bdiff_core.state.AppState.from_patch(bdiff_core.model.DiffSession { title: "Search", repo_root: "/repo", target: .WorkingTree, files: [bdiff_core.model.FileSummary { path: "a", status: .Added }] }, [bdiff_core.diff_view.build_file_diff("a", "", "${text}\n", 3)])
+    s.sidebar_open = false
+    s.wrap_lines = true
+    s.view_mode = .Split
+    let vl = bdiff_tui.draw.VListState {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(91u16, 7u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert !app.contains("TARGET")
+    let _ = bdiff_core.state.update(mut s, .OpenSearch)
+    let _ = bdiff_core.state.update(mut s, .SetOverlayText { text: "TARGET" })
+    let _ = bdiff_core.state.update(mut s, .OverlayConfirm)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert s.scroll_sub > 0 && app.contains("TARGET")
+    assert app.ansi_str().contains("48;2;227;179;65")
+    assert s.scroll_sub + s.viewport_rows == vl.vl.height(1).to_u64()
+}
+
+test "TUI sidebar reserves room for stats and keeps the end of long filenames" {
+    let path = "some-really-really-long-file-name-final.mbl"
+    let s = bdiff_core.state.AppState.new(bdiff_core.model.DiffSession { title: "Long name", repo_root: "/repo", target: .WorkingTree, files: [bdiff_core.model.FileSummary { path, status: .Modified, added: 222, deleted: 333 }] })
+    let vl = bdiff_tui.draw.VListState {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(116u16, 15u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert app.contains("final.mbl") && app.contains("+222 -333")
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+}

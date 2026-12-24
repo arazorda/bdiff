@@ -23,14 +23,16 @@ import bdiff_core.review_store (outdated_count)
 import bdiff_core.state (
   Action,
   AppState,
+  CodeWidths,
   active_diff,
   active_hunk_header,
   current_hunk_index,
   effective_view_mode,
-  has_note_at_row,
   hunk_count,
   note_at_row,
+  note_lines,
   notes_count_for_file,
+  reflow,
   selected_summary,
   sticky_hunk_needed,
   total_rows,
@@ -41,6 +43,7 @@ import bdiff_core.state (
 
 import bdiff_core.view_helpers (
   col_skip_byte,
+  hanging_indent,
   expand_tabs_slice,
   expand_tabs_with_spans,
   overlay_search_spans,
@@ -89,6 +92,7 @@ pub def draw_with_vlist(mut s : AppState, mut vls : VListState, chord : KeyBuffe
   let term_cols = v.width().to_u64()
   let term_rows = v.height().to_u64()
   let vp_rows = diff_viewport_rows(term_rows)
+  s.tree_rows = vp_rows
   let show_sidebar = s.sidebar_open and term_cols >= 40
   let max_sb = if term_cols > 24 then term_cols / 2 else 18
   let req_sb = s.sidebar_width.to_u64()
@@ -97,8 +101,15 @@ pub def draw_with_vlist(mut s : AppState, mut vls : VListState, chord : KeyBuffe
   let diff_pane_w : u64 = if show_sidebar and term_cols > sidebar_w.to_u64() + 1 then
     term_cols - sidebar_w.to_u64() - 1
   else term_cols
+  let num_w = case active_diff(s) of
+    .Some(d) if s.show_line_numbers -> gutter_num_width(d)
+    _ -> 0
+  let w = code_widths(diff_pane_w, number_cols(num_w))
+  let widths_changed = s.code_widths != w
+  s.code_widths = w
   if s.viewport_rows != vp_rows or s.viewport_cols != diff_pane_w then
     let _ = update(mut s, .SetViewport { rows = vp_rows, cols = diff_pane_w })
+  else if widths_changed then reflow(mut s)
   let bg = c(s.theme.bg)
   v.col_keyed("root", width = .Fill, height = .Fill, background = bg) \(mut v) ->
     draw_header(s, term_cols, mut v)
@@ -107,7 +118,7 @@ pub def draw_with_vlist(mut s : AppState, mut vls : VListState, chord : KeyBuffe
         draw_sidebar(s, sidebar_w, vp_rows, mut v)
         let div_col = c(if s.focus == .Sidebar then s.theme.accent else s.theme.border)
         v.divider(axis = .Vertical, foreground = div_col, background = bg, border = .Single)
-      draw_diff_pane(s, mut vls, diff_pane_w, vp_rows, mut v)
+      draw_diff_pane(s, mut vls, diff_pane_w, vp_rows, num_w, mut v)
     draw_footer(s, chord, mut v)
     draw_overlay(s, term_cols, term_rows, mut v)
 
@@ -203,7 +214,16 @@ def draw_sidebar(s : AppState, width : u16, vp_rows : u64, mut v : View UiMsg) =
         let safe_label = sanitize_single_line(s.tree.label[node_idx])
         let n_add = s.tree.added[node_idx]
         let n_del = s.tree.deleted[node_idx]
-        let label_cols : u64 = if w_u64 > 10 + indent_n then w_u64 - (6 + indent_n) else 4
+        -- Reserve both the gap before the stats and each separating space.
+        let stats : u64 = 0
+        if file_notes > 0 then stats += 2 + std.text.show(file_notes).len()
+        if n_add > 0 then stats += 2 + std.text.show(n_add).len()
+        if n_del > 0 then stats += 2 + std.text.show(n_del).len()
+        let (a_bars, d_bars) = stat_bar_counts(n_add, n_del)
+        let bars = w_u64 >= 34 and (n_add > 0 or n_del > 0) and stats + indent_n + 16 < w_u64
+        if bars then stats += 1 + a_bars + d_bars
+        let show_stats = w_u64 >= 26 and stats > 0 and w_u64 >= 10 + indent_n + stats
+        let label_cols = w_u64 - 6 - indent_n - (if show_stats then stats else 0)
         v.indexed(vrow) \(mut v) ->
           v.row_keyed("tree_row", width = .Fill, height = .fixed(1), background = row_bg, hover_background = sel_bg, padding = Insets.x(1), gap = 1) \(mut v) ->
             v.rich(TextOptions { width = .Fill, height = .fixed(1), foreground = row_fg, background = row_bg }) \(mut v) ->
@@ -219,7 +239,7 @@ def draw_sidebar(s : AppState, width : u16, vp_rows : u64, mut v : View UiMsg) =
                   fit(safe_label, label_cols, .Left),
                   Style { foreground = row_fg, bold = is_cursor or is_selected, dim = is_viewed and not is_cursor and not is_selected },
                 )
-            if w_u64 >= 26 and (n_add > 0 or n_del > 0 or file_notes > 0) then
+            if show_stats then
               v.rich(TextOptions { foreground = muted, background = row_bg }) \(mut v) ->
                 if file_notes > 0 then
                   v.span("·${file_notes}", Style { foreground = c(th.note_border), bold = true })
@@ -227,8 +247,7 @@ def draw_sidebar(s : AppState, width : u16, vp_rows : u64, mut v : View UiMsg) =
                 if n_add > 0 then v.span("+${n_add}", Style { foreground = c(th.status_added) })
                 if n_add > 0 and n_del > 0 then v.span(" ", Style { foreground = muted })
                 if n_del > 0 then v.span("-${n_del}", Style { foreground = c(th.status_deleted) })
-                if w_u64 >= 34 and (n_add > 0 or n_del > 0) then
-                  let (a_bars, d_bars) = stat_bar_counts(n_add, n_del)
+                if bars then
                   v.span(" ", Style { foreground = muted })
                   if a_bars > 0 then v.span(repeat_str("▪", a_bars), Style { foreground = c(th.status_added) })
                   if d_bars > 0 then v.span(repeat_str("▪", d_bars), Style { foreground = c(th.status_deleted) })
@@ -280,14 +299,14 @@ def draw_sticky_bar(s : AppState, lang_name : str, narrow_fallback : bool, mut v
       if not s.search_query.is_empty() then
         let total_m = s.search_matches.len()
         if total_m == 0 then v.span("[0 matches] ", Style { foreground = warn, bold = true })
-        else v.span("[match ${(s.active_match ?? 0) + 1}/${total_m}] ", Style { foreground = c(th.search_active_bg), bold = true })
+        else v.span("[match ${(s.active_match ?? 0) + 1}/${total_m}] ", Style { foreground = c(if th.is_light then th.status_modified else th.search_active_bg), bold = true })
       if narrow_fallback then v.span("[narrow→unified]", Style { foreground = warn })
       else if s.view_mode == .Split then v.span("[split]", Style { foreground = accent, bold = true })
       else v.span("[unified]", Style { foreground = muted })
       if s.wrap_lines then v.span(" [wrap]", Style { foreground = accent, bold = true })
       else if s.scroll_x > 0 then v.span(" [col +${s.scroll_x}]", Style { foreground = warn, bold = true })
 
-def draw_diff_pane(s : AppState, mut vls : VListState, diff_pane_w, vp_rows : u64, mut v : View UiMsg) =
+def draw_diff_pane(s : AppState, mut vls : VListState, diff_pane_w, vp_rows, num_w : u64, mut v : View UiMsg) =
   let bg = c(s.theme.bg)
   let eff_mode = effective_view_mode(s)
   let narrow_fallback = s.view_mode == .Split and eff_mode == .Unified
@@ -306,11 +325,10 @@ def draw_diff_pane(s : AppState, mut vls : VListState, diff_pane_w, vp_rows : u6
           v.row_keyed("diff_zero", width = .Fill, height = .fixed(1), background = bg, padding = Insets.x(2)) \(mut v) ->
             v.text("Empty diff.", foreground = c(s.theme.fg_muted), italic = true)
         else
-          let num_w = if s.show_line_numbers then gutter_num_width(diff) else 0
           if eff_mode == .Split and not diff.split_rows.is_empty() then
             draw_split_diff(s, diff, mut vls, diff_pane_w, vp_rows, num_w, mut v)
           else
-            draw_unified_diff(s, diff, mut vls, diff_pane_w, vp_rows, num_w, s.scroll_y, mut v)
+            draw_unified_diff(s, diff, mut vls, vp_rows, num_w, s.scroll_y, mut v)
 
 def draw_overlay(s : AppState, term_cols, term_rows : u64, mut v : View UiMsg) =
   case s.overlay of
@@ -585,7 +603,7 @@ def draw_search_bar(s : AppState, term_cols, term_rows : u64, query : str, mut v
       if not query.is_empty() then
         let total_m = s.search_matches.len()
         if total_m == 0 then v.text("[no matches]", foreground = c(th.status_modified), bold = true)
-        else v.text("[${(s.active_match ?? 0) + 1}/${total_m} matches]", foreground = c(th.search_active_bg), bold = true)
+        else v.text("[${(s.active_match ?? 0) + 1}/${total_m} matches]", foreground = c(if th.is_light then th.status_modified else th.search_active_bg), bold = true)
       else
         v.text("Enter keep · Esc cancel", foreground = c(th.fg_muted))
 
@@ -594,24 +612,17 @@ def active_file_path(s : AppState) -> str =
     .Some(sm) -> sm.path
     .None     -> ""
 
-def pair_has_note(s : AppState, path : str, left, right : Option u64) -> bool =
-  case left of
-    .Some(li) if has_note_at_row(s, path, li) -> return true
-    _ -> ()
-  case right of
-    .Some(ri) if right != left -> has_note_at_row(s, path, ri)
-    _ -> false
-
-def pair_note(s : AppState, path : str, left, right : Option u64) -> Option ReviewNote =
-  case left of
-    .Some(li) ->
-      case note_at_row(s, path, li) of
-        .Some(n) -> return .Some(move n)
-        .None    -> ()
-    .None -> ()
-  case right of
-    .Some(ri) if right != left -> note_at_row(s, path, ri)
-    _ -> .None
+def code_widths(width, numbers : u64) -> CodeWidths =
+  let avail = if width > 1 then width - 1 else 2
+  let lw = avail / 2
+  let rw = avail - lw
+  let side = numbers + 3
+  let full = numbers * 2 + 3
+  CodeWidths {
+    full = if width > full then width - full else 1,
+    left = if lw > side then lw - side else 1,
+    right = if rw > side then rw - side else 1,
+  }
 
 def sync_vlist_cached(
   mut vls : VListState,
@@ -621,7 +632,6 @@ def sync_vlist_cached(
   left_cols,
   right_cols : u64,
   has_notes : bool,
-  path : str,
 ) =
   let n = if split_mode then diff.split_rows.len() else diff.rows.len()
   let next_key = VListKey {
@@ -640,12 +650,10 @@ def sync_vlist_cached(
   while i < n
     let h : i64 = if not split_mode then
       let r = diff.rows[i]
-      let base_h : i64 = if not s.wrap_lines or (r.kind is .HunkHeader | .Notice | .ConflictMarker) then 1
+      if not s.wrap_lines or (r.kind is .HunkHeader | .Notice | .ConflictMarker) then 1
       else wrapped_line_count(r.text, left_cols, s.tab_width).to_i64()
-      base_h + (if has_notes and has_note_at_row(s, path, i) then 1 else 0)
     else case diff.split_rows[i] of
-      .Full { row_idx } ->
-        1 + (if has_notes and has_note_at_row(s, path, row_idx) then 1 else 0)
+      .Full { .. } -> 1
       .Pair { left, right } ->
         let lh = if not s.wrap_lines then 1 else case left of
           .Some(li) if li < diff.rows.len() -> wrapped_line_count(diff.rows[li].text, left_cols, s.tab_width)
@@ -654,8 +662,7 @@ def sync_vlist_cached(
           .Some(ri) if ri < diff.rows.len() -> wrapped_line_count(diff.rows[ri].text, right_cols, s.tab_width)
           _ -> 1
         (if lh >= rh then lh.to_i64() else rh.to_i64())
-          + (if has_notes and pair_has_note(s, path, left, right) then 1 else 0)
-    let _ = vls.vl.push(h)
+    let _ = vls.vl.push(h + (if has_notes then note_lines(s, i).to_i64() else 0))
     i += 1
 
 def number_cols(num_w : u64) -> u64 = if num_w > 0 then num_w + 1 else 0
@@ -678,14 +685,12 @@ def draw_unified_diff(
   s : AppState,
   diff : LoadedFileDiff,
   mut vls : VListState,
-  diff_pane_w,
   vp_rows,
   num_w,
   start_row : u64,
   mut v : View UiMsg,
 ) =
-  let gutter = number_cols(num_w) * 2 + 3
-  let code_cols : u64 = if diff_pane_w > gutter + 4 then diff_pane_w - gutter else 4
+  let code_cols = s.code_widths.full
   let path = active_file_path(s)
   let has_notes = not s.notes.is_empty() and notes_count_for_file(s, path) > 0
   let n = diff.rows.len()
@@ -698,9 +703,12 @@ def draw_unified_diff(
       draw_unified_row(diff.rows[idx], idx, idx, diff, s, num_w, code_cols, s.scroll_x, mut v)
       idx += 1
     return
-  sync_vlist_cached(mut vls, s, diff, false, code_cols, 0, has_notes, path)
-  let vh = vp_rows.to_i64()
-  vls.vl.scroll_to(vls.vl.top(start_row), vh)
+  sync_vlist_cached(mut vls, s, diff, false, code_cols, 0, has_notes)
+  let offset = vls.vl.top(start_row) + s.scroll_sub.to_i64()
+  -- Preserve explicit hunk/search anchors even when fewer than a screenful remain.
+  let remaining = vls.vl.total_rows() - offset
+  let vh = if remaining < vp_rows.to_i64() then remaining else vp_rows.to_i64()
+  vls.vl.scroll_to(offset, vh)
   let vr = vls.vl.visible_range(vh, 0)
   let emitted : u64 = 0
   let idx = vr.first
@@ -733,11 +741,9 @@ def draw_split_diff(
   let lw = avail / 2
   let rw = avail - lw
   let (left_w, right_w) = (lw.to_u16(), rw.to_u16())
-  let side_g = number_cols(num_w) + 3
-  let left_cols : u64 = if lw > side_g + 4 then lw - side_g else 4
-  let right_cols : u64 = if rw > side_g + 4 then rw - side_g else 4
-  let full_g = number_cols(num_w) * 2 + 3
-  let full_cols : u64 = if diff_pane_w > full_g + 4 then diff_pane_w - full_g else 4
+  let left_cols = s.code_widths.left
+  let right_cols = s.code_widths.right
+  let full_cols = s.code_widths.full
   let path = active_file_path(s)
   let has_notes = not s.notes.is_empty() and notes_count_for_file(s, path) > 0
   let border = c(s.theme.border)
@@ -761,9 +767,12 @@ def draw_split_diff(
           v.on_click(.Act { action = .ClickDiffRow { display_row = si } })
       si += 1
     return
-  sync_vlist_cached(mut vls, s, diff, true, left_cols, right_cols, has_notes, path)
-  let vh = vp_rows.to_i64()
-  vls.vl.scroll_to(vls.vl.top(s.scroll_y), vh)
+  sync_vlist_cached(mut vls, s, diff, true, left_cols, right_cols, has_notes)
+  let offset = vls.vl.top(s.scroll_y) + s.scroll_sub.to_i64()
+  -- Preserve explicit hunk/search anchors even when fewer than a screenful remain.
+  let remaining = vls.vl.total_rows() - offset
+  let vh = if remaining < vp_rows.to_i64() then remaining else vp_rows.to_i64()
+  vls.vl.scroll_to(offset, vh)
   let vr = vls.vl.visible_range(vh, 0)
   let emitted : u64 = 0
   let si = vr.first
@@ -790,9 +799,9 @@ def draw_split_diff(
           let k = skip_sub
           while k < total_sub and emitted < vp_rows
             v.row(width = .Fill, height = .fixed(1)) \(mut v) ->
-              draw_split_cell_wrapped(diff, left, true, si, left_w, num_w, k, lt, lsp, lsegs, s, mut v)
+              draw_split_cell_wrapped(diff, left, true, si, left_w, num_w, left_cols, k, lt, lsp, lsegs, s, mut v)
               v.text("│", width = .fixed(1), height = .fixed(1), foreground = border, background = bg)
-              draw_split_cell_wrapped(diff, right, false, si, right_w, num_w, k, rt, rsp, rsegs, s, mut v)
+              draw_split_cell_wrapped(diff, right, false, si, right_w, num_w, right_cols, k, rt, rsp, rsegs, s, mut v)
             v.on_click(.Act { action = .ClickDiffRow { display_row = si } })
             emitted += 1
             k += 1
@@ -804,11 +813,16 @@ def draw_split_diff(
           v.on_click(.Act { action = .ClickDiffRow { display_row = si } })
           emitted += 1
         if has_notes and emitted < vp_rows then
-          case pair_note(s, path, left, right) of
-            .Some(note) ->
+          let code_h = vls.vl.height(si).to_u64() - note_lines(s, si)
+          let skip_notes = if skip_sub > code_h then skip_sub - code_h else 0
+          if left is .Some(li) and note_at_row(s, path, li) is .Some(note) then
+            if skip_notes == 0 then
               draw_inline_note(note, num_w, s.theme, mut v)
               emitted += 1
-            .None -> ()
+            else skip_notes -= 1
+          if emitted < vp_rows and skip_notes == 0 and right != left and right is .Some(ri) and note_at_row(s, path, ri) is .Some(note) then
+            draw_inline_note(note, num_w, s.theme, mut v)
+            emitted += 1
     si += 1
 
 def padded_sign(kind : DiffRowKind) -> (str, bool) =
@@ -910,6 +924,7 @@ def draw_unified_wrapped(
   let (sign, bold_sign) = padded_sign(row.kind)
   let (disp_text, disp_spans) = prepare_display_line(row, row_idx, s)
   let segs = wrap_line_segments(disp_text, code_cols)
+  let indent = hanging_indent(disp_text, code_cols)
   let cont_pad = repeat_spaces(number_cols(num_w) * 2)
   let emitted : u64 = 0
   let k = skip_sub
@@ -922,7 +937,7 @@ def draw_unified_wrapped(
         v.span(sign, Style { foreground = gutter_fg, bold = bold_sign })
       else
         v.span("${cont_pad}· ", Style { foreground = gutter_fg, dim = true })
-      emit_spans_range(disp_text, disp_spans, seg_start, seg_end, 0, default_fg, mut v)
+      emit_spans_range(disp_text, disp_spans, seg_start, seg_end, if k == 0 then 0 else indent, default_fg, mut v)
     v.on_click(.Act { action = .ClickDiffRow { display_row = disp_row } })
     emitted += 1
     k += 1
@@ -978,6 +993,7 @@ def draw_split_cell_wrapped(
   disp_row : u64,
   col_w : u16,
   num_w,
+  code_cols,
   sub_idx : u64,
   disp_text : str,
   disp_spans : Vec StyledSpan,
@@ -991,7 +1007,7 @@ def draw_split_cell_wrapped(
     .None           -> false
   let is_cursor = disp_row == s.cursor_row
   case row_opt of
-    .Some(ri) if ri < diff.rows.len() ->
+    .Some(ri) if ri < diff.rows.len() and sub_idx < segs.len() ->
       let row = diff.rows[ri]
       let (base_bg, default_fg, gutter_fg) = row_colors(row.kind, th)
       let (row_bg, _) = row_bg_for_state(row.kind, disp_row, s, base_bg)
@@ -1001,17 +1017,14 @@ def draw_split_cell_wrapped(
       let lead_fg = if is_left and is_cursor then c(th.cursor_gutter_fg) else gutter_fg
       v.rich(TextOptions { width = .fixed(col_w), height = .fixed(1), foreground = default_fg, background = row_bg }) \(mut v) ->
         v.span(lead, Style { foreground = lead_fg, bold = is_left and is_cursor })
-        if sub_idx < segs.len() then
-          if sub_idx == 0 then
-            let num_str = fmt_line_num(if is_left then row.old_line else row.new_line, num_w)
-            if num_w > 0 then v.span("${num_str} ", Style { foreground = gutter_fg, dim = true })
-            v.span(sign, Style { foreground = gutter_fg, bold = bold_sign })
-          else
-            v.span("${cont_pad}· ", Style { foreground = gutter_fg, dim = true })
-          let (seg_start, seg_end) = segs[sub_idx]
-          emit_spans_range(disp_text, disp_spans, seg_start, seg_end, 0, default_fg, mut v)
+        if sub_idx == 0 then
+          let num_str = fmt_line_num(if is_left then row.old_line else row.new_line, num_w)
+          if num_w > 0 then v.span("${num_str} ", Style { foreground = gutter_fg, dim = true })
+          v.span(sign, Style { foreground = gutter_fg, bold = bold_sign })
         else
-          v.span("${cont_pad}  ", Style { foreground = gutter_fg, dim = true })
+          v.span("${cont_pad}· ", Style { foreground = gutter_fg, dim = true })
+        let (seg_start, seg_end) = segs[sub_idx]
+        emit_spans_range(disp_text, disp_spans, seg_start, seg_end, if sub_idx == 0 then 0 else hanging_indent(disp_text, code_cols), default_fg, mut v)
     _ ->
       let fil_bg = if in_visual then c(th.visual_bg) else c(th.filler_bg)
       let lead = if is_left and is_cursor then "▎" else " "

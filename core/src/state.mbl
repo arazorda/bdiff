@@ -17,6 +17,7 @@ import bdiff_core.review_store (
   reconcile_notes, reconcile_viewed,
 )
 import bdiff_core.tree (FileTree, fuzzy_filter_files)
+import bdiff_core.view_helpers (expand_tabs_slice, wrap_line_segments)
 
 --- Which pane currently receives keyboard navigation.
 pub data FocusPane = Sidebar | Diff deriving Copy, Eq, Show
@@ -36,6 +37,7 @@ pub data Action
   = ScrollBy { delta : i64 }
   | MoveCursor { delta : i64 }
   | ClickDiffRow { display_row : u64 }
+  | ResolveAtRow { display_row : u64, choice : ConflictChoice }
   | PageDown
   | PageUp
   | JumpTop
@@ -126,6 +128,13 @@ pub data Effect
   | Quit
   deriving Eq, Show
 
+--- Usable code columns after each renderer has reserved its gutters.
+pub record CodeWidths
+  pub full : u64 = 0
+  pub left : u64 = 0
+  pub right : u64 = 0
+  deriving Copy, Eq, Show
+
 --- Full UI-independent application state. `diffs[selected_file]` is the single source of truth
 --- for loaded file diffs (zero clones on file switch or theme re-highlight).
 pub record AppState
@@ -137,6 +146,7 @@ pub record AppState
   pub selected_file : u64 = 0
   pub tree_cursor : u64 = 0
   pub tree_scroll : u64 = 0
+  pub tree_rows : u64 = 0
   pub sidebar_open : bool = true
   pub sidebar_width : u16 = 30
   pub filter_unviewed : bool = false
@@ -158,6 +168,9 @@ pub record AppState
   pub total_deleted : u64 = 0
   pub viewed_total : u64 = 0
   pub scroll_y : u64 = 0
+  -- Whole continuation/note lines scrolled off the top of scroll_y.
+  pub scroll_sub : u64 = 0
+  pub code_widths : CodeWidths = CodeWidths {}
   pub scroll_x : u64 = 0
   pub cursor_row : u64 = 0
   pub visual_anchor : Option u64 = .None
@@ -369,6 +382,7 @@ pub def apply_session(mut s : AppState, move session : DiffSession) -> Effect =
   recount_totals(mut s)
   s.tree = FileTree.build_filtered(s.session.files, s.filter_unviewed)
   s.visual_anchor = .None
+  s.scroll_sub = 0
   if same_file then
     s.scroll_y = prev_scroll_y
     s.cursor_row = prev_cursor_row
@@ -385,6 +399,7 @@ pub def apply_session(mut s : AppState, move session : DiffSession) -> Effect =
     s.tree_cursor = 0
     s.tree_scroll = 0
     s.scroll_y = 0
+    s.scroll_sub = 0
     s.scroll_x = 0
     s.cursor_row = 0
     .None
@@ -530,24 +545,31 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       scroll_by(mut s, delta)
       sync_cursor_into_view(mut s)
     .MoveCursor { delta } -> move_cursor(mut s, delta)
+    .ResolveAtRow { display_row, choice } ->
+      if display_row >= total_rows(s) then return .None
+      s.cursor_row = display_row
+      return resolve_active_conflict(mut s, choice)
     .ClickDiffRow { display_row } ->
       let total = total_rows(s)
       s.cursor_row = if total == 0 then 0 else if display_row < total then display_row else total - 1
       s.focus = .Diff
     .PageDown ->
       let step = if s.viewport_rows > 1 then s.viewport_rows / 2 else 1
-      scroll_down(mut s, step)
+      scroll_by(mut s, step.to_i64())
       step_cursor_vertical(mut s, step, true)
     .PageUp ->
       let step = if s.viewport_rows > 1 then s.viewport_rows / 2 else 1
-      scroll_up(mut s, step)
+      scroll_by(mut s, -step.to_i64())
       step_cursor_vertical(mut s, step, false)
     .JumpTop ->
       s.scroll_y = 0
+      s.scroll_sub = 0
       s.cursor_row = 0
     .JumpBottom ->
       let total = total_rows(s)
-      s.scroll_y = max_scroll(s)
+      let (row, sub) = bottom_position(s)
+      s.scroll_y = row
+      s.scroll_sub = sub
       s.cursor_row = if total > 0 then total - 1 else 0
     .NextHunk -> jump_hunk(mut s, true)
     .PrevHunk -> jump_hunk(mut s, false)
@@ -597,9 +619,7 @@ pub def update(mut s : AppState, action : Action) -> Effect =
     .ToggleWrap ->
       s.wrap_lines = not s.wrap_lines
       s.scroll_x = 0
-      if not s.wrap_lines then
-        let limit = max_scroll(s)
-        if s.scroll_y > limit then s.scroll_y = limit
+      reflow(mut s)
     .ScrollX { delta } ->
       if not s.wrap_lines then s.scroll_x = clamp_step(s.scroll_x, 1_000_000, delta)
     .ScrollXReset          -> s.scroll_x = 0
@@ -700,6 +720,7 @@ pub def update(mut s : AppState, action : Action) -> Effect =
         prune_outdated(mut s.notes)
         s.review_dirty = true
         s.diff_rev += 1
+        reflow(mut s)
       s.status_msg = "Dismissed ${count} outdated notes"
     .OpenNoteEditor -> open_note_editor(mut s)
     .ExportNotesMarkdown ->
@@ -717,8 +738,7 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       s.viewport_cols = if cols > 0 then cols else 1
       let next_eff = effective_view_mode(s)
       if prev_eff != next_eff then remap_mode_positions(mut s, next_eff)
-      clamp_scroll_in_bounds(mut s)
-      sync_cursor_into_view(mut s)
+      else reflow(mut s)
       sync_tree_scroll(mut s)
     .Reload -> return request_reload(mut s)
     .Quit   -> return .Quit
@@ -748,13 +768,87 @@ pub def total_rows(s : AppState) -> u64 =
       if effective_view_mode(s) == .Split and not d.split_rows.is_empty() then d.split_rows.len()
       else d.rows.len()
 
---- Maximum normal scroll offset (`total - 1` when soft-wrapped; `total - viewport_rows` unwrapped).
+--- Source rows in display order, with shared context counted only once.
+def source_rows(s : AppState, i : u64) -> (Option u64, Option u64) =
+  case active_diff(s) of
+    .Some(d) ->
+      if effective_view_mode(s) != .Split or i >= d.split_rows.len() then return (.Some(i), .None)
+      case d.split_rows[i] of
+        .Full { row_idx } -> (.Some(row_idx), .None)
+        .Pair { left, right } -> (left, if right == left then .None else right)
+    _ -> (.Some(i), .None)
+
+pub def note_lines(s : AppState, i : u64) -> u64 =
+  if s.notes.is_empty() or s.selected_file >= s.session.files.len() then return 0
+  let path = s.session.files[s.selected_file].path
+  let (a, b) = source_rows(s, i)
+  let n : u64 = 0
+  if a is .Some(r) and has_note_at_row(s, path, r) then n += 1
+  if b is .Some(r) and has_note_at_row(s, path, r) then n += 1
+  n
+
+def side_height(d : LoadedFileDiff, idx : Option u64, cols, tab : u64) -> u64 =
+  case idx of
+    .Some(i) if i < d.rows.len() ->
+      let row = d.rows[i]
+      if row.kind is .HunkHeader | .Notice | .ConflictMarker then return 1
+      let text = row.text
+      if text.contains("\t") then wrap_line_segments(expand_tabs_slice(text, 0, text.len(), tab), cols).len()
+      else if text.len() <= cols then 1
+      else wrap_line_segments(text, cols).len()
+    _ -> 1
+
+--- Only measure the rows needed to navigate or paint this viewport.
+pub def visual_height(s : AppState, i : u64, widths : CodeWidths) -> u64 =
+  let notes = note_lines(s, i)
+  if not s.wrap_lines then return 1 + notes
+  case active_diff(s) of
+    .Some(d) ->
+      if effective_view_mode(s) == .Split and i < d.split_rows.len() then
+        case d.split_rows[i] of
+          .Full { .. } -> 1 + notes
+          .Pair { left, right } ->
+            let l = side_height(d, left, widths.left, s.tab_width)
+            let r = if left == right and widths.left == widths.right then l else side_height(d, right, widths.right, s.tab_width)
+            (if l > r then l else r) + notes
+      else side_height(d, .Some(i), widths.full, s.tab_width) + notes
+    .None -> 1
+
+def height_at(s : AppState, i : u64) -> u64 =
+  if s.code_widths.full > 0 then visual_height(s, i, s.code_widths)
+  else
+    let side = if s.viewport_cols > 1 then s.viewport_cols / 2 else 1
+    visual_height(s, i, CodeWidths { full = s.viewport_cols, left = side, right = side })
+
+--- Walk back from an exclusive end, allowing the viewport to start inside a tall row.
+def back_from(s : AppState, end_row, lines : u64) -> (u64, u64) =
+  if not s.wrap_lines and s.notes.is_empty() then return (if end_row > lines then end_row - lines else 0, 0)
+  let i = end_row
+  let remaining = lines
+  while i > 0 and remaining > 0
+    i -= 1
+    let h = height_at(s, i)
+    if h >= remaining then return (i, h - remaining)
+    remaining -= h
+  (i, 0)
+
+pub def bottom_position(s : AppState) -> (u64, u64) = back_from(s, total_rows(s), s.viewport_rows)
+
 pub def max_scroll(s : AppState) -> u64 =
-  let total = total_rows(s)
-  if s.wrap_lines then
-    if total > 0 then total - 1 else 0
-  else if total > s.viewport_rows then total - s.viewport_rows
-  else 0
+  let (row, _) = bottom_position(s)
+  row
+
+def clamp_bottom(mut s : AppState) =
+  let (row, sub) = bottom_position(s)
+  if s.scroll_y > row or (s.scroll_y == row and s.scroll_sub > sub) then
+    s.scroll_y = row
+    s.scroll_sub = sub
+
+pub def reflow(mut s : AppState) =
+  s.scroll_sub = 0
+  clamp_bottom(mut s)
+  clamp_cursor_in_bounds(mut s)
+  if total_rows(s) > 0 then reveal_cursor(mut s, 0)
 
 --- Number of hunk anchors in the active file diff.
 pub def hunk_count(s : AppState) -> u64 =
@@ -851,9 +945,9 @@ pub def active_conflict_block(s : AppState) -> Option u64 =
           best_idx = i
       .Some(best_idx)
 
---- Number of file-tree rows visible in the sidebar (reserving 1 row for the sidebar header).
+--- Native hosts supply a sidebar capacity independent of the code font.
 pub def sidebar_visible_rows(s : AppState) -> u64 =
-  if s.viewport_rows > 1 then s.viewport_rows - 1 else 1
+  if s.tree_rows > 0 then s.tree_rows else if s.viewport_rows > 1 then s.viewport_rows - 1 else 1
 
 --- Keeps `s.tree_cursor` visible within `[s.tree_scroll, s.tree_scroll + sidebar_visible_rows(s))`.
 pub def sync_tree_scroll(mut s : AppState) =
@@ -990,19 +1084,52 @@ def sidebar_open(mut s : AppState) -> Effect =
             eff
           .None -> .None
 
+--- True if moving up by this many visual lines would overshoot the first line.
+pub def past_top(s : AppState, step : u64) -> bool =
+  if step <= s.scroll_y + s.scroll_sub then return false
+  let (row, sub) = back_from(s, s.scroll_y, step - s.scroll_sub - 1)
+  row == 0 and sub == 0
+
 def scroll_by(mut s : AppState, delta : i64) =
-  let normal_max = max_scroll(s)
-  let limit = if s.scroll_y > normal_max then s.scroll_y else normal_max
-  s.scroll_y = clamp_step(s.scroll_y, limit, delta)
+  if not s.wrap_lines and s.notes.is_empty() then
+    let normal_max = max_scroll(s)
+    let limit = if s.scroll_y > normal_max then s.scroll_y else normal_max
+    s.scroll_y = clamp_step(s.scroll_y, limit, delta)
+    s.scroll_sub = 0
+    return
+  if delta < 0 then
+    let step = (-(delta + 1)).to_u64() + 1
+    if step <= s.scroll_sub then s.scroll_sub -= step
+    else
+      let (row, sub) = back_from(s, s.scroll_y, step - s.scroll_sub)
+      s.scroll_y = row
+      s.scroll_sub = sub
+  else
+    let (limit, last_sub) = bottom_position(s)
+    -- A deliberate jump can put a hunk or match nearer the top than normal scrolling.
+    if s.scroll_y > limit or (s.scroll_y == limit and s.scroll_sub >= last_sub) then return
+    let remaining = delta.to_u64() + s.scroll_sub
+    while s.scroll_y < limit
+      let h = height_at(s, s.scroll_y)
+      if remaining < h then break
+      remaining -= h
+      s.scroll_y += 1
+    s.scroll_sub = if s.scroll_y == limit and remaining > last_sub then last_sub else remaining
 
-def scroll_down(mut s : AppState, step : u64) =
-  let normal_max = max_scroll(s)
-  let limit = if s.scroll_y > normal_max then s.scroll_y else normal_max
-  let rem = limit - s.scroll_y
-  s.scroll_y = if step >= rem then limit else s.scroll_y + step
-
-def scroll_up(mut s : AppState, step : u64) =
-  s.scroll_y = if step >= s.scroll_y then 0 else s.scroll_y - step
+def visible_last(s : AppState) -> u64 =
+  let total = total_rows(s)
+  if total == 0 then return 0
+  if not s.wrap_lines and s.notes.is_empty() then
+    let end = s.scroll_y + s.viewport_rows
+    return if end < total then end - 1 else total - 1
+  let i = s.scroll_y
+  let budget = s.viewport_rows + s.scroll_sub
+  while i + 1 < total
+    let h = height_at(s, i)
+    if h >= budget then break
+    budget -= h
+    i += 1
+  i
 
 def clamp_scroll_in_bounds(mut s : AppState) =
   let total = total_rows(s)
@@ -1020,8 +1147,7 @@ def sync_cursor_into_view(mut s : AppState) =
     s.cursor_row = 0
     return
   if s.cursor_row >= total then s.cursor_row = total - 1
-  let vis_end = if s.scroll_y + s.viewport_rows > 0 then s.scroll_y + s.viewport_rows - 1 else 0
-  let hi = if vis_end < total then vis_end else total - 1
+  let hi = visible_last(s)
   if s.cursor_row < s.scroll_y then s.cursor_row = s.scroll_y
   else if s.cursor_row > hi then s.cursor_row = hi
 
@@ -1041,13 +1167,20 @@ def move_cursor(mut s : AppState, delta : i64) =
     return
   s.cursor_row = clamp_step(s.cursor_row, total - 1, delta)
   let scrolloff : u64 = if s.viewport_rows > 6 then 3 else 0
-  if s.cursor_row < s.scroll_y + scrolloff then
-    s.scroll_y = if s.cursor_row > scrolloff then s.cursor_row - scrolloff else 0
-  else if s.cursor_row + scrolloff + 1 > s.scroll_y + s.viewport_rows then
-    let want = s.cursor_row + scrolloff + 1 - s.viewport_rows
-    let limit = max_scroll(s)
-    s.scroll_y = if want > limit then limit else want
-  if s.scroll_y > s.cursor_row then s.scroll_y = s.cursor_row
+  reveal_cursor(mut s, scrolloff)
+
+def reveal_cursor(mut s : AppState, margin : u64) =
+  let h = height_at(s, s.cursor_row)
+  let pad = if h + margin * 2 <= s.viewport_rows then margin else 0
+  let (top, top_sub) = back_from(s, s.cursor_row, pad)
+  let (bottom, bottom_sub) = back_from(s, s.cursor_row + 1, s.viewport_rows - pad)
+  if s.scroll_y > top or (s.scroll_y == top and s.scroll_sub > top_sub) or h >= s.viewport_rows then
+    s.scroll_y = top
+    s.scroll_sub = top_sub
+  else if s.scroll_y < bottom or (s.scroll_y == bottom and s.scroll_sub < bottom_sub) then
+    s.scroll_y = bottom
+    s.scroll_sub = bottom_sub
+  clamp_bottom(mut s)
 
 def display_row_to_unified(d : LoadedFileDiff, mode : ViewMode, disp_row : u64) -> Option u64 =
   if mode == .Unified or d.split_rows.is_empty() then
@@ -1084,10 +1217,10 @@ def remap_mode_positions(mut s : AppState, next_eff : ViewMode) =
       .None    -> (0, 0)
       .Some(d) -> (map_display_row(d, next_eff, s.scroll_y), map_display_row(d, next_eff, s.cursor_row))
   s.visual_anchor = .None
-  let limit = max_scroll(s)
-  s.scroll_y = if mapped_scroll > limit then limit else mapped_scroll
+  s.scroll_y = mapped_scroll
   let total = total_rows(s)
   s.cursor_row = if total == 0 then 0 else if mapped_cursor < total then mapped_cursor else total - 1
+  reflow(mut s)
 
 def set_view_mode(mut s : AppState, next : ViewMode) =
   if s.view_mode == next then return
@@ -1119,6 +1252,7 @@ def jump_hunk(mut s : AppState, forward : bool) =
           hit
   if target is .Some(pos) then
     s.scroll_y = pos
+    s.scroll_sub = 0
     s.cursor_row = pos
 
 def find_gap_display_row(s : AppState, gap_idx : u64) -> Option u64 =
@@ -1206,6 +1340,7 @@ def select_file_at(mut s : AppState, idx : u64) -> Effect =
   s.diff_rev += 1
   s.visual_anchor = .None
   s.scroll_y = saved_y
+  s.scroll_sub = 0
   s.cursor_row = saved_c
   s.scroll_x = 0
   s.status_msg = ""
@@ -1335,6 +1470,30 @@ def overlay_confirm(mut s : AppState) -> Effect =
       else .None
   if eff is .None then flush_pending_reload(mut s) else eff
 
+-- A match near the end of a very long source line may be several screens down.
+def match_sub(s : AppState, m : SearchMatch) -> u64 =
+  if not s.wrap_lines or s.code_widths.full == 0 then return 0
+  case active_diff(s) of
+    .None -> 0
+    .Some(d) ->
+      if m.row_idx >= d.rows.len() then return 0
+      let cols = s.code_widths.full
+      if effective_view_mode(s) == .Split and m.split_row_idx < d.split_rows.len() then
+        case d.split_rows[m.split_row_idx] of
+          .Pair { left, .. } -> cols = if left == .Some(m.row_idx) then s.code_widths.left else s.code_widths.right
+          .Full { .. } -> ()
+      let raw = d.rows[m.row_idx].text
+      let text = expand_tabs_slice(raw, 0, raw.len(), s.tab_width)
+      let start = expand_tabs_slice(raw, 0, m.start, s.tab_width).len()
+      let segs = wrap_line_segments(text, cols)
+      if segs.len() <= s.viewport_rows then return 0
+      for k in 0u64..segs.len()
+        let (_, end) = segs[k]
+        if start < end then
+          let last = segs.len() - s.viewport_rows
+          return if k < last then k else last
+      0
+
 def refresh_search(mut s : AppState, jump_to_first : bool) =
   if s.search_query.is_empty() then
     s.search_matches = []
@@ -1352,6 +1511,7 @@ def refresh_search(mut s : AppState, jump_to_first : bool) =
     if jump_to_first then
       let pos = match_display_row(s.search_matches[0], mode)
       s.scroll_y = pos
+      s.scroll_sub = match_sub(s, s.search_matches[0])
       s.cursor_row = pos
       clamp_scroll_in_bounds(mut s)
       clamp_cursor_in_bounds(mut s)
@@ -1371,6 +1531,7 @@ def jump_match(mut s : AppState, forward : bool) =
   s.active_match = .Some(next_idx)
   let pos = match_display_row(s.search_matches[next_idx], effective_view_mode(s))
   s.scroll_y = pos
+  s.scroll_sub = match_sub(s, s.search_matches[next_idx])
   s.cursor_row = pos
   clamp_scroll_in_bounds(mut s)
   clamp_cursor_in_bounds(mut s)
@@ -1541,6 +1702,7 @@ def save_note(mut s : AppState, old_line, new_line, end_line : Option u64, raw_b
       s.notes = kept
       s.diff_rev += 1
       s.review_dirty = true
+      reflow(mut s)
       s.status_msg = "Removed note"
     return
   let anchor_text = case active_diff(s) of
@@ -1560,6 +1722,7 @@ def save_note(mut s : AppState, old_line, new_line, end_line : Option u64, raw_b
     .None ->
       s.notes.push(ReviewNote { file_path = path, old_line, new_line, end_line, body, anchor_text })
   s.diff_rev += 1
+  reveal_cursor(mut s, 0)
   s.status_msg = "Saved note"
 
 def hunk_index_at(s : AppState, disp_row : u64) -> Option u64 =
@@ -1567,7 +1730,7 @@ def hunk_index_at(s : AppState, disp_row : u64) -> Option u64 =
   case active_diff(s) of
     .None -> .None
     .Some(d) ->
-      if d.hunks.is_empty() then return .None
+      if d.hunks.is_empty() or hunk_row_idx(d.hunks[0], mode) > disp_row then return .None
       let best : u64 = 0
       for i in 0u64..d.hunks.len()
         if hunk_row_idx(d.hunks[i], mode) <= disp_row then best = i

@@ -8,9 +8,11 @@ import bdiff_core.source (load_untracked_files)
 import bdiff_core.state (
   AppState,
   Effect,
+  bottom_position,
   has_active_diff,
-  max_scroll,
   merge_untracked_files,
+  past_top,
+  reflow,
   request_reload,
   update,
 )
@@ -20,8 +22,10 @@ import bdiff_gui.draw (
   STICKY_H,
   TOOLBAR_H,
   ViewPrefs,
+  code_widths,
   draw as draw_app,
   pane_widths,
+  sidebar_rows,
 )
 
 import bdiff_gui.keys (UiMsg)
@@ -78,9 +82,9 @@ pub record GuiState
 pub def compute_viewport(win_w, win_h : f32, prefs : ViewPrefs, sidebar_open : bool, sidebar_width : u16) -> (u64, u64) =
   let (_, _, diff_pane_w) = pane_widths(win_w, sidebar_open, sidebar_width)
   let chrome_h = TOOLBAR_H + STATUS_H + STICKY_H + 2.0
-  let rows_h = if win_h > chrome_h then win_h - chrome_h else prefs.row_height() * 4.0
+  let rows_h = if win_h > chrome_h then win_h - chrome_h else prefs.row_height()
   let rows_raw = (rows_h / prefs.row_height()).to_u64()
-  let rows : u64 = if rows_raw < 4 then 4 else rows_raw
+  let rows : u64 = if rows_raw < 1 then 1 else rows_raw
   let char_w = prefs.font_size * 0.62
   let cols_raw = if char_w > 0.0 then (diff_pane_w / char_w).to_u64() else 80
   let cols : u64 = if cols_raw < 20 then 20 else cols_raw
@@ -89,8 +93,20 @@ pub def compute_viewport(win_w, win_h : f32, prefs : ViewPrefs, sidebar_open : b
 --- Syncs `AppState.viewport_rows` and `viewport_cols` from `GuiState`'s current window geometry and zoom.
 pub def sync_viewport(mut st : GuiState) =
   let (rows, cols) = compute_viewport(st.win_w, st.win_h, st.prefs, st.app.sidebar_open, st.app.sidebar_width)
+  let (_, _, width) = pane_widths(st.win_w, st.app.sidebar_open, st.app.sidebar_width)
+  let widths = code_widths(width, st.prefs.font_size, st.app.show_line_numbers)
+  let changed = st.app.code_widths != widths
+  st.app.code_widths = widths
+  let capacity = sidebar_rows(st.win_h - TOOLBAR_H - STATUS_H - 2.0)
+  if capacity != st.app.tree_rows then
+    st.app.tree_rows = capacity
+    bdiff_core.state.sync_tree_scroll(mut st.app)
   if st.app.viewport_rows != rows or st.app.viewport_cols != cols then
+    st.prefs.sub_scroll_y = 0.0
     let _ = update(mut st.app, .SetViewport { rows, cols })
+  else if changed then
+    st.prefs.sub_scroll_y = 0.0
+    reflow(mut st.app)
 
 --- Checks whether `--watch` observed an on-disk metadata change and delegates deferral to `request_reload`.
 pub def check_watch_tick(mut st : GuiState) -> Effect
@@ -146,12 +162,13 @@ pub def apply_wheel_diff(mut st : GuiState, dx, dy : f32, precise : bool) =
     while acc < 0.0
       delta_rows -= 1
       acc += row_h
+    let overshoot = delta_rows < 0 and past_top(st.app, (-delta_rows).to_u64())
     if delta_rows != 0 then
       let _ = update(mut st.app, .ScrollBy { delta = delta_rows })
-    let limit = max_scroll(st.app)
-    if st.app.scroll_y == 0 and step_y < 0.0 then
+    let (limit, sub) = bottom_position(st.app)
+    if overshoot then
       st.prefs.sub_scroll_y = 0.0
-    else if st.app.scroll_y >= limit and step_y > 0.0 then
+    else if st.app.scroll_y > limit or (st.app.scroll_y == limit and st.app.scroll_sub >= sub) then
       st.prefs.sub_scroll_y = 0.0
     else
       st.prefs.sub_scroll_y = if acc < 0.0 then 0.0 else if acc >= row_h then 0.0 else acc
@@ -172,7 +189,8 @@ pub def apply_wheel_diff(mut st : GuiState, dx, dy : f32, precise : bool) =
 --- Applies trackpad/mouse-wheel scrolling cleanly to the virtualized sidebar file tree.
 pub def apply_wheel_sidebar(mut st : GuiState, dy : f32, precise : bool) =
   let vis_n = st.app.tree.visible_len()
-  if vis_n <= 1 or dy == 0.0 then return
+  let rows = sidebar_rows(st.win_h - TOOLBAR_H - STATUS_H - 2.0)
+  if vis_n <= rows or dy == 0.0 then return
   let step_y = if precise then dy else dy * 26.0
   let acc = st.sidebar_wheel_y + step_y
   let delta : i64 = 0
@@ -185,10 +203,12 @@ pub def apply_wheel_sidebar(mut st : GuiState, dy : f32, precise : bool) =
   st.sidebar_wheel_y = acc
   if delta > 0 then
     let next = st.app.tree_scroll + delta.to_u64()
-    st.app.tree_scroll = if next < vis_n then next else vis_n - 1
+    st.app.tree_scroll = if next < vis_n - rows then next else vis_n - rows
   else if delta < 0 then
     let back = (-delta).to_u64()
     st.app.tree_scroll = if st.app.tree_scroll > back then st.app.tree_scroll - back else 0
+  if (st.app.tree_scroll == vis_n - rows and acc > 0.0) or (st.app.tree_scroll == 0 and acc < 0.0) then
+    st.sidebar_wheel_y = 0.0
 
 --- Adjusts monospace font zoom clamped to `FONT_MIN..FONT_MAX` (or resets to the configured base size) and updates viewport.
 pub def apply_zoom(mut st : GuiState, delta : f32, reset : bool) =
@@ -239,13 +259,14 @@ pub def handle_msg(mut st : GuiState, move msg : UiMsg, mut cmds : Cmds UiMsg)
       -- Run the picked action first, then release the deferred reload.
       st.app.overlay = .None
       let eff = update(mut st.app, action)
-      if action is .ToggleSidebar | .ResizeSidebar { .. } then sync_viewport(mut st)
+      if action is .ToggleSidebar | .ResizeSidebar { .. } | .ToggleLineNumbers then sync_viewport(mut st)
       run_effect(mut st, move eff, mut cmds)
     .Act { action } ->
       st.chord = 0
+      st.wheel_x = 0.0
       st.prefs.sub_scroll_y = 0.0
       let eff = update(mut st.app, action)
-      if action is .ToggleSidebar | .ResizeSidebar { .. } then sync_viewport(mut st)
+      if action is .ToggleSidebar | .ResizeSidebar { .. } | .ToggleLineNumbers then sync_viewport(mut st)
       run_effect(mut st, move eff, mut cmds)
   if bdiff_core.state.flush_pending_reload(mut st.app) is .Reload then
     run_effect(mut st, .Reload, mut cmds)

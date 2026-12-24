@@ -139,7 +139,7 @@ pub fn col_skip_byte(text: str, skip_cols: u64) -> (u64, u64) {
     let col: u64 = 0
     while pos < n && col < skip_cols {
         let b = text.byte(pos)
-        if b >= 0x20 && b < 0x7f {
+        if b >= 0x20 && b < 0x7f && (pos + 1 == n || text.byte(pos + 1) < 0x80) {
             pos += 1
             col += 1
         } else {
@@ -152,60 +152,47 @@ pub fn col_skip_byte(text: str, skip_cols: u64) -> (u64, u64) {
     (pos, if col > skip_cols { col - skip_cols } else { 0 })
 }
 
-/// Splits `text` into soft-wrapped `[start, end)` byte segments fitting within `max_cols` columns.
+/// Continuation padding is synthetic. Byte ranges always refer to the expanded source.
+pub fn hanging_indent(text: str, cols: u64) -> u64 {
+    let n: u64 = 0
+    while n < cols / 3 && n < text.len() && text.byte(n) == ' ' {
+        n += 1
+    }
+    n
+}
+
+/// Partition expanded text without losing spaces (including highlighted spaces).
+/// Prefer breaks after words, but never break just because indentation ended.
 pub fn wrap_line_segments(text: str, max_cols: u64) -> Vec<(u64, u64)> {
     let n = text.len()
     let cols = if max_cols > 0 { max_cols } else { 1 }
-    if n == 0 { return [(0, 0)] }
-    if n <= cols {
-        let all_ascii = {
-            for i in 0u64..n {
-                let b = text.byte(i)
-                if b < 0x20 || b >= 0x7f { break false }
-            } else { true }
-        }
-        if all_ascii { return [(0, n)] }
-    }
+    if n <= cols { return [(0, n)] }
+    let indent = hanging_indent(text, cols)
     let segs: Vec<(u64, u64)> = []
     let pos: u64 = 0
     while pos < n {
         let cur = pos
-        let col: u64 = 0
-        let last_break_end: u64 = pos
-        let last_break_next: u64 = pos
-        let overflowed = false
+        let col: u64 = if pos == 0 { 0 } else { indent }
+        let word = false
+        let last_break = pos
         while cur < n {
             let b = text.byte(cur)
             let (next, w): (u64, u64) = {
-                if b >= 0x20 && b < 0x7f { (cur + 1, 1) } else {
+                if b >= 0x20 && b < 0x7f && (cur + 1 == n || text.byte(cur + 1) < 0x80) { (cur + 1, 1) } else {
                     let cl = std.text.cluster_bounded(text, cur, n);
                     (if cl.end > cur { cl.end } else { cur + 1 }, cl.width)
                 }
             }
             if col + w > cols && cur > pos {
-                if b == ' ' {
-                    last_break_end = cur
-                    last_break_next = cur + 1
-                }
-                overflowed = true
+                if b != ' ' && last_break > pos { cur = last_break }
                 break
             }
             col += w
             cur = next
-            if b == ' ' {
-                last_break_end = cur - 1
-                last_break_next = cur
-            }
+            if b != ' ' { word = true } else if word { last_break = cur }
         }
-        if overflowed && last_break_next > pos {
-            segs.push((pos, last_break_end))
-            pos = last_break_next
-        } else {
-            segs.push((pos, cur))
-            if cur <= pos { break }
-            pos = cur
-        }
+        segs.push((pos, cur))
+        pos = cur
     }
-    if segs.is_empty() { segs.push((0, 0)) }
     segs
 }

@@ -208,7 +208,7 @@ function FileView({ file, options }: { file: FileDiff; options: ViewerOptions })
     }
     if (oldLine === null && newLine === null)
       return (
-        <div className="bdiff-notice">
+        <div className="bdiff-notice" role="status">
           <Code row={row} theme={theme} />
         </div>
       );
@@ -235,6 +235,7 @@ function FileView({ file, options }: { file: FileDiff; options: ViewerOptions })
         side={side}
         theme={theme}
         showLineNumbers={showLineNumbers}
+        wrapTabWidth={wrapLines ? tabWidth : undefined}
         selected={!!selected}
         id={id}
         active={tabbable}
@@ -276,6 +277,11 @@ function FileView({ file, options }: { file: FileDiff; options: ViewerOptions })
         ...style,
       }}
     >
+      {rows.length === 0 && (
+        <div className="bdiff-notice" role="status">
+          Empty diff.
+        </div>
+      )}
       <div className="bdiff-grid">
         {split
           ? splitRows.map((pair, i) => (
@@ -301,6 +307,16 @@ function moveFocus(event: KeyboardEvent<HTMLDivElement>) {
   if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
   event.preventDefault();
   const cell = currentTarget.parentElement!;
+  const side = cell.dataset.side;
+  const vertical = key === "ArrowUp" || key === "ArrowDown";
+  if (side && (key === "ArrowLeft" || key === "ArrowRight")) {
+    const partner =
+      key === "ArrowLeft"
+        ? side === "new" && cell.previousElementSibling
+        : side === "old" && cell.nextElementSibling;
+    if (partner) partner.querySelector<HTMLElement>(":scope > .bdiff-line")?.focus();
+    return;
+  }
   const backward = key === "ArrowUp" || key === "ArrowLeft" || key === "End";
   const step = (el: Element) => (backward ? el.previousElementSibling : el.nextElementSibling);
   let next =
@@ -310,7 +326,10 @@ function moveFocus(event: KeyboardEvent<HTMLDivElement>) {
         ? cell.parentElement!.lastElementChild
         : step(cell);
   while (next) {
-    const line = next.querySelector<HTMLElement>(".bdiff-line");
+    const line =
+      vertical && side && next.getAttribute("data-side") !== side
+        ? null
+        : next.querySelector<HTMLElement>(":scope > .bdiff-line");
     if (line) {
       line.focus();
       break;
@@ -324,6 +343,7 @@ interface LineCellProps {
   side?: Side;
   theme: BdiffTheme;
   showLineNumbers: boolean;
+  wrapTabWidth?: number;
   selected: boolean;
   id: string;
   active: boolean;
@@ -340,6 +360,7 @@ const LineCell = memo(function LineCell({
   side,
   theme,
   showLineNumbers,
+  wrapTabWidth,
   selected,
   id,
   active,
@@ -396,7 +417,7 @@ const LineCell = memo(function LineCell({
         <span className="bdiff-sign" aria-hidden="true">
           {kind === "added" ? "+" : kind === "deleted" ? "−" : " "}
         </span>
-        <Code row={row} theme={theme} />
+        <Code row={row} theme={theme} wrapTabWidth={wrapTabWidth} />
       </div>
       {annotations &&
         [...(oldNotes ?? []), ...(newNotes ?? [])].map((note) => (

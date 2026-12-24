@@ -19,6 +19,8 @@ import bdiff_core.review (PrReviewEvent, comment_count, review_counts, review_su
 import bdiff_core.review_store (outdated_count)
 import bdiff_core.state (
   AppState,
+  CodeWidths,
+  visual_height,
   active_diff,
   active_hunk_header,
   current_hunk_index,
@@ -35,6 +37,7 @@ import bdiff_core.state (
 
 import bdiff_core.view_helpers (
   col_skip_byte,
+  hanging_indent,
   expand_tabs_slice,
   expand_tabs_with_spans,
   overlay_search_spans,
@@ -66,7 +69,7 @@ import ui (
 )
 
 import ui.motion (SETTLE)
-import ui.tokens (fit)
+import ui.tokens (Cut, fit)
 
 pub const FONT_MIN : f32 = bdiff_core.prefs.FONT_MIN
 pub const FONT_MAX : f32 = bdiff_core.prefs.FONT_MAX
@@ -118,7 +121,7 @@ pub def draw(s : AppState, prefs : ViewPrefs, chord : u8, mut v : View UiMsg) =
   let root_st = v.style(Style { bg = .Some(bg) })
   let div_st = v.style(Style { bg = .Some(border) })
   let (show_sidebar, sb_w, diff_pane_w) = pane_widths(vp.w, s.sidebar_open, s.sidebar_width)
-  let body_h = if vp.h > TOOLBAR_H + STATUS_H + 2.0 then vp.h - TOOLBAR_H - STATUS_H - 2.0 else 200.0
+  let body_h = if vp.h > TOOLBAR_H + STATUS_H + 2.0 then vp.h - TOOLBAR_H - STATUS_H - 2.0 else 0.0
   v.stack("root", Box { w = .Fill, h = .Fill, style = root_st }) \(mut v) ->
     v.col("chrome", Box { w = .Fill, h = .Fill }) \(mut v) ->
       draw_toolbar(s, vp.w, mut v)
@@ -185,8 +188,20 @@ def draw_view_segment(s : AppState, mut v : View UiMsg) =
       v.on_click(.Act { action = .SetViewMode { mode = .Unified } })
       v.text("lbl", "Unified", if not is_split then act_st else idle_st)
     v.row("btn_split", Box { w = .Hug, h = .Hug, align = .Center, style = if is_split then act_st else idle_st }) \(mut v) ->
-      v.on_click(.Act { action = .ToggleViewMode })
+      v.on_click(.Act { action = .SetViewMode { mode = .Split } })
       v.text("lbl", "Split", if is_split then act_st else idle_st)
+
+-- File paths use proportional faces, so a fixed character budget can clip stats.
+def fit_label(label : str, width : f32, font : Font, cut : Cut, mut v : View UiMsg) -> str =
+  if width <= 0.0 then return ""
+  if v.measure_text(label, font) <= width then return label.clone()
+  let lo : u64 = 0
+  let hi = label.len()
+  while lo < hi
+    let mid = (lo + hi + 1) / 2
+    if v.measure_text(fit(label, mid, cut), font) <= width then lo = mid
+    else hi = mid - 1
+  fit(label, lo, cut)
 
 def draw_toolbar(s : AppState, vp_w : f32, mut v : View UiMsg) =
   let th = s.theme
@@ -221,32 +236,38 @@ def draw_toolbar(s : AppState, vp_w : f32, mut v : View UiMsg) =
   let hunk_st = v.style(Style { color = .Some(c(th.hunk_fg)), font = Font.sized(11.5, FACE_MONO) })
   let viewed_st = v.style(Style { color = .Some(c(th.viewed_fg)), font = Font.sized(11.5, FACE_SEMIBOLD) })
   v.row("toolbar", Box { w = .Fill, h = .fixed(TOOLBAR_H), gap = 8.0, align = .Center, style = bar_st }) \(mut v) ->
-    v.text("brand", "bdiff", brand_pill)
-    v.text("ver", "v${VERSION}", ver_st)
+    if vp_w >= 380.0 then v.text("brand", "bdiff", brand_pill)
+    if vp_w >= 660.0 then v.text("ver", "v${VERSION}", ver_st)
     case selected_summary(s) of
       .Some(sm) ->
-        let path_max : u64 = if vp_w > 1050.0 then 44 else if vp_w > 780.0 then 28 else 18
-        v.text("path", fit(sm.path, path_max, .Left), path_st)
-        v.text("add", "+${sm.added}", add_pill)
-        v.text("del", "-${sm.deleted}", del_pill)
+        if vp_w >= 800.0 then
+          let available = vp_w - (if vp_w >= 1060.0 then 985.0 else 735.0)
+          v.text("path", fit_label(sm.path, available, Font.sized(13.0, FACE_SEMIBOLD), .Left, mut v), path_st)
+        if vp_w >= 660.0 then
+          v.text("add", "+${sm.added}", add_pill)
+          v.text("del", "-${sm.deleted}", del_pill)
         let h_tot = hunk_count(s)
         if h_tot > 0 and vp_w >= 860.0 then
           v.text("hunk", "hunk ${(current_hunk_index(s) ?? 0) + 1}/${h_tot}", hunk_st)
         let vc = viewed_count(s)
-        if vc > 0 and vp_w >= 960.0 then
+        if vc > 0 and vp_w >= 1160.0 then
           v.text("viewed", "✓ ${vc}/${s.session.files.len()}", viewed_st)
       .None ->
-        v.text("empty", "0 files", ver_st)
+        if vp_w >= 660.0 then v.text("empty", "0 files", ver_st)
     v.space()
     draw_view_segment(s, mut v)
     draw_pill_btn(mut v, "btn_wrap", "Wrap", s.wrap_lines, th, .Act { action = .ToggleWrap })
-    draw_pill_btn(mut v, "btn_unv", "Unviewed", s.filter_unviewed, th, .Act { action = .ToggleUnviewedFilter })
-    draw_pill_btn(mut v, "btn_theme", if th.name.is_empty() then "Theme" else th.name, false, th, .Act { action = .CycleTheme })
-    if vp_w >= 920.0 then
+    if vp_w >= 600.0 then draw_pill_btn(mut v, "btn_unv", "Unviewed", s.filter_unviewed, th, .Act { action = .ToggleUnviewedFilter })
+    if vp_w >= 490.0 then draw_pill_btn(mut v, "btn_theme", if th.name.is_empty() then "Theme" else fit(th.name, 16, .Right), false, th, .Act { action = .CycleTheme })
+    if vp_w >= 1060.0 then
       draw_pill_btn(mut v, "btn_jump", "Files ⌘P", false, th, .Act { action = .OpenFilePicker })
       draw_pill_btn(mut v, "btn_search", "Find /", not s.search_query.is_empty(), th, .Act { action = .OpenSearch })
       draw_pill_btn(mut v, "btn_help", "?", s.overlay == .Help, th, .Act { action = .OpenHelp })
       draw_pill_btn(mut v, "btn_reload", "↻", false, th, .Act { action = .Reload })
+
+pub def sidebar_rows(body_h : f32) -> u64 =
+  if body_h < STICKY_H + SIDEBAR_ROW_H then 1
+  else ((body_h - STICKY_H) / SIDEBAR_ROW_H).to_u64()
 
 def draw_sidebar(s : AppState, sb_w, body_h : f32, mut v : View UiMsg) =
   let th = s.theme
@@ -265,8 +286,7 @@ def draw_sidebar(s : AppState, sb_w, body_h : f32, mut v : View UiMsg) =
   let note_st = v.style(Style { color = .Some(c(th.note_border)), font = Font.sized(11.0, FACE_SEMIBOLD) })
   let file_n = s.session.files.len()
   let vis_n = s.tree.visible_len()
-  let rows_avail = if body_h > STICKY_H then ((body_h - STICKY_H) / SIDEBAR_ROW_H).to_u64() + 1 else 16
-  let list_rows : u64 = if rows_avail < 8 then 8 else if rows_avail > 80 then 80 else rows_avail
+  let list_rows = sidebar_rows(body_h)
   let win_start : u64 = if vis_n <= list_rows then 0 else
     let max_start = vis_n - list_rows
     if s.tree_scroll > max_start then max_start else s.tree_scroll
@@ -276,7 +296,7 @@ def draw_sidebar(s : AppState, sb_w, body_h : f32, mut v : View UiMsg) =
   else if win_end < vis_n then " ↓"
   else ""
   let filter_ind = if s.filter_unviewed then " [unviewed]" else ""
-  let sb_chars : u64 = if sb_w > 120.0 then ((sb_w - 86.0) / 7.2).to_u64() else 12
+  let stat_font = Font.sized(11.0, FACE_TABULAR_MONO)
   v.col("sidebar", Box { w = .fixed(sb_w), h = .Fill, style = sb_st }) \(mut v) ->
     v.row("sb_hdr", Box { w = .Fill, h = .fixed(STICKY_H), gap = 6.0, align = .Center, style = hdr_st }) \(mut v) ->
       v.text("lbl", "FILES (${file_n})${filter_ind}${scroll_ind}", hdr_lbl)
@@ -311,12 +331,18 @@ def draw_sidebar(s : AppState, sb_w, body_h : f32, mut v : View UiMsg) =
         })
         let n_add = s.tree.added[node_idx]
         let n_del = s.tree.deleted[node_idx]
-        let max_ch = if sb_chars > depth * 2 then sb_chars - depth * 2 else 8
+        let room = sb_w - indent - 36.0
+        let badges = if file_notes > 0 then v.measure_text("·${file_notes}", Font.sized(11.0, FACE_SEMIBOLD)) + 6.0 else 0.0
+        if n_add > 0 then badges += v.measure_text("+${n_add}", stat_font) + 6.0
+        if n_del > 0 then badges += v.measure_text("-${n_del}", stat_font) + 6.0
+        let show_stats = room >= badges + 32.0
+        let font = Font.sized(12.0, if is_dir or is_selected then FACE_SEMIBOLD else FACE_REGULAR)
+        let name = fit_label(s.tree.label[node_idx], if show_stats then room - badges else room, font, if is_dir then .Right else .Left, mut v)
         v.row_ix(vrow, Box { w = .Fill, h = .fixed(SIDEBAR_ROW_H), gap = 6.0, align = .Center, style = row_st }) \(mut v) ->
           if is_dir then
             v.on_click(.Act { action = .ToggleTreeNode { node_idx } })
             v.text("chv", if s.tree.collapsed[node_idx] then "▸" else "▾", dir_st)
-            v.text("name", fit(s.tree.label[node_idx], max_ch, .Right), dir_st)
+            v.text("name", name, dir_st)
           else
             case s.tree.file_idx[node_idx] of
               .Some(fidx) -> v.on_click(.Act { action = .SelectFile { idx = fidx } })
@@ -327,18 +353,18 @@ def draw_sidebar(s : AppState, sb_w, body_h : f32, mut v : View UiMsg) =
               font = Font.sized(11.0, FACE_MONO),
             })
             v.text("bdg", if is_viewed then "✓" else st.badge(), badge_st)
-            v.text("name", fit(s.tree.label[node_idx], max_ch, .Left), if is_selected then sel_lbl else if is_viewed then viewed_st else idle_lbl)
+            v.text("name", name, if is_selected then sel_lbl else if is_viewed then viewed_st else idle_lbl)
           v.space()
-          if file_notes > 0 then v.text("nt", "·${file_notes}", note_st)
-          if n_add > 0 then v.text("a", "+${n_add}", add_st)
-          if n_del > 0 then v.text("d", "-${n_del}", del_st)
+          if show_stats and file_notes > 0 then v.text("nt", "·${file_notes}", note_st)
+          if show_stats and n_add > 0 then v.text("a", "+${n_add}", add_st)
+          if show_stats and n_del > 0 then v.text("d", "-${n_del}", del_st)
         vrow += 1
   v.on_input \(move e) ->
     case e.kind of
       .Wheel { dy, precise, .. } -> Reply.Send(.WheelSidebar { dy, precise })
       _ -> Reply.Pass
 
-def draw_sticky_bar(s : AppState, lang_name : str, narrow_fallback : bool, mut v : View UiMsg) =
+def draw_sticky_bar(s : AppState, lang_name : str, narrow_fallback : bool, width : f32, mut v : View UiMsg) =
   let th = s.theme
   let bar_st = v.style(Style { bg = .Some(c(th.sticky_bg)), pad = Insets.xy(12.0, 0.0) })
   let path_st = v.style(Style { color = .Some(c(th.fg)), font = Font.sized(12.0, FACE_SEMIBOLD) })
@@ -346,19 +372,22 @@ def draw_sticky_bar(s : AppState, lang_name : str, narrow_fallback : bool, mut v
   let muted_st = v.style(Style { color = .Some(c(th.fg_muted)), font = Font.sized(11.0, FACE_MONO) })
   let accent_st = v.style(Style { color = .Some(c(th.accent)), font = Font.sized(11.0, FACE_SEMIBOLD) })
   let warn_st = v.style(Style { color = .Some(c(th.status_modified)), font = Font.sized(11.0, FACE_SEMIBOLD) })
-  let match_st = v.style(Style { color = .Some(c(th.search_active_bg)), font = Font.sized(11.0, FACE_SEMIBOLD) })
+  let match_st = v.style(Style { color = .Some(c(if th.is_light then th.status_modified else th.search_active_bg)), font = Font.sized(11.0, FACE_SEMIBOLD) })
   let watch_st = v.style(Style { color = .Some(c(th.status_added)), font = Font.sized(11.0, FACE_SEMIBOLD) })
   v.row("sticky", Box { w = .Fill, h = .fixed(STICKY_H), gap = 8.0, align = .Center, style = bar_st }) \(mut v) ->
+    let hdr = if sticky_hunk_needed(s) then active_hunk_header(s) ?? "" else ""
+    let reserve : f32 = if width >= 600.0 then 260.0 else 152.0
+    let hdr_w = if width > reserve + 110.0 then (width - reserve) * 0.55 else 0.0
+    let header = fit_label(hdr, hdr_w, Font.sized(11.5, FACE_MONO), .Right, mut v)
+    let path_w = width - reserve - v.measure_text(header, Font.sized(11.5, FACE_MONO))
     case selected_summary(s) of
       .Some(sm) ->
-        case sm.old_path of
-          .Some(op) -> v.text("p", "${op} → ${sm.path}", path_st)
-          .None     -> v.text("p", sm.path, path_st)
+        let path = case sm.old_path of
+          .Some(op) -> "${op} → ${sm.path}"
+          .None     -> sm.path.clone()
+        v.text("p", fit_label(path, path_w, Font.sized(12.0, FACE_SEMIBOLD), .Left, mut v), path_st)
       .None -> v.text("p", "No file selected", muted_st)
-    if sticky_hunk_needed(s) then
-      case active_hunk_header(s) of
-        .Some(hdr) -> v.text("hdr", fit(hdr, 64, .Right), hunk_st)
-        .None      -> ()
+    if not header.is_empty() then v.text("hdr", header, hunk_st)
     v.space()
     case visual_range(s) of
       .Some((lo, hi)) -> v.text("b_vis", "[VISUAL ${hi - lo + 1} lines]", accent_st)
@@ -366,7 +395,7 @@ def draw_sticky_bar(s : AppState, lang_name : str, narrow_fallback : bool, mut v
     if s.watching then v.text("b_watch", "[watch]", watch_st)
     if s.diff_opts.space == .IgnoreAll then v.text("b_ws", "[ignore-ws]", warn_st)
     if s.diff_opts.algo == .Minimal then v.text("b_min", "[minimal]", accent_st)
-    if not lang_name.is_empty() and lang_name != "plain" then v.text("b_lang", "[${lang_name}]", hunk_st)
+    if width >= 600.0 and not lang_name.is_empty() and lang_name != "plain" then v.text("b_lang", "[${lang_name}]", hunk_st)
     if not s.search_query.is_empty() then
       let tot = s.search_matches.len()
       if tot == 0 then v.text("b_srch", "[0 matches]", warn_st)
@@ -389,29 +418,17 @@ def code_cols(width, fs : f32, split, numbers : bool) -> u64 =
     if numbers then fs * 7.8 + 38.0 else fs * 1.4 + 26.0
   wrap_cols_for_width((if split then (width - 1.0) * 0.5 else width) - gutter, fs)
 
-def row_wrapped_lines(diff : LoadedFileDiff, row_opt : Option u64, cols, tab_width : u64) -> u64 =
-  case row_opt of
-    .Some(i) if i < diff.rows.len() ->
-      let r = diff.rows[i]
-      if r.kind is .HunkHeader | .Notice | .ConflictMarker then 1
-      else
-        let disp = if r.text.contains("\t") then expand_tabs_slice(r.text, 0, r.text.len(), tab_width) else r.text.clone()
-        wrap_line_segments(disp, cols).len()
-    _ -> 1
+pub def code_widths(width, fs : f32, numbers : bool) -> CodeWidths =
+  let side = code_cols(width, fs, true, numbers)
+  CodeWidths { full = code_cols(width, fs, false, numbers), left = side, right = side }
 
-def wrapped_end(diff : LoadedFileDiff, split : bool, start, total, budget, cols, tab_width : u64) -> u64 =
+def wrapped_end(s : AppState, start, total, budget : u64, widths : CodeWidths) -> u64 =
   let used : u64 = 0
   let i = start
   while i < total and used < budget
-    used += if not split then row_wrapped_lines(diff, .Some(i), cols, tab_width)
-    else case diff.split_rows[i] of
-      .Full { row_idx } -> row_wrapped_lines(diff, .Some(row_idx), cols, tab_width)
-      .Pair { left, right } ->
-        let l = row_wrapped_lines(diff, left, cols, tab_width)
-        let r = row_wrapped_lines(diff, right, cols, tab_width)
-        if l > r then l else r
+    used += visual_height(s, i, widths)
     i += 1
-  if i == start and start < total then start + 1 else i
+  i
 
 def draw_diff_pane(s : AppState, prefs : ViewPrefs, diff_pane_w, body_h : f32, mut v : View UiMsg) =
   let th = s.theme
@@ -423,12 +440,12 @@ def draw_diff_pane(s : AppState, prefs : ViewPrefs, diff_pane_w, body_h : f32, m
     .Some(d) -> d.lang_name
     .None    -> ""
   let row_h = prefs.row_height()
-  let rows_h = if body_h > STICKY_H then body_h - STICKY_H else row_h * 6.0
-  let raw_vis = (rows_h / row_h).to_u64() + 2
-  let vp_rows : u64 = if raw_vis < 8 then 8 else if raw_vis > 82 then 82 else raw_vis
+  let rows_h = if body_h > STICKY_H then body_h - STICKY_H else row_h
+  let vp_rows = if rows_h > row_h then (rows_h / row_h).to_u64() else 1
+  let list_h = vp_rows.to_f32() * row_h
   let narrow_fallback = s.view_mode == .Split and eff_mode == .Unified
   v.col("diff_pane", Box { w = .Fill, h = .Fill, style = pane_st }) \(mut v) ->
-    draw_sticky_bar(s, lang_name, narrow_fallback, mut v)
+    draw_sticky_bar(s, lang_name, narrow_fallback, diff_pane_w, mut v)
     let empty_st = v.style(Style { color = .Some(c(th.fg_muted)), pad = Insets.xy(16.0, 12.0), font = Font.sized(13.0, FACE_REGULAR) })
     case active_diff(s) of
       .None ->
@@ -440,18 +457,19 @@ def draw_diff_pane(s : AppState, prefs : ViewPrefs, diff_pane_w, body_h : f32, m
           let effective_split = eff_mode == .Split and not diff.split_rows.is_empty()
           let total = if effective_split then diff.split_rows.len() else diff.rows.len()
           let start = if s.scroll_y < total then s.scroll_y else 0
-          let wrap_cols = code_cols(diff_pane_w, prefs.font_size, effective_split, s.show_line_numbers)
-          let end_row = if s.wrap_lines then wrapped_end(diff, effective_split, start, total, vp_rows, wrap_cols, s.tab_width)
-          else if start + vp_rows < total then start + vp_rows else total
+          let widths = code_widths(diff_pane_w, prefs.font_size, s.show_line_numbers)
+          let wrap_cols = if effective_split then widths.left else widths.full
+          let budget = vp_rows + s.scroll_sub + (if prefs.sub_scroll_y > 0.0 then 1 else 0)
+          let end_row = wrapped_end(s, start, total, budget, widths)
           let list_at = ListAt {
             first = start,
             end = end_row,
             anchor = start,
-            top = -prefs.sub_scroll_y,
+            top = -(prefs.sub_scroll_y + s.scroll_sub.to_f32() * row_h),
             sticky = .None,
             count = total,
           }
-          v.list("diff_rows", Box { w = .Fill, h = .Fill, style = clip_st }, list_at) \(mut v) ->
+          v.list("diff_rows", Box { w = .Fill, h = .fixed(list_h), style = clip_st }, list_at) \(mut v) ->
             if effective_split then draw_split_rows(s, diff, prefs, diff_pane_w, start, end_row, wrap_cols, clip_st, mut v)
             else draw_unified_rows(s, diff, prefs, start, end_row, wrap_cols, clip_st, mut v)
   v.on_input \(move e) ->
@@ -496,7 +514,7 @@ def draw_unified_rows(
     draw_unified_row(diff.rows[idx], idx, idx, diff, s, prefs, wrap_cols, s.scroll_x, clip_st, mut v)
     if has_notes then
       case note_at_row(s, path, idx) of
-        .Some(note) -> draw_inline_note(note, idx, s.theme, mut v)
+        .Some(note) -> draw_inline_note(note, idx, prefs.row_height(), s.theme, mut v)
         .None       -> ()
     idx += 1
 
@@ -524,7 +542,7 @@ def draw_split_rows(
           draw_unified_row(diff.rows[row_idx], row_idx, si, diff, s, prefs, full_cols, 0, clip_st, mut v)
           if has_notes then
             case note_at_row(s, path, row_idx) of
-              .Some(note) -> draw_inline_note(note, row_idx, s.theme, mut v)
+              .Some(note) -> draw_inline_note(note, row_idx, row_h, s.theme, mut v)
               .None       -> ()
       .Pair { left, right } ->
         if s.wrap_lines then
@@ -539,9 +557,9 @@ def draw_split_rows(
           let pair_h = row_h * (if ll >= rl then ll else rl).to_f32()
           v.row_ix(si, Box { w = .Fill, h = .fixed(pair_h) }) \(mut v) ->
             v.on_click(.Act { action = .ClickDiffRow { display_row = si } })
-            draw_split_side_wrapped(diff, left, true, si, s, prefs, lt, lsp, lsegs, clip_st, mut v)
+            draw_split_side_wrapped(diff, left, true, si, s, prefs, pair_h, side_cols, lt, lsp, lsegs, clip_st, mut v)
             v.rect("sep", Box { w = .fixed(1.0), h = .Fill, style = div_st })
-            draw_split_side_wrapped(diff, right, false, si, s, prefs, rt, rsp, rsegs, clip_st, mut v)
+            draw_split_side_wrapped(diff, right, false, si, s, prefs, pair_h, side_cols, rt, rsp, rsegs, clip_st, mut v)
         else
           v.row_ix(si, Box { w = .Fill, h = .fixed(row_h) }) \(mut v) ->
             v.on_click(.Act { action = .ClickDiffRow { display_row = si } })
@@ -549,18 +567,10 @@ def draw_split_rows(
             v.rect("sep", Box { w = .fixed(1.0), h = .Fill, style = div_st })
             draw_split_side(diff, right, false, si, s, prefs, clip_st, mut v)
         if has_notes then
-          let n_opt : Option ReviewNote = case left of
-            .Some(li) -> case note_at_row(s, path, li) of
-              .Some(note) -> .Some(move note)
-              .None -> case right of
-                .Some(ri) if right != left -> note_at_row(s, path, ri)
-                _ -> .None
-            .None -> case right of
-              .Some(ri) -> note_at_row(s, path, ri)
-              .None     -> .None
-          case n_opt of
-            .Some(note) -> draw_inline_note(note, si, s.theme, mut v)
-            .None       -> ()
+          if left is .Some(li) and note_at_row(s, path, li) is .Some(note) then
+            draw_inline_note(note, li, row_h, s.theme, mut v)
+          if right != left and right is .Some(ri) and note_at_row(s, path, ri) is .Some(note) then
+            draw_inline_note(note, ri, row_h, s.theme, mut v)
     si += 1
 
 def row_colors(kind : DiffRowKind, th : Theme) -> (Color, Color, Color) =
@@ -595,6 +605,22 @@ def eff_row_bg(kind : DiffRowKind, disp_row : u64, s : AppState, base_bg : Color
   else base_bg
   (bg, is_cursor)
 
+-- A single source line can span thousands of screens. Keep its full layout
+-- height, but only instantiate gutter marks and tokens near this viewport.
+def segment_window(s : AppState, disp_row, lines : u64) -> (u64, u64) =
+  let first = if disp_row != s.scroll_y then 0 else if s.scroll_sub < lines then s.scroll_sub else lines
+  let end = first + s.viewport_rows + 1
+  (first, if end < lines then end else lines)
+
+def continuation_marks(window : (u64, u64), sign_w, row_h, fs : f32, th : Theme, mut v : View UiMsg) =
+  let (first, end) = window
+  if end <= 1 then return
+  if first > 1 then v.spacer("skip", .fixed(1.0), .fixed((first - 1).to_f32() * row_h))
+  let mark = v.style(Style { color = .Some(c(th.fg_muted)), font = Font.sized(fs, FACE_MONO) })
+  let start = if first > 0 then first else 1
+  for k in start..end
+    v.text_box("cont_${k}", "·", .fixed(sign_w), .fixed(row_h), mark)
+
 def draw_unified_row(
   row : DiffRow,
   row_idx,
@@ -627,7 +653,7 @@ def draw_unified_row(
   let has_gap = case row.gap_idx of
     .Some(g) if g < diff.gaps.len() -> diff.gaps[g].hidden_lines() > 0
     _ -> false
-  v.row_ix(row_idx, Box { w = .Fill, h = .fixed(total_h), gap = 6.0, align = if wrap_active then .Start else .Center, style = row_st }) \(mut v) ->
+  v.row_ix(disp_row, Box { w = .Fill, h = .fixed(total_h), gap = 6.0, align = if wrap_active then .Start else .Center, style = row_st }) \(mut v) ->
     if not has_gap and not (row.kind is .ConflictMarker) then
       v.on_click(.Act { action = .ClickDiffRow { display_row = disp_row } })
     v.rect("cur", Box { w = .fixed(3.0), h = .Fill, style = bar_st })
@@ -659,16 +685,19 @@ def draw_unified_row(
       if row.kind is .ConflictMarker then
         for cf in diff.conflicts
           if cf.start_row == row_idx then
-            draw_pill_btn(mut v, "c_ours", "Ours", false, th, .Act { action = .ResolveActiveConflict { choice = ConflictChoice.Ours } })
-            draw_pill_btn(mut v, "c_theirs", "Theirs", false, th, .Act { action = .ResolveActiveConflict { choice = ConflictChoice.Theirs } })
-            draw_pill_btn(mut v, "c_both", "Both", false, th, .Act { action = .ResolveActiveConflict { choice = ConflictChoice.Both } })
+            draw_pill_btn(mut v, "c_ours", "Ours", false, th, .Act { action = .ResolveAtRow { display_row = disp_row, choice = ConflictChoice.Ours } })
+            draw_pill_btn(mut v, "c_theirs", "Theirs", false, th, .Act { action = .ResolveAtRow { display_row = disp_row, choice = ConflictChoice.Theirs } })
+            draw_pill_btn(mut v, "c_both", "Both", false, th, .Act { action = .ResolveAtRow { display_row = disp_row, choice = ConflictChoice.Both } })
             break
     else if wrap_active then
-      v.row("gut", Box { w = .Hug, h = .fixed(row_h), gap = 6.0, align = .Center }) \(mut v) ->
-        if s.show_line_numbers then v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
-        if s.show_line_numbers then v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
-        v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
-      draw_code_wrapped(w_text, w_spans, w_segs, code_font(s, fs), default_fg, row_h, clip_st, mut v)
+      let window = segment_window(s, disp_row, w_segs.len())
+      v.col("gutter", Box { w = .Hug, h = .Fill, align = .End }) \(mut v) ->
+        v.row("gut", Box { w = .Hug, h = .fixed(row_h), gap = 6.0, align = .Center }) \(mut v) ->
+          if s.show_line_numbers then v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
+          if s.show_line_numbers then v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
+          v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
+        continuation_marks(window, sign_w, row_h, fs, th, mut v)
+      draw_code_wrapped(w_text, w_spans, w_segs, window, wrap_cols, code_font(s, fs), default_fg, row_h, clip_st, mut v)
     else
       if s.show_line_numbers then v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
       if s.show_line_numbers then v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
@@ -727,6 +756,8 @@ def draw_split_side_wrapped(
   disp_row : u64,
   s : AppState,
   prefs : ViewPrefs,
+  pair_h : f32,
+  side_cols : u64,
   w_text : str,
   w_spans : Vec StyledSpan,
   w_segs : Vec (u64, u64),
@@ -750,17 +781,23 @@ def draw_split_side_wrapped(
       let bar_st = v.style(Style { bg = .Some(if is_left and is_cursor then c(th.cursor_gutter_fg) else row_bg) })
       let gut_st = v.style(Style { color = .Some(gutter_fg), font = Font.sized(fs - 1.0, FACE_TABULAR_MONO) })
       let sign_st = v.style(Style { color = .Some(gutter_fg), font = Font.sized(fs, FACE_MONO) })
-      v.row(key, Box { w = .Fill, h = .Fill, gap = 5.0, align = .Start, style = row_st }) \(mut v) ->
-        if is_left then v.rect("cur", Box { w = .fixed(3.0), h = .Fill, style = bar_st })
-        else v.spacer("sp", .fixed(4.0), .fixed(1.0))
-        v.row("gut", Box { w = .Hug, h = .fixed(row_h), gap = 5.0, align = .Center }) \(mut v) ->
-          if s.show_line_numbers then v.text_box("ln", fmt_line(if is_left then row.old_line else row.new_line), .fixed(fs * 3.0), .Hug, gut_st)
-          v.text_box("sg", row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
-        draw_code_wrapped(w_text, w_spans, w_segs, code_font(s, fs), default_fg, row_h, clip_st, mut v)
+      let occupied = row_h * w_segs.len().to_f32()
+      let window = segment_window(s, disp_row, w_segs.len())
+      v.col(key, Box { w = .Fill, h = .Fill }) \(mut v) ->
+        v.row("content", Box { w = .Fill, h = .fixed(occupied), gap = 5.0, align = .Start, style = row_st }) \(mut v) ->
+          if is_left then v.rect("cur", Box { w = .fixed(3.0), h = .Fill, style = bar_st })
+          else v.spacer("sp", .fixed(4.0), .fixed(1.0))
+          v.col("gutter", Box { w = .Hug, h = .Fill, align = .End }) \(mut v) ->
+            v.row("gut", Box { w = .Hug, h = .fixed(row_h), gap = 5.0, align = .Center }) \(mut v) ->
+              if s.show_line_numbers then v.text_box("ln", fmt_line(if is_left then row.old_line else row.new_line), .fixed(fs * 3.0), .Hug, gut_st)
+              v.text_box("sg", row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
+            continuation_marks(window, fs, row_h, fs, th, mut v)
+          draw_code_wrapped(w_text, w_spans, w_segs, window, side_cols, code_font(s, fs), default_fg, row_h, clip_st, mut v)
+        if occupied < pair_h then draw_split_filler("pad", is_left, is_cursor, in_visual, th, mut v)
     _ -> draw_split_filler(key, is_left, is_cursor, in_visual, th, mut v)
 
-def draw_inline_note(note : ReviewNote, idx : u64, th : Theme, mut v : View UiMsg) =
-  let card_st = v.style(Style { bg = .Some(c(th.note_bg)), pad = Insets.xy(12.0, 2.0) })
+def draw_inline_note(note : ReviewNote, idx : u64, row_h : f32, th : Theme, mut v : View UiMsg) =
+  let card_st = v.style(Style { bg = .Some(c(th.note_bg)), pad = Insets.xy(12.0, 0.0), clip_children = true })
   let bar_st = v.style(Style { bg = .Some(c(th.note_border)), radius = 2.0 })
   let hdr_st = v.style(Style { color = .Some(c(th.note_border)), font = Font.sized(12.0, FACE_SEMIBOLD) })
   let body_st = v.style(Style { color = .Some(c(th.fg)), font = Font.sized(12.0, FACE_REGULAR) })
@@ -770,7 +807,7 @@ def draw_inline_note(note : ReviewNote, idx : u64, th : Theme, mut v : View UiMs
   let tag = case (start_line, note.end_line) of
     (.Some(sl), .Some(el)) if el != sl -> "note (L${sl}–L${el}):"
     _ -> "note:"
-  v.row("note_${idx}", Box { w = .Fill, h = .fixed(24.0), gap = 8.0, align = .Center, style = card_st }) \(mut v) ->
+  v.row("note_${idx}", Box { w = .Fill, h = .fixed(row_h), gap = 8.0, align = .Center, style = card_st }) \(mut v) ->
     v.spacer("pad", .fixed(76.0), .fixed(1.0))
     v.rect("bar", Box { w = .fixed(3.0), h = .fixed(16.0), style = bar_st })
     if note.outdated then v.text("outdated", "[outdated]", hdr_st)
@@ -781,6 +818,8 @@ def draw_code_wrapped(
   text : str,
   spans_ref : Vec StyledSpan,
   segs : Vec (u64, u64),
+  window : (u64, u64),
+  cols : u64,
   mono : Font,
   default_fg : Color,
   row_h : f32,
@@ -790,11 +829,14 @@ def draw_code_wrapped(
   if text.is_empty() then return
   let base_st = v.style(Style { color = .Some(default_fg), font = mono })
   if segs.len() > 1 then
+    let indent = hanging_indent(text, cols)
     v.col("code_wrap", Box { w = .Fill, h = .Fill, justify = Justify.Start, style = clip_st }) \(mut v) ->
-      let k : u64 = 0
-      while k < segs.len()
+      let (k, end) = window
+      if k > 0 then v.spacer("skip", .fixed(1.0), .fixed(k.to_f32() * row_h))
+      while k < end
         let (sb, eb) = segs[k]
         v.row_ix(k, Box { w = .fixed(16000.0), h = .fixed(row_h), gap = 0.0, align = .Center }) \(mut v) ->
+          if k > 0 and indent > 0 then v.text_box("indent", text[0..indent], .Hug, .Hug, base_st)
           emit_token_range(text, spans_ref, sb, eb, 0, default_fg, mono, base_st, mut v)
         k += 1
   else
@@ -827,11 +869,13 @@ def draw_code_unwrapped(
     v.row("code", Box { w = .fixed(16000.0), h = .Hug, gap = 0.0, align = .Center }) \(mut v) ->
       if has_tab and scroll_x > 0 then
         let (exp, mapped) = expand_tabs_with_spans(text, spans_ref, s.tab_width)
-        let (start_b, _) = col_skip_byte(exp, scroll_x)
+        let (start_b, pad) = col_skip_byte(exp, scroll_x)
+        if pad > 0 then v.text_box("pad", " ", .Hug, .Hug, base_st)
         if start_b < exp.len() then
           emit_token_range(exp, mapped, start_b, exp.len(), 0, default_fg, mono, base_st, mut v)
       else
-        let (start_b, _) = col_skip_byte(text, scroll_x)
+        let (start_b, pad) = col_skip_byte(text, scroll_x)
+        if pad > 0 then v.text_box("pad", " ", .Hug, .Hug, base_st)
         if start_b < text.len() then
           emit_token_range(text, spans_ref, start_b, text.len(), if has_tab then s.tab_width else 0, default_fg, mono, base_st, mut v)
 
@@ -875,7 +919,12 @@ def emit_token_range(
         radius = if sp.style.bg == 0 then 0.0 else 3.0,
         font = mono,
       })
-      if tab_width > 0 then v.text_box("t${tok_i}", expand_tabs_slice(text, s0, e0, tab_width), .Hug, .Hug, st)
+      if sp.style.bg != 0 then
+        -- Text primitives paint glyphs only. Give the highlight its own painted box.
+        v.row("t${tok_i}", Box { w = .Hug, h = .Hug, style = st }) \(mut v) ->
+          if tab_width > 0 then v.text("highlight", expand_tabs_slice(text, s0, e0, tab_width), st)
+          else v.text("highlight", text[s0..e0], st)
+      else if tab_width > 0 then v.text_box("t${tok_i}", expand_tabs_slice(text, s0, e0, tab_width), .Hug, .Hug, st)
       else v.text_box("t${tok_i}", text[s0..e0], .Hug, .Hug, st)
       tok_i += 1
       pos = e0
@@ -928,8 +977,8 @@ def draw_overlay(s : AppState, vp_w, vp_h : f32, mut v : View UiMsg) =
 
 def draw_modal_overlay(s : AppState, vp_w, vp_h : f32, mut v : View UiMsg) =
   let th = s.theme
-  let (bg_key, card_key, card_w, top_pad, border_col, pad_pt) : (str, str, f32, f32, u32, f32) = case s.overlay of
-    .Help -> ("help_bg", "help_card", if vp_w > 740.0 then 680.0 else 360.0, 72.0, th.overlay_border, 16.0)
+  let (bg_key, card_key, desired_w, requested_top, border_col, pad_pt) : (str, str, f32, f32, u32, f32) = case s.overlay of
+    .Help -> ("help_bg", "help_card", if vp_w > 740.0 then 704.0 else 396.0, 72.0, th.overlay_border, 16.0)
     .Picker { kind, .. } ->
       let w : f32 = if vp_w > 640.0 then 580.0 else if vp_w > 120.0 then vp_w - 48.0 else 280.0
       ("modal_bg", if kind == .Files then "file_picker" else "cmd_palette", w, 72.0, th.overlay_border, 14.0)
@@ -938,6 +987,9 @@ def draw_modal_overlay(s : AppState, vp_w, vp_h : f32, mut v : View UiMsg) =
     .NoteEditor { .. } ->
       ("note_bg", "note_editor", if vp_w > 600.0 then 520.0 else 300.0, 96.0, th.note_border, 14.0)
     _ -> return
+  let max_w = if vp_w > 32.0 then vp_w - 32.0 else vp_w
+  let card_w = if desired_w > max_w or desired_w < 0.0 then max_w else desired_w
+  let top_pad = if vp_h < 580.0 then 16.0 else requested_top
   let overlay_wrap = v.style(Style { overlay = true, blocks_input = true, fade_enter = true })
   let scrim_st = v.style(Style { bg = .Some(Color.srgb(0, 0, 0, 0.45)) })
   let center_st = v.style(Style { pad = Insets { left = 0.0, top = top_pad, right = 0.0, bottom = 24.0, specified = true } })
@@ -950,13 +1002,19 @@ def draw_modal_overlay(s : AppState, vp_w, vp_h : f32, mut v : View UiMsg) =
         -- A blocking overlay only accepts bindings registered inside its scope.
         register_keys(s, 0, mut v)
         case s.overlay of
-          .Help -> draw_help_body(s, mut v)
+          .Help ->
+            let room = vp_h - top_pad - 64.0
+            let narrow = card_w < 680.0
+            let needed : f32 = if narrow then 510.0 else 300.0
+            let height = if room < 40.0 then 40.0 else if room < needed then room else needed
+            v.scroll("bindings", Box { w = .Fill, h = .fixed(height), gap = 8.0 }) \(mut v) ->
+              draw_help_body(s, narrow, card_w, mut v)
           .Picker { kind, query, cursor, hits } -> draw_picker_body(s, vp_h, kind == .Files, query, cursor, hits, mut v)
           .SubmitPrReview { event, body } -> draw_submit_review(s, event, body, mut v)
           .NoteEditor { old_line, new_line, end_line, body } -> draw_note_body(s, old_line, new_line, end_line, body, mut v)
           _ -> ()
 
-def draw_help_body(s : AppState, mut v : View UiMsg) =
+def draw_help_body(s : AppState, narrow : bool, card_w : f32, mut v : View UiMsg) =
   let th = s.theme
   let title_st = v.style(Style { color = .Some(c(th.accent)), font = Font.sized(14.0, FACE_SEMIBOLD) })
   let key_st = v.style(Style { color = .Some(c(th.accent)), font = Font.sized(12.0, FACE_MONO) })
@@ -980,13 +1038,22 @@ def draw_help_body(s : AppState, mut v : View UiMsg) =
   let i : u64 = 0
   while i < rows.len()
     let (lk, ld, rk, rd) = rows[i]
-    v.row_ix(i, Box { w = .Fill, h = .Hug, gap = 16.0, align = .Center }) \(mut v) ->
-      v.row("l", Box { w = .Fill, h = .Hug, gap = 8.0, align = .Center }) \(mut v) ->
+    if narrow then
+      let label_w = card_w - 160.0
+      v.row_ix(i * 2, Box { w = .Fill, h = .Hug, gap = 8.0, align = .Center }) \(mut v) ->
         v.text_box("k", lk, .fixed(114.0), .Hug, key_st)
-        v.text("d", ld, desc_st)
-      v.row("r", Box { w = .Fill, h = .Hug, gap = 8.0, align = .Center }) \(mut v) ->
-        v.text_box("k", rk, .fixed(112.0), .Hug, key_st)
-        v.text("d", rd, desc_st)
+        v.text("d", fit_label(ld, label_w, Font.sized(12.0, FACE_REGULAR), .Right, mut v), desc_st)
+      v.row_ix(i * 2 + 1, Box { w = .Fill, h = .Hug, gap = 8.0, align = .Center }) \(mut v) ->
+        v.text_box("k", rk, .fixed(114.0), .Hug, key_st)
+        v.text("d", fit_label(rd, label_w, Font.sized(12.0, FACE_REGULAR), .Right, mut v), desc_st)
+    else
+      v.row_ix(i, Box { w = .Fill, h = .Hug, gap = 16.0, align = .Center }) \(mut v) ->
+        v.row("l", Box { w = .Fill, h = .Hug, gap = 8.0, align = .Center }) \(mut v) ->
+          v.text_box("k", lk, .fixed(114.0), .Hug, key_st)
+          v.text("d", ld, desc_st)
+        v.row("r", Box { w = .Fill, h = .Hug, gap = 8.0, align = .Center }) \(mut v) ->
+          v.text_box("k", rk, .fixed(112.0), .Hug, key_st)
+          v.text("d", rd, desc_st)
     i += 1
 
 def draw_picker_body(
@@ -1092,7 +1159,7 @@ def draw_search_overlay(s : AppState, vp_w : f32, query : str, mut v : View UiMs
     color = .Some(c(th.fg)),
     font = Font.sized(12.0, FACE_MONO),
   })
-  let cnt_st = v.style(Style { color = .Some(c(th.search_active_bg)), font = Font.sized(11.0, FACE_SEMIBOLD) })
+  let cnt_st = v.style(Style { color = .Some(c(if th.is_light then th.status_modified else th.search_active_bg)), font = Font.sized(11.0, FACE_SEMIBOLD) })
   v.col("search_wrap", Box { w = .Fill, h = .Fill, align = .End, style = wrap_st }) \(mut v) ->
     v.row("search_bar", Box { w = .fixed(bar_w), h = .Hug, gap = 6.0, align = .Center, style = card_st }) \(mut v) ->
       v.field("search_q", "Search diff…", query, FieldSpec { h = .fixed(28.0), style = field_st }) \(move text) ->

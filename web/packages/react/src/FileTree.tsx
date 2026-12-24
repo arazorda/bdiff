@@ -85,6 +85,7 @@ export function FileTree({
               <button
                 type="button"
                 className="bdiff-dir"
+                title={path}
                 aria-expanded={open}
                 onClick={() => {
                   setCollapsed((previous) => {
@@ -142,6 +143,15 @@ export function FileTree({
   return (
     <nav
       aria-label="Changed files"
+      onKeyDown={(event) => {
+        if (!(event.target instanceof HTMLButtonElement)) return;
+        const { key } = event;
+        if (key !== "ArrowDown" && key !== "ArrowUp") return;
+        const buttons = Array.from(event.currentTarget.querySelectorAll("button"));
+        const next = buttons.indexOf(event.target) + (key === "ArrowDown" ? 1 : -1);
+        event.preventDefault();
+        buttons[next]?.focus();
+      }}
       className={`bdiff bdiff-tree ${className}`}
       data-theme={palette.name}
       style={themeStyle(palette)}
