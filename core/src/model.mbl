@@ -192,7 +192,9 @@ pub record ReviewNote
   pub new_line  : Option u64 = .None
   pub end_line  : Option u64 = .None
   pub body      : str
-  deriving Eq, Show
+  pub anchor_text : str = ""
+  pub outdated  : bool = false
+  deriving Eq, Show, std.Json
 
 --- Index entry pointing to a hunk header row inside `LoadedFileDiff.rows` and `split_rows`.
 pub record HunkAnchor
@@ -216,6 +218,7 @@ pub record LoadedFileDiff
   pub rows        : Vec DiffRow = []
   pub split_rows  : Vec SplitRow = []
   pub hunks       : Vec HunkAnchor = []
+  pub source_fingerprint : str = ""
   pub raw_old     : Vec u8 = []
   pub raw_new     : Vec u8 = []
   pub old_offsets : Vec u64 = []
@@ -243,6 +246,7 @@ pub def LoadedFileDiff.binary(path : str) -> LoadedFileDiff =
 --- Top-level diff session opened by `bdiff` for a target.
 pub record DiffSession
   pub title     : str
+  pub pr_head   : str = ""
   pub repo_root : str
   pub target    : DiffTarget
   pub files     : Vec FileSummary = []

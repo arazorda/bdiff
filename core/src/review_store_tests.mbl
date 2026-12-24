@@ -1,0 +1,211 @@
+--- Hermetic review lifecycle and GitHub wire-format tests.
+module bdiff_core.review_store_tests
+
+import bdiff_core.model (DiffRow, DiffSession, LoadedFileDiff, ReviewNote)
+import bdiff_core.review (PrReviewEvent, build_pr_review_payload, comment_count, format_notes_markdown, review_counts)
+import bdiff_core.review_session (flush_review, open_review)
+import bdiff_core.review_store (
+  PersistedReview, ViewedEntry, file_fingerprint, load_review, outdated_count, parse_review,
+  prune_outdated, reconcile_notes, reconcile_viewed, review_directory, review_path,
+  review_session_key, serialize_review,
+)
+import bdiff_core.state (AppState, apply_loaded_diff, apply_session, update)
+import std.json (Cursor)
+import std.sys (Env, Fs, MemFs, write_text)
+
+def session() -> DiffSession =
+  DiffSession {
+    title = "PR #42", repo_root = "/repo", target = .PullRequest { reference = "42" },
+    files = [bdiff_core.model.FileSummary { path = "a", status = .Modified }],
+  }
+
+def sample(text : str) -> LoadedFileDiff =
+  LoadedFileDiff { path = "a", rows = [DiffRow.deleted(1, "old"), DiffRow.added(1, text)] }
+
+test "review round trip preserves Unicode, controls, anchors, ranges and both sides" =
+  let text = "💡 你好\nline 2\r\t\\\"\u{1}"
+  let r = PersistedReview {
+    session_key = "a\"b",
+    viewed_files = [ViewedEntry { path = "hello\\file", fingerprint = "123" }],
+    notes = [
+      ReviewNote { file_path = "a\nb", new_line = .Some(4), end_line = .Some(9), body = text, anchor_text = "✓" },
+      ReviewNote { file_path = "a", old_line = .Some(42), outdated = true, body = "obsolete" },
+    ],
+  }
+  let json = serialize_review(r)
+  assert json.contains("\\n") and json.contains("\\\\") and json.contains("\\\"")
+  assert parse_review(json) == .Some(r.clone())
+  assert serialize_review(r) == json
+  for bad in ["", "{", "null", "{}", "[1]", "{\"schema_version\":1,\"notes\":[false]}", "${json} garbage"]
+    assert parse_review(bad).is_none()
+  r.schema_version = 2
+  assert parse_review(serialize_review(r)).is_none()
+
+test "review directories use the explicit override before XDG and HOME, keys separate targets" =
+  provide MemFs, Env.Test
+    assert review_directory().is_empty()
+    Env.Test.set("HOME", "/home/me")
+    assert review_directory() == "/home/me/.local/state/bdiff/reviews"
+    Env.Test.set("XDG_STATE_HOME", "/state")
+    assert review_directory() == "/state/bdiff/reviews"
+    Env.Test.set("BDIFF_STATE_DIR", "/tmp/test")
+    assert review_directory() == "/tmp/test"
+    Fs.make_dir_all("/repo")?
+    let s = session()
+    let key = review_session_key(s)
+    s.title = "changed PR title"
+    s.repo_root = "/repo/."
+    assert review_session_key(s) == key
+    s.target = .PullRequest { reference = "43" }
+    assert review_session_key(s) != key
+    s.target = .Range { from = "a:b", to = "c" }
+    let range = review_session_key(s)
+    s.target = .Range { from = "a", to = "b:c" }
+    assert range != review_session_key(s)
+    s.target = .Staged
+    let staged = review_session_key(s)
+    s.target = .WorkingTree
+    assert staged != review_session_key(s)
+
+test "review save, edit, reopen, invalidate, delete, clear and recover in an isolated state directory" =
+  provide MemFs, Env.Test
+    Env.Test.set("BDIFF_STATE_DIR", "/tmp/bdiff-test/reviews")
+    Fs.make_dir_all("/repo")?
+    let s = AppState.from_patch(session(), [sample("new")])
+    let store = open_review(mut s)
+    assert not Fs.exists(store.dir)?
+    s.cursor_row = 1
+    let _ = update(mut s, .ToggleViewed)
+    let _ = update(mut s, .OpenNoteEditor)
+    let _ = update(mut s, .SetOverlayText { text = "first" })
+    let _ = update(mut s, .OverlayConfirm)
+    flush_review(store, mut s)
+    assert not s.review_dirty and s.notes[0].anchor_text == "new"
+    let _ = update(mut s, .OpenNoteEditor)
+    let _ = update(mut s, .SetOverlayText { text = "edited" })
+    let _ = update(mut s, .OverlayConfirm)
+    flush_review(store, mut s)
+    assert Fs.list(store.dir)?.len() == 1
+    let lazy = AppState.new(session())
+    let _ = open_review(mut lazy)
+    apply_loaded_diff(mut lazy, 0, sample("new"))
+    assert lazy.notes[0].body == "edited" and not lazy.notes[0].outdated
+    assert lazy.viewed_total == 1 and lazy.session.files[0].viewed
+    let _ = apply_session(mut lazy, session())
+    apply_loaded_diff(mut lazy, 0, sample("different"))
+    assert lazy.viewed_total == 0 and lazy.notes[0].outdated
+    let changed = AppState.from_patch(session(), [sample("changed")])
+    let _ = open_review(mut changed)
+    assert changed.notes[0].outdated and not changed.session.files[0].viewed
+    assert changed.viewed_files.is_empty() and changed.viewed_total == 0
+    changed.cursor_row = 1
+    let _ = update(mut changed, .OpenNoteEditor)
+    let _ = update(mut changed, .SetOverlayText { text = "" })
+    let _ = update(mut changed, .OverlayConfirm)
+    let _ = update(mut changed, .ToggleViewed)
+    flush_review(store, mut changed)
+    let _ = update(mut changed, .ClearAllViewed)
+    flush_review(store, mut changed)
+    assert load_review(store.dir, store.key) == .Some(PersistedReview { session_key = store.key.clone() })
+    let file = review_path(store.dir, store.key)
+    write_text(file, "{oops")?
+    assert load_review(store.dir, store.key).is_none()
+    write_text(file, serialize_review(PersistedReview { session_key = "different" }))?
+    assert load_review(store.dir, store.key).is_none()
+
+test "notes reconcile exact coordinates, changed text, disappearance and reappearance" =
+  let notes : Vec ReviewNote = [
+    ReviewNote { file_path = "a", new_line = .Some(1), anchor_text = "new", body = "check" },
+    ReviewNote { file_path = "a", old_line = .Some(1), body = "legacy" },
+    ReviewNote { file_path = "b", old_line = .Some(3), body = "elsewhere" },
+  ]
+  assert not reconcile_notes(mut notes, sample("new"))
+  assert reconcile_notes(mut notes, sample("replaced"))
+  assert outdated_count(notes) == 1 and notes[0].outdated
+  let moved = LoadedFileDiff { path = "a", rows = [DiffRow.added(7, "new")] }
+  assert reconcile_notes(mut notes, moved)
+  assert outdated_count(notes) == 2 and not notes[2].outdated
+  let md = format_notes_markdown(notes, "Example")
+  assert md.contains("2 outdated") and md.contains("[outdated] **L1**: check")
+  assert reconcile_notes(mut notes, sample("new"))
+  assert outdated_count(notes) == 0
+  let _ = reconcile_notes(mut notes, LoadedFileDiff { path = "a" })
+  prune_outdated(mut notes)
+  assert notes.len() == 1 and notes[0].file_path == "b"
+  let entries : Vec ViewedEntry = [ViewedEntry { path = "a", fingerprint = file_fingerprint(sample("new")) }]
+  assert not reconcile_viewed(mut entries, sample("new"))
+  assert reconcile_viewed(mut entries, sample("NEW")) and entries.is_empty()
+
+test "PR payload maps both sides, ranges, context, escaping and all events while reporting omissions" =
+  let notes : Vec ReviewNote = [
+    ReviewNote { file_path = "a\"", new_line = .Some(4), body = "quotes \"\nβ" },
+    ReviewNote { file_path = "b", old_line = .Some(2), end_line = .Some(6), body = "delete" },
+    ReviewNote { file_path = "a", old_line = .Some(4), new_line = .Some(8), end_line = .Some(10), body = "range" },
+    ReviewNote { file_path = "a", old_line = .Some(1), body = "single" },
+    ReviewNote { file_path = "a", new_line = .Some(1), body = "skip me", outdated = true },
+    ReviewNote { file_path = "a", body = "skip me" },
+    ReviewNote { file_path = "a", new_line = .Some(0), body = "skip me" },
+    ReviewNote { file_path = "a", new_line = .Some(5), end_line = .Some(2), body = "skip me" },
+  ]
+  assert comment_count(notes) == 4 and review_counts(notes).contains("4 skipped (1 outdated)")
+  let events : Vec (PrReviewEvent, str) = [(.Comment, "COMMENT"), (.Approve, "APPROVE"), (.RequestChanges, "REQUEST_CHANGES")]
+  for (event, wire) in events
+    let payload = build_pr_review_payload("deadbeef", event, "summary\n\"\"", notes)
+    assert not payload.contains("skip me")
+    let root = Cursor.new(payload)
+    assert root.field("commit_id")?.as_str()? == "deadbeef"
+    assert root.field("event")?.as_str()? == wire
+    assert root.field("body")?.as_str()? == "summary\n\"\""
+    let comments = root.field("comments")?
+    let right = comments.index(0)?
+    assert right.field("path")?.as_str()? == "a\"" and right.field("body")?.as_str()? == notes[0].body
+    assert right.field("side")?.as_str()? == "RIGHT" and right.field("line")?.as_u64()? == 4
+    assert right.opt_field("start_line")?.is_none() and right.opt_field("start_side")?.is_none()
+    let left = comments.index(1)?
+    assert left.field("side")?.as_str()? == "LEFT" and left.field("line")?.as_u64()? == 6
+    assert left.field("start_side")?.as_str()? == "LEFT" and left.field("start_line")?.as_u64()? == 2
+    let range = comments.index(2)?
+    assert range.field("start_side")?.as_str()? == "RIGHT" and range.field("start_line")?.as_u64()? == 8
+    assert range.field("line")?.as_u64()? == 10
+    assert comments.index(3)?.field("side")?.as_str()? == "LEFT"
+    assert (try comments.index(4)).is_err()
+  assert build_pr_review_payload("abc", .Approve, "", []).contains("\"comments\":[]")
+
+test "binary content and Git binary index changes invalidate viewed fingerprints" =
+  let a = bdiff_core.diff_view.build_file_diff("blob", b"\0", b"\0a", 3)
+  let b = bdiff_core.diff_view.build_file_diff("blob", b"\0", b"\0b", 3)
+  assert a.is_binary and b.is_binary and file_fingerprint(a) != file_fingerprint(b)
+  let patch = "diff --git a/blob b/blob\nindex 123..456 100644\nBinary files a/blob and b/blob differ\n"
+  let before = bdiff_core.patch.parse_patch("a", patch)
+  let after = bdiff_core.patch.parse_patch("a", patch.replace("456", "789"))
+  assert file_fingerprint(before.diffs[0]) != file_fingerprint(after.diffs[0])
+
+test "pending untracked files keep their notes and marks until discovery completes" =
+  provide MemFs, Env.Test
+    Env.Test.set("BDIFF_STATE_DIR", "/tmp/untracked")
+    let worktree = session()
+    worktree.target = .WorkingTree
+    worktree.files[0].status = .Untracked
+    let first = AppState.new(worktree.clone())
+    let store = open_review(mut first)
+    apply_loaded_diff(mut first, 0, sample("new"))
+    let _ = update(mut first, .ToggleViewed)
+    first.notes.push(ReviewNote { file_path = "a", new_line = .Some(1), body = "check", anchor_text = "new" })
+    flush_review(store, mut first)
+    let untracked = move worktree.files
+    worktree.files = []
+    let loading = AppState.new(worktree.clone())
+    let _ = open_review(mut loading, true)
+    assert not loading.notes[0].outdated
+    assert bdiff_core.state.merge_untracked_files(mut loading, move untracked)
+    assert loading.viewed_total == 1
+    apply_loaded_diff(mut loading, 0, sample("new"))
+    assert not loading.notes[0].outdated and loading.viewed_total == 1
+    let _ = update(mut loading, .ToggleViewed)
+    flush_review(store, mut loading)
+    let _ = apply_session(mut loading, move worktree)
+    assert loading.notes[0].outdated
+    let _ = update(mut loading, .DismissOutdated)
+    assert loading.notes.is_empty() and loading.review_dirty
+    flush_review(store, mut loading)
+    assert load_review(store.dir, store.key) == .Some(PersistedReview { session_key = store.key.clone() })

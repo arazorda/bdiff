@@ -983,3 +983,36 @@ test "empty patch input exits zero and malformed or truncated patches exit two" 
     assert run_output(".", .PatchFile { path = "bad.patch" }, options) == 2
     assert Stdio.Capture.stdout_text()? == ""
     assert Stdio.Capture.stderr_text()?.contains("invalid patch")
+
+test "TUI marks outdated notes, previews PR review omissions and submits only on confirmation" =
+  let s = sample_state()
+  let kb = KeyBuffer {}
+  assert send_key(mut s, mut kb, 80, 0) == .None and s.overlay == .None
+  s.session.target = .PullRequest { reference = "42" }
+  s.cursor_row = 1
+  let _ = send_key(mut s, mut kb, 99, 0)
+  let _ = update(mut s, .SetOverlayText { text = "Check this" })
+  let _ = send_key(mut s, mut kb, KEY_ENTER, 0)
+  let diff = sample_diff("src/greet.mbl")
+  diff.rows[1].text = "changed"
+  apply_loaded_diff(mut s, 0, move diff)
+  let app = TestApp.new @UiMsg(120u16, 24u16)
+  let vl = VListState {}
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert app.contains("[outdated]") and app.contains("1 outdated")
+  assert send_key(mut s, mut kb, 80, 0) == .None
+  assert s.overlay is .SubmitPrReview { event = .Comment, .. }
+  assert send_key(mut s, mut kb, 106, MOD_CTRL) == .None
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert app.contains("Submit PR review to GitHub") and app.contains("APPROVE")
+  assert app.contains("0 inline comments") and app.contains("1 skipped (1 outdated)")
+  assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+  assert send_key(mut s, mut kb, KEY_ESCAPE, 0) == .None and s.overlay == .None
+  let _ = send_key(mut s, mut kb, 80, 0)
+  assert send_key(mut s, mut kb, KEY_ENTER, 0) == .None
+  let _ = send_key(mut s, mut kb, 107, MOD_CTRL)
+  let _ = send_key(mut s, mut kb, 120, 0)
+  let _ = send_key(mut s, mut kb, KEY_BACKSPACE, 0)
+  let _ = send_key(mut s, mut kb, 121, 0)
+  assert send_key(mut s, mut kb, 115, MOD_CTRL) == .SubmitPrReview { reference = "42", event = .RequestChanges, body = "y" }
+  assert s.overlay == .None and send_key(mut s, mut kb, KEY_ENTER, 0) == .None

@@ -2,6 +2,7 @@
 module bdiff_gui
 
 import bdiff_core.patch (parse_patch)
+import bdiff_core.review_session (ReviewStore, flush_review, open_review)
 import bdiff_core.source (load_untracked_files)
 
 import bdiff_core.state (
@@ -46,6 +47,7 @@ import bdiff_shell.ops (
   pipe_to_cmd,
   reload_app_session,
   resolve_conflict_file,
+  submit_confirmed_review,
   watch_fingerprint,
 )
 
@@ -59,6 +61,7 @@ const INIT_H : f32 = 820.0
 
 --- Runtime state for the native GPU window.
 pub record GuiState
+  pub reviews : ReviewStore = ReviewStore {}
   pub cwd : str
   pub app : AppState
   pub backend : ReloadBackend = .Native
@@ -105,6 +108,7 @@ pub def check_watch_tick(mut st : GuiState) -> Effect
 def run_effect(mut st : GuiState, move eff : Effect, mut cmds : Cmds UiMsg)
   needs Fs, Process =
   case move eff of
+    .SubmitPrReview { reference, event, body } -> submit_confirmed_review(mut st.app, reference, event, body)
     .None -> ()
     .Quit -> cmds.quit()
     .LoadFile { idx } -> load_file_into_app(mut st.app, idx)
@@ -242,6 +246,7 @@ pub def handle_msg(mut st : GuiState, move msg : UiMsg, mut cmds : Cmds UiMsg)
       let eff = update(mut st.app, action)
       if action is .ToggleSidebar | .ResizeSidebar { .. } then sync_viewport(mut st)
       run_effect(mut st, move eff, mut cmds)
+  flush_review(st.reviews, mut st.app)
 
 def draw_gui(st : GuiState, mut v : View UiMsg) =
   draw_app(st.app, st.prefs, st.chord, mut v)
@@ -253,7 +258,8 @@ pub def configure_gui(mut st : GuiState, options : CliOptions) =
   sync_viewport(mut st)
 
 def launch_window(move st : GuiState, options : CliOptions) -> u8
-  needs Fs, Process, WindowHost =
+  needs Env, Fs, Process, WindowHost =
+  st.reviews = open_review(mut st.app, st.pending_untracked)
   configure_gui(mut st, options)
   let can_watch = not st.app.session.repo_root.is_empty() or (st.app.session.target is .FilePair { .. } | .DirPair { .. })
   let watch_ok = options.watch and can_watch

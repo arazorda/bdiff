@@ -9,10 +9,11 @@ import bdiff_core.model (
   FileSummary,
   LoadedFileDiff,
   ParsedPatch,
+  ReviewNote,
 )
 
 import bdiff_core.patch (format_pr_title, parse_patch)
-import bdiff_core.review (resolve_conflict_block)
+import bdiff_core.review (PrReviewEvent, build_pr_review_payload, comment_count, resolve_conflict_block)
 
 import bdiff_core.source (
   SourceError,
@@ -25,9 +26,10 @@ import bdiff_core.source (
   worktree_file_path,
 )
 
-import bdiff_core.state (AppState, apply_loaded_diff, apply_session)
+import bdiff_core.state (AppState, apply_loaded_diff, apply_persisted_review, apply_session, snapshot_review)
 import bdiff_shell.cli (CliOptions, ReloadBackend)
 
+import std.json (Cursor)
 import std.sys (
   Command,
   Exit,
@@ -42,7 +44,6 @@ import std.sys (
   write_text,
 )
 
-import std.tasks (Tasks)
 import std.text (from_utf8_lossy)
 
 --- Failure executing a Git staging/unstaging, conflict resolution, PR, or CLI fallback operation.
@@ -95,7 +96,8 @@ pub def pipe_to_cmd(program : str, move args : Vec str, cwd, payload : str) -> R
     try PipeChild.close(move child)?
     catch
       IoError { kind, path } -> return .Err("${program} failed (${path}): ${kind.message()}")
-  if out.status == Exit.Code { code = 0 } then .Ok("")
+  if out.status == Exit.Code { code = 0 } then
+    if write_err is .Some(err) then .Err(err.clone()) else .Ok(move out.stdout)
   else
     let detail = out.stderr.trim()
     let fallback = out.stdout.trim()
@@ -180,6 +182,12 @@ def git_diff_flags(mut args : Vec str, opts : DiffOpts) =
   if opts.ignore_blank then args.push("--ignore-blank-lines")
   if opts.algo == .Minimal then args.push("--minimal")
 
+def git_patch(cwd, title : str, target : DiffTarget, raw : [u8]) -> ParsedPatch =
+  let parsed = parse_patch(title, raw)
+  parsed.session.target = target.clone()
+  parsed.session.repo_root = cwd.clone()
+  parsed
+
 --- Fallback diff loader invoking the system `git` CLI (for `--git-cli`, reftable, or unborn repos).
 pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> ParsedPatch
   needs Process
@@ -225,7 +233,7 @@ pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> Pa
       IoError { kind, path } ->
         fail GitOpError.Failed { message = "git CLI failed (${path}): ${kind.message()}" }
   if out.status == Exit.Code { code = 0 } or out.status == Exit.Code { code = 1 } then
-    return parse_patch(title, out.stdout)
+    return git_patch(cwd, title, target, out.stdout)
   let detail = from_utf8_lossy(out.stderr).trim()
   if subcmd == "diff" and (target is .WorkingTree | .WorkingTreeTracked) then
     let retry_args : Vec str = ["-C", cwd.clone(), "diff", "--no-color", "-M"]
@@ -243,7 +251,7 @@ pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> Pa
       catch
         IoError { .. } -> fail GitOpError.Failed { message = detail }
     if out2.status == Exit.Code { code = 0 } or out2.status == Exit.Code { code = 1 } then
-      return parse_patch(title, out2.stdout)
+      return git_patch(cwd, title, target, out2.stdout)
   fail GitOpError.Failed { message = if detail.is_empty() then "git CLI exited with error" else detail }
 
 def fetch_pr_diff_bytes(cwd, reference : str) -> Result (Vec u8) str
@@ -265,41 +273,42 @@ def fetch_pr_diff_bytes(cwd, reference : str) -> Result (Vec u8) str
     return .Err(if detail.is_empty() then "gh pr diff failed for '${reference}'" else detail)
   .Ok(move diff_out.stdout)
 
-def fetch_pr_meta_json(cwd, reference : str) -> str
+def fetch_pr_meta_json(cwd, reference, fields : str) -> Result str str
   needs Process =
   let meta_cmd = Command {
     program = "gh",
-    args = ["pr", "view", reference.clone(), "--json", "number,title,headRefName,baseRefName"],
+    args = ["pr", "view", reference.clone(), "--json", fields.clone()],
     cwd = cwd.clone(),
     stdout = Stream.Capture,
     stderr = Stream.Capture,
     timeout_ns = 10_000_000_000u64,
   }
   case try run_bytes(meta_cmd, 0) of
-    .Ok(mo) if mo.status == Exit.Code { code = 0 } -> from_utf8_lossy(mo.stdout)
-    _ -> ""
+    .Ok(mo) if mo.status == Exit.Code { code = 0 } -> .Ok(from_utf8_lossy(mo.stdout))
+    .Ok(mo) -> .Err("gh pr view failed: ${from_utf8_lossy(mo.stderr).trim()}")
+    .Err(IoError { kind, .. }) -> .Err("gh pr view failed: ${kind.message()}")
 
---- Loads a GitHub pull request diff via `gh pr diff` and `gh pr view --json` running in parallel.
+--- Read the head before the diff. A push during download must not pair an old diff
+--- with a newer head that would then pass the submission check.
 pub def load_pr_patch(cwd, reference : str) -> ParsedPatch
-  needs Process, Tasks
+  needs Process
   fails GitOpError =
   if reference.is_empty() or reference.starts_with("-") then
     fail GitOpError.Failed { message = "invalid PR reference: ${reference}" }
-  let c1 = cwd.clone()
-  let r1 = reference.clone()
-  let c2 = cwd.clone()
-  let r2 = reference.clone()
-  let (diff_res, meta_json) = scope
-    let t_diff = fork fetch_pr_diff_bytes(c1, r1)
-    let t_meta = fork fetch_pr_meta_json(c2, r2)
-    (t_diff.join_ok(), t_meta.join_ok())
-  case move diff_res of
-    .Ok(raw)  -> parse_patch(format_pr_title(meta_json, reference), raw)
+  let meta = fetch_pr_meta_json(cwd, reference, "number,title,headRefName,baseRefName,url,headRefOid").ok() ?? ""
+  case fetch_pr_diff_bytes(cwd, reference) of
+    .Ok(raw) ->
+      let parsed = parse_patch(format_pr_title(meta, reference), raw)
+      let url = json_field(meta, "url") ?? reference.clone()
+      if pr_endpoint(meta) is .Some(endpoint) then parsed.session.pr_head = endpoint.head.clone()
+      parsed.session.target = .PullRequest { reference = url }
+      parsed.session.repo_root = cwd.clone()
+      parsed
     .Err(msg) -> fail GitOpError.Failed { message = msg }
 
 --- Opens the initial session for `target` with tracked-first working tree loading and automatic fallbacks.
 pub def open_initial_session(cwd : str, target : DiffTarget, options : CliOptions) -> Result InitialSession str
-  needs Fs, Process, Tasks =
+  needs Fs, Process =
   case target of
     .PatchFile { path } ->
       return case try load_patch_file(path) of
@@ -460,3 +469,78 @@ pub def watch_fingerprint(app : AppState) -> u64
       h = mix_stat_path(h, new_path)
     _ -> ()
   if h == 0 then 1u64 else h
+
+def json_field(text, field : str) -> Option str =
+  let value = Cursor.new(text).field(field) ?? return .None
+  (try value.as_str()).ok()
+
+record PrEndpoint
+  host : str
+  path : str
+  head : str
+  deriving Eq, Show
+
+def pr_endpoint(meta : str) -> Option PrEndpoint =
+  let url = json_field(meta, "url") ?? return .None
+  let head = json_field(meta, "headRefOid") ?? return .None
+  let number = Cursor.new(meta).field("number") ?? return .None
+  let n = number.as_u64() ?? return .None
+  let parts = url.split("/")
+  if parts.len() != 7 or parts[0] != "https:" or not parts[1].is_empty() or parts[5] != "pull" or parts[6] != "${n}" then return .None
+  if head.is_empty() or n == 0 then return .None
+  for i in 2u64..5u64
+    if parts[i].is_empty() or parts[i] == "." or parts[i] == ".." then return .None
+    for ch in parts[i].chars()
+      if not ((ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 45 or ch == 46 or ch == 95) then return .None
+  .Some(PrEndpoint { host = parts[2].clone(), path = "repos/${parts[3]}/${parts[4]}/pulls/${n}/reviews", head })
+
+pub record SubmittedReview
+  pub url : str
+  pub id : u64
+  pub comments : u64
+  pub skipped : u64
+  deriving Eq, Show
+
+--- Only called for a confirmed modal. Pin to the reviewed head and never retry a POST.
+pub def submit_pr_review(reference : str, event : PrReviewEvent, body : str, notes : Vec ReviewNote, expected_head : str = "") -> Result SubmittedReview str
+  needs Process =
+  if reference.is_empty() or reference.starts_with("-") then return .Err("Invalid PR reference")
+  let meta = case fetch_pr_meta_json(".", reference, "number,url,headRefOid") of
+    .Ok(text) -> text
+    .Err(msg) -> return .Err(msg)
+  let target = pr_endpoint(meta) ?? return .Err("Invalid gh pr view response")
+  if not expected_head.is_empty() then
+    if expected_head != target.head or json_field(meta, "url") != .Some(reference.clone()) then
+      return .Err("PR changed. Reopen before submitting")
+  let payload = build_pr_review_payload(target.head, event, body, notes)
+  let args : Vec str = ["api", "--method", "POST", target.path.clone(), "--input", "-", "--hostname", target.host.clone()]
+  case pipe_to_cmd("gh", move args, ".", payload) of
+    .Err(msg) -> .Err("gh api: ${msg}")
+    .Ok(response) ->
+      let url = json_field(response, "html_url") ?? ""
+      let id = case try Cursor.new(response).field("id") of
+        .Ok(value) -> value.as_u64() ?? 0
+        _ -> 0
+      if url.is_empty() and id == 0 then return .Err("Check GitHub. Missing review ID in response")
+      let comments = comment_count(notes)
+      .Ok(SubmittedReview { url, id, comments, skipped = notes.len() - comments })
+
+pub def submit_confirmed_review(mut app : AppState, reference : str, event : PrReviewEvent, body : str)
+  needs Process =
+  if app.session.pr_head.is_empty() then
+    app.status_msg = "Unknown PR head. Reopen before submitting"
+    return
+  case submit_pr_review(reference, event, body, app.notes, app.session.pr_head) of
+    .Err(msg) -> app.status_msg = msg
+    .Ok(result) ->
+      let link = if result.id > 0 then "#${result.id}" else result.url
+      let skipped = if result.skipped > 0 then " · ${result.skipped} skipped" else ""
+      let label = if result.comments == 1 then "comment" else "comments"
+      app.status_msg = "Sent ${link} · ${result.comments} ${label}${skipped}"
+
+test "review endpoint uses the PR identity and rejects inconsistent metadata" =
+  let meta = "{\"number\":7,\"url\":\"https://github.com/a/b/pull/7\",\"headRefOid\":\"abcd\"}"
+  assert pr_endpoint(meta) == .Some(PrEndpoint { host = "github.com", path = "repos/a/b/pulls/7/reviews", head = "abcd" })
+  assert pr_endpoint(meta.replace("/7", "/8")).is_none()
+  assert pr_endpoint(meta.replace("/b/", "/../")).is_none()
+  assert pr_endpoint("bad").is_none()

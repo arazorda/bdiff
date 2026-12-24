@@ -133,6 +133,7 @@ priv struct FileAcc {
     priv has_old_hdr: bool = false
     priv is_binary: bool = false
     priv in_binary_body: bool = false
+    priv index_line: str = ""
     priv similarity: u8 = 0
     priv old_mode: u32 = 0
     priv new_mode: u32 = 0
@@ -168,6 +169,7 @@ priv fn flush_file(move acc: FileAcc, mut summaries: Vec<bdiff_core.model.FileSu
         }
     }
     if acc.has_old_hdr { loaded.labels = .Some((acc.old_label, acc.new_label)) }
+    if acc.is_binary { loaded.source_fingerprint = move acc.index_line }
     summaries.push(bdiff_core.model.FileSummary { path, status, added: acc.added, deleted: acc.deleted, is_binary: acc.is_binary, old_mode: acc.old_mode, new_mode: acc.new_mode, old_path, similarity: acc.similarity })
     diffs.push(move loaded)
 }
@@ -205,7 +207,7 @@ pub fn parse_patch(title: str, raw: [u8]) -> bdiff_core.model.ParsedPatch {
                     let (old_p, new_p) = parse_diff_git_paths(line[11..line.len])
                     acc = FileAcc { active: true, old_path: old_p, new_path: new_p }
                 } else if acc.active && !acc.in_binary_body {
-                    if starts_with(line, b"new file mode ") {
+                    if starts_with(line, b"index ") { acc.index_line = std.text.from_utf8_lossy(line) } else if starts_with(line, b"new file mode ") {
                         acc.status = .Added
                         acc.new_mode = parse_radix(line[14..line.len], 8, 0).to_u32()
                     } else if starts_with(line, b"deleted file mode ") {

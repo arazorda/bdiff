@@ -320,6 +320,7 @@ priv fn draw_overlay(s: bdiff_core.state.AppState, term_cols: u64, term_rows: u6
             draw_picker_modal(s, term_cols, term_rows, kind == .Files, query, cursor, hits, mut v)
         }
         .Search { query } => draw_search_bar(s, term_cols, term_rows, query, mut v),
+        .SubmitPrReview { event, body } => draw_submit_review(s, term_cols, term_rows, event, body, mut v),
         .NoteEditor { old_line, new_line, end_line, body } => {
             draw_note_editor(s, term_cols, term_rows, old_line, new_line, end_line, body, mut v)
         }
@@ -340,7 +341,7 @@ priv fn draw_help_modal(s: bdiff_core.state.AppState, term_cols: u64, term_rows:
     let max_h = if term_rows > 2 { term_rows - 2 } else { term_rows }
     let modal_h = if max_h < 20 { max_h } else { 20 }
     let left_items: Vec<(str, str)> = [("NAVIGATION", ""), ("j / k, ↑ / ↓", "Move cursor (scrolloff)"), ("d / u, PgDn/Up", "Half-page scroll"), ("gg / G", "Jump top / bottom"), ("]c / [c", "Next / prev hunk"), ("]f / [f, } / {", "Next / prev file"), ("Tab / Enter", "Switch pane / open"), ("", ""), ("VIEW & LAYOUT", ""), ("s / w", "Split view / soft wrap"), ("I / #", "Intraline / line numbers"), ("h / l / 0", "Horizontal scroll / reset"), ("b / < / >", "Toggle / resize sidebar"), ("W / A / t", "Whitespace / minimal / theme"), ("e / E", "Expand gap / expand all")]
-    let right_items: Vec<(str, str)> = [("SEARCH & JUMP", ""), ("Ctrl+P / f", "Fuzzy file picker"), ("Space / :", "Command palette"), ("/  n / N  Esc", "Search / next / clear"), ("", ""), ("REVIEW & SELECTION", ""), ("V / y / Esc", "Visual select / copy / clear"), ("v / ]v / U", "Viewed / next / unviewed only"), ("c / M", "Inline note / export Markdown"), ("Y", "Copy current hunk (OSC 52)"), ("a / x", "Stage / unstage hunk"), ("1 / 2 / 3", "Conflict: ours / theirs / both"), ("r / ? / q", "Reload / help / quit"), ("", "")]
+    let right_items: Vec<(str, str)> = [("SEARCH & JUMP", ""), ("Ctrl+P / f", "Fuzzy file picker"), ("Space / :", "Command palette"), ("/  n / N  Esc", "Search / next / clear"), ("", ""), ("REVIEW & SELECTION", ""), ("V / y / Esc", "Visual select / copy / clear"), ("v / ]v / U", "Viewed / next / unviewed only"), ("c / M", "Inline note / export Markdown"), ("P", "Submit GitHub PR review"), ("Y", "Copy current hunk (OSC 52)"), ("a / x", "Stage / unstage hunk"), ("1 / 2 / 3", "Conflict: ours / theirs / both"), ("r / ? / q", "Reload / help / quit"), ("", "")]
     v.overlay("help_modal", tui.Overlay { width: .fixed(modal_w.to_u16()), height: .fixed(modal_h.to_u16()), background: ov_bg, border: tui.Border.Rounded, border_color: ov_border, padding: tui.Insets.x(1), anchor: tui.Anchor.Center, backdrop: true, trap_focus: false }, { mut v =>
         v.row(width: .Fill, height: .fixed(1)) { mut v =>
             v.text("bdiff v${bdiff_core.model.VERSION} · Keybindings", foreground: accent, bold: true)
@@ -609,6 +610,7 @@ priv fn draw_inline_note(note: bdiff_core.model.ReviewNote, num_w: u64, th: bdif
     }
     v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), foreground: c(th.fg), background: c(th.note_bg) }, { mut v =>
         v.span(repeat_spaces(1 + number_cols(num_w) * 2), tui.Style { foreground: nb })
+        if note.outdated { v.span("[outdated] ", tui.Style { foreground: c(th.status_modified), bold: true }) }
         v.span(tag, tui.Style { foreground: nb, bold: true })
         v.span(sanitize_single_line(note.body), tui.Style { foreground: c(th.fg), italic: true })
     })
@@ -1079,6 +1081,8 @@ priv fn draw_footer(s: bdiff_core.state.AppState, chord: bdiff_tui.keys.KeyBuffe
                 v.span(lbl, lbl_st)
             }
         })
+        let stale = bdiff_core.review_store.outdated_count(s.notes)
+        if stale > 0 { v.text("${stale} outdated", foreground: c(th.status_modified), bold: true) }
         if !s.status_msg.is_empty() {
             v.text(ui.tokens.fit(sanitize_single_line(s.status_msg), 40, .Right), foreground: c(th.status_modified), bold: true)
         } else {
@@ -1183,4 +1187,28 @@ pub fn sanitize_code_line(s: str, tab_width: u64 = 4) -> str {
     let r#buf = std.bytes.Bytes.with_capacity(expanded.len())
     terminal.push_sanitized(mut r#buf, expanded, false)
     std.bytes.Bytes.into_str_lossy(move r#buf)
+}
+
+priv fn draw_submit_review(s: bdiff_core.state.AppState, cols: u64, rows: u64, event: bdiff_core.review.PrReviewEvent, body: str, mut v: tui.View<UiMsg>) {
+    let target = match s.session.target {
+        .PullRequest { reference } => sanitize_single_line(reference),
+        _ => return,
+    }
+    let th = s.theme
+    let accent = c(th.accent)
+    let fg = c(th.fg)
+    let muted = c(th.fg_muted)
+    let count = bdiff_core.review.comment_count(s.notes)
+    let summary = bdiff_core.review.review_summary(event, body, count)
+    let width = if cols > 80 { 76 } else if cols > 4 { cols - 2 } else { cols }
+    v.overlay("submit_review", tui.Overlay { width: .fixed(width.to_u16()), height: .fixed(8u16), background: c(th.overlay_bg), border: tui.Border.Rounded, border_color: accent, padding: tui.Insets.x(1), anchor: tui.Anchor.Center, backdrop: true, trap_focus: false }, { mut v =>
+        v.text("Submit PR review to GitHub", foreground: accent, bold: true)
+        v.text(target, width: .Fill, foreground: fg, cut: .Left)
+        v.text(bdiff_core.review.review_counts(s.notes), foreground: if count < s.notes.len() { c(th.status_modified) } else { muted })
+        v.text("↑/↓  ${event.label()}", foreground: accent, bold: true)
+        let preview = if summary.is_empty() { "Summary…" } else { sanitize_single_line(summary) }
+        v.text("> ${preview}▏", width: .Fill, foreground: if body.is_empty() { muted } else { fg }, cut: .Left)
+        v.text("Enter or Ctrl+S submit · Esc cancel", foreground: muted)
+    })
+    v.on_backdrop_click(.Act { action: .CloseOverlay })
 }

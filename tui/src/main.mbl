@@ -4,6 +4,7 @@ module bdiff_tui
 import bdiff_core.highlight (Theme)
 import bdiff_core.model (ParsedPatch)
 import bdiff_core.patch (parse_patch)
+import bdiff_core.review_session (ReviewStore, flush_review, open_review)
 import bdiff_core.source (load_untracked_files, resolve_local_path)
 
 import bdiff_core.state (
@@ -36,6 +37,7 @@ import bdiff_shell.ops (
   open_initial_session,
   reload_app_session,
   resolve_conflict_file,
+  submit_confirmed_review,
 )
 
 import bdiff_tui.apply (run_apply)
@@ -55,6 +57,7 @@ import ui.tokens (Theme as TokenTheme)
 
 --- Mutable state carried through the `tui.run` event loop.
 pub record ShellState
+  pub reviews : ReviewStore = ReviewStore {}
   pub cwd        : str
   pub app        : AppState
   pub backend    : ReloadBackend = .Native
@@ -125,7 +128,10 @@ def try_reopen_stdin_tty() -> bool
 
 def run_effect(mut sh : ShellState, move eff : Effect) -> TuiAction
   needs Fs, Stdio, Process =
-  case move eff of
+  let result = case move eff of
+    .SubmitPrReview { reference, event, body } ->
+      submit_confirmed_review(mut sh.app, reference, event, body)
+      TuiAction.Redraw
     .None -> TuiAction.Redraw
     .Quit -> TuiAction.Quit
     .LoadFile { idx } ->
@@ -151,18 +157,20 @@ def run_effect(mut sh : ShellState, move eff : Effect) -> TuiAction
     .Reload ->
       reload_app_session(mut sh.app, sh.cwd, sh.backend, "Reloaded")
       TuiAction.Redraw
+  flush_review(sh.reviews, mut sh.app)
+  result
 
 def run_untracked_scan(repo_root : str, rx_ch : Channel UiMsg, waker : Waker)
   needs Fs, TermWakeSys =
   case try load_untracked_files(repo_root) of
     .Ok(files) ->
-      if not files.is_empty() then
-        let _ = rx_ch.try_send(.UntrackedLoaded { files })
-        let _ = waker.wake()
+      let _ = rx_ch.try_send(.UntrackedLoaded { files })
+      let _ = waker.wake()
     .Err(_) -> ()
 
 def launch_tui(mut sh : ShellState, options : CliOptions, enable_watch, async_untracked : bool) -> u8
   needs Fs, Env, Stdio, Process, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
+  sh.reviews = open_review(mut sh.app, async_untracked)
   configure_app(mut sh.app, options)
   sh.app.watching = enable_watch
   let title = "bdiff — ${sanitize_single_line(sh.app.session.title)}"
@@ -238,7 +246,8 @@ def run_tui_loop(
           let added = merge_untracked_files(mut st.app, move files)
           if added and not has_active_diff(st.app) and not st.app.session.files.is_empty() then
             load_file_into_app(mut st.app, st.app.selected_file)
-          if added then TuiAction.Redraw else TuiAction.None
+          flush_review(st.reviews, mut st.app)
+          TuiAction.Redraw
         .WatchChanged ->
           let eff = request_reload(mut st.app)
           if eff is .Reload then run_effect(mut st, move eff) else TuiAction.None,

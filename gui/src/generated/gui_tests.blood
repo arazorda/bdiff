@@ -326,3 +326,48 @@ test "gui directory watch detects first nested edits on either side and reloads 
         assert st.app.session.files.is_empty()
     }
 }
+
+test "gui displays stale review badges and exposes a cancellable PR confirmation with event cycling" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let d = bdiff_core.model.LoadedFileDiff { path: "a", rows: [bdiff_core.model.DiffRow.added(1, "new")] }
+        let app = bdiff_core.state.AppState.from_patch(bdiff_core.model.DiffSession { title: "PR #9", repo_root: "/repo", target: .PullRequest { reference: "9" }, files: [bdiff_core.model.FileSummary { path: "a", status: .Added }] }, [move d])
+        app.notes.push(bdiff_core.model.ReviewNote { file_path: "a", new_line: .Some(1), body: "stale", outdated: true })
+        let st = bdiff_gui.GuiState { cwd: "/repo", app }
+        let scene = ui.Scene.open<bdiff_gui.keys.UiMsg>(256, 1280.0, 820.0)
+        scene.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, draw_state)
+        let chrome = ui.key("root").child("chrome")
+        let rows = chrome.child("body").child("diff_pane").child("diff_rows")
+        assert scene.rect_of(rows.child("note_0").child("outdated")).is_some()
+        assert scene.rect_of(chrome.child("status").child("stale")).is_some()
+        scene.input_with(mut st, .Key { key: .Char { ch: 80 }, mods: ui.Mods { shift: true } }, draw_state, { mut s, move msg, move cmds =>
+            bdiff_gui.handle_msg(mut s, move msg, mut cmds)
+            move cmds
+        })
+        assert (st.app.overlay is .SubmitPrReview { event: .Comment, .. })
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, draw_state)
+        let card = ui.key("root").child("review_bg").child("center").child("submit_review")
+        assert scene.rect_of(card.child("count")).is_some()
+        assert scene.rect_of(card.child("summary")).is_some()
+        assert scene.rect_of(card.child("actions").child("submit")).is_some()
+        scene.input_with(mut st, .Activate { id: card.child("event").child("cycle") }, draw_state, { mut s, move msg, move cmds =>
+            bdiff_gui.handle_msg(mut s, move msg, mut cmds)
+            move cmds
+        })
+        assert (st.app.overlay is .SubmitPrReview { event: .Approve, .. })
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, draw_state)
+        scene.input_with(mut st, .Key { key: .Escape }, draw_state, { mut s, move msg, move cmds =>
+            bdiff_gui.handle_msg(mut s, move msg, mut cmds)
+            move cmds
+        })
+        assert st.app.overlay == .None
+        let _ = bdiff_core.state.update(mut st.app, .OpenCommandPalette)
+        let _ = bdiff_core.state.update(mut st.app, .SetOverlayText { text: "Submit PR review to GitHub" })
+        assert bdiff_core.state.update(mut st.app, .OverlayConfirm) == .None
+        assert (st.app.overlay is .SubmitPrReview { event: .Comment, .. })
+        let _ = bdiff_core.state.update(mut st.app, .SetOverlayText { text: "Summary" })
+        assert (bdiff_core.state.update(mut st.app, .OverlayConfirm) == .SubmitPrReview { reference: "9", event: .Comment, body: "Summary" })
+        assert st.app.overlay == .None
+    }
+}

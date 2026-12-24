@@ -93,6 +93,7 @@ pub def register_keys(s : AppState, chord : u8, mut v : View UiMsg) =
       bind_shifted(mut v, 'U', .Act { action = .ToggleUnviewedFilter })
       bind_shifted(mut v, '?', .Act { action = .OpenHelp })
       bind_char(mut v, 'c', none, .Act { action = .OpenNoteEditor })
+      if s.session.target is .PullRequest { .. } then bind_shifted(mut v, 'P', .Act { action = .OpenSubmitPrReview })
       bind_shifted(mut v, 'M', .Act { action = .ExportNotesMarkdown })
       bind_char(
         mut v,
@@ -124,6 +125,12 @@ pub def register_keys(s : AppState, chord : u8, mut v : View UiMsg) =
       bind_char(mut v, 'q', none, .Act { action = .Quit })
       bind_char(mut v, 'w', cmd, .Act { action = .Quit })
       bind_char(mut v, 'q', cmd, .Act { action = .Quit })
+    .SubmitPrReview { .. } ->
+      v.key(.Escape, none, .Act { action = .CloseOverlay })
+      v.key(.Enter, none, .Act { action = .OverlayConfirm })
+      bind_char(mut v, 's', Mods { ctrl = true }, .Act { action = .OverlayConfirm })
+      v.key(.Down, none, .Act { action = .OverlayDown })
+      v.key(.Up, none, .Act { action = .OverlayUp })
     .Picker { .. } ->
       v.key(.Escape, none, .Act { action = .CloseOverlay })
       v.key(.Enter, none, .Act { action = .OverlayConfirm })

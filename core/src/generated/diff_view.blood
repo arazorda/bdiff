@@ -534,13 +534,18 @@ priv fn visible_gaps(cmp: diff.Comparison, a: [u8], b: [u8], context: u64) -> Ve
 /// context gaps using configurable whitespace and algorithm `opts`.
 pub fn build_file_diff_with(path: str, old_bytes: [u8], new_bytes: [u8], context: u64, opts: bdiff_core.model.DiffOpts) -> bdiff_core.model.LoadedFileDiff {
     if diff.is_binary(old_bytes) || diff.is_binary(new_bytes) {
-        if std.bytes.eq(old_bytes, new_bytes) { return bdiff_core.model.LoadedFileDiff.notice(path, "No text differences") }
-        return bdiff_core.model.LoadedFileDiff.binary(path)
+        let d = if std.bytes.eq(old_bytes, new_bytes) { bdiff_core.model.LoadedFileDiff.notice(path, "No text differences") } else { bdiff_core.model.LoadedFileDiff.binary(path) }
+        d.source_fingerprint = bdiff_core.review_store.content_fingerprint(old_bytes, new_bytes)
+        return d
     }
     let lib_opts = comparison_options(opts)
     let (base, cmp) = compare_lines(old_bytes, new_bytes, lib_opts, context)
     let st = if opts.ignore_blank { cmp.visible_stats(old_bytes, new_bytes) } else { diff.stats(cmp.edits.view_of()) }
-    if st.added == 0 && st.deleted == 0 { return bdiff_core.model.LoadedFileDiff.notice(path, "No text differences") }
+    if st.added == 0 && st.deleted == 0 {
+        let d = bdiff_core.model.LoadedFileDiff.notice(path, "No text differences")
+        d.source_fingerprint = bdiff_core.review_store.content_fingerprint(old_bytes, new_bytes)
+        return d
+    }
     let old_offsets = compute_line_offsets(old_bytes)
     let new_offsets = compute_line_offsets(new_bytes)
     let old_n = offset_line_count(old_offsets)

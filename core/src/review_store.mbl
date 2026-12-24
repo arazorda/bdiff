@@ -1,0 +1,127 @@
+--- Versioned local review snapshots. Only directory resolution and file I/O need capabilities.
+module bdiff_core.review_store
+
+import bdiff_core.model (DiffSession, LoadedFileDiff, ReviewNote)
+import git (ObjectFormat, ObjectKind, Oid)
+import std.sys (Env, Fs, IoError)
+
+pub record ViewedEntry
+  pub path : str
+  pub fingerprint : str
+  deriving Eq, Show, std.Json
+
+pub record PersistedReview
+  pub schema_version : u64 = 1
+  pub session_key : str
+  pub viewed_files : Vec ViewedEntry = []
+  pub notes : Vec ReviewNote = []
+  deriving Eq, Show, std.Json
+
+pub def serialize_review(review : PersistedReview) -> str = std.json.encode(review)
+
+pub def parse_review(text : str) -> Option PersistedReview =
+  -- A missing version is not a v1 document even though new records default to v1.
+  let version = std.json.Cursor.new(text).field("schema_version") ?? return .None
+  if (version.as_u64() ?? 0) != 1 then return .None
+  case try std.json.decode @PersistedReview(text) of
+    .Ok(r) if not r.session_key.is_empty() -> .Some(move r)
+    _ -> .None
+
+def digest(bytes : [u8]) -> str =
+  Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, bytes).to_hex()
+
+--- Encode components separately so paths and revisions containing delimiters cannot alias.
+pub def review_session_key(session : DiffSession) -> str
+  needs Fs =
+  let root = if session.repo_root.is_empty() then "." else session.repo_root
+  let canonical = Fs.resolve(root) ?? std.path.normalize(root)
+  if session.target is .PullRequest { .. } then
+    let repo : Option git.Repo = try git.open(canonical)
+    if repo is .Some(r) and not r.root.is_empty() then canonical = r.root.clone()
+  let parts : Vec str = [canonical]
+  let target : Vec str = case session.target of
+    .WorkingTree -> ["working"]
+    .WorkingTreeTracked -> ["tracked"]
+    .Staged -> ["staged"]
+    .Commit { rev } -> ["commit", rev.clone()]
+    .Range { from, to } -> ["range", from.clone(), to.clone()]
+    .MergeBase { from, to } -> ["merge-base", from.clone(), to.clone()]
+    .FilePair { old_path, new_path } -> ["pair", old_path.clone(), new_path.clone()]
+    .DirPair { old_dir, new_dir, follow_symlinks } ->
+      ["dir-pair", old_dir.clone(), new_dir.clone(), if follow_symlinks then "follow" else "links"]
+    .PatchFile { path } -> ["patch", Fs.resolve(path) ?? path.clone()]
+    .PatchStdin -> ["stdin"]
+    .PullRequest { reference } -> ["pr", reference.clone()]
+  for part in move target
+    parts.push(move part)
+  std.json.encode(parts)
+
+pub def review_directory() -> str
+  needs Env =
+  if Env.var("BDIFF_STATE_DIR") is .Some(dir) and not dir.is_empty() then return dir.clone()
+  if Env.var("XDG_STATE_HOME") is .Some(dir) and not dir.is_empty() then return std.path.join(dir, "bdiff/reviews")
+  if Env.var("HOME") is .Some(dir) and not dir.is_empty() then return std.path.join(dir, ".local/state/bdiff/reviews")
+  ""
+
+pub def review_path(dir, key : str) -> str =
+  std.path.join(dir, "${digest(key)}.json")
+
+pub def load_review(dir, key : str) -> Option PersistedReview
+  needs Fs =
+  if dir.is_empty() then return .None
+  let raw = Fs.read_regular_bounded(review_path(dir, key), 67_108_864) ?? return .None
+  let text = raw.to_str() ?? return .None
+  case parse_review(text) of
+    .Some(r) if r.session_key == key -> .Some(move r)
+    _ -> .None
+
+pub def save_review(dir : str, review : PersistedReview)
+  needs Fs
+  fails IoError =
+  Fs.make_dir_all(dir)?
+  Fs.write_atomic(review_path(dir, review.session_key), serialize_review(review))?
+
+pub def content_fingerprint(old_bytes, new_bytes : [u8]) -> str =
+  "${digest(old_bytes)}:${digest(new_bytes)}"
+
+--- Native diffs retain full source bytes. For parsed patches use the actual diff rows,
+--- excluding syntax highlighting and other presentation state.
+pub def file_fingerprint(d : LoadedFileDiff) -> str =
+  if not d.source_fingerprint.is_empty() then return d.source_fingerprint.clone()
+  if not d.raw_old.is_empty() or not d.raw_new.is_empty() then
+    return content_fingerprint(d.raw_old.view_of(), d.raw_new.view_of())
+  let data = std.bytes.Bytes.new()
+  for row in d.rows
+    data.push_str("${std.text.show(row.kind)}:${row.old_line ?? 0}:${row.new_line ?? 0}:${row.text.len()}:")
+    data.push_str(row.text)
+  digest(data.view_of())
+
+--- Returns true when an old mark was invalidated.
+pub def reconcile_viewed(mut entries : Vec ViewedEntry, loaded : LoadedFileDiff) -> bool =
+  for i in 0u64..entries.len()
+    if entries[i].path == loaded.path then
+      if entries[i].fingerprint == file_fingerprint(loaded) then return false
+      entries = [e.clone() for e in entries if e.path != loaded.path]
+      return true
+  false
+
+pub def reconcile_notes(mut notes : Vec ReviewNote, loaded : LoadedFileDiff) -> bool =
+  let changed = false
+  for note in mut notes
+    if note.file_path != loaded.path then continue
+    let found = for row in loaded.rows
+      if row.old_line.is_none() and row.new_line.is_none() then continue
+      if row.old_line == note.old_line and row.new_line == note.new_line and
+         (note.anchor_text.is_empty() or note.anchor_text == row.text) then break true
+    else false
+    let stale = not found
+    if note.outdated != stale then
+      note.outdated = stale
+      changed = true
+  changed
+
+pub def outdated_count(notes : Vec ReviewNote) -> u64 =
+  notes.fold(0u64) \(n, note) -> if note.outdated then n + 1 else n
+
+pub def prune_outdated(mut notes : Vec ReviewNote) =
+  notes = [n.clone() for n in notes if not n.outdated]

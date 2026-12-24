@@ -54,6 +54,9 @@ pub fn map_event(mut r#buf: KeyBuffer, ev: terminal.Event, overlay: bdiff_core.s
                     r#buf.pending = .None
                     map_help_key(code, mods)
                 }
+                .SubmitPrReview { .. } if is_ctrl_only(mods) && (code == 115 || code == 83) || code == 19 => {
+                    .Some(.OverlayConfirm)
+                }
                 .None => map_normal_key(mut r#buf, code, mods, ctx.focus, ctx.has_search, ctx.has_visual),
                 _ => {
                     r#buf.pending = .None
@@ -189,6 +192,7 @@ priv fn map_normal_key(mut r#buf: KeyBuffer, code: u32, mods: u8, focus: bdiff_c
         '<' => .Some(.ResizeSidebar { delta: -4 }),
         '>' => .Some(.ResizeSidebar { delta: 4 }),
         'c' => .Some(.OpenNoteEditor),
+        'P' => .Some(.OpenSubmitPrReview),
         'M' => .Some(.ExportNotesMarkdown),
         'a' => .Some(.StageCurrentHunk),
         'x' => .Some(.UnstageCurrentHunk),

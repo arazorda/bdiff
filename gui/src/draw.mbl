@@ -15,6 +15,8 @@ import bdiff_core.model (
   VERSION,
 )
 
+import bdiff_core.review (PrReviewEvent, comment_count, review_counts, review_summary)
+import bdiff_core.review_store (outdated_count)
 import bdiff_core.state (
   AppState,
   active_diff,
@@ -108,7 +110,7 @@ def press_tint(base : Color, light : bool) -> Color =
 
 --- Draws the complete native GPU `bdiff` window from `AppState`, `ViewPrefs`, and active chord prefix.
 pub def draw(s : AppState, prefs : ViewPrefs, chord : u8, mut v : View UiMsg) =
-  register_keys(s, chord, mut v)
+  if s.overlay is .None | .Search { .. } then register_keys(s, chord, mut v)
   let vp = v.vp()
   let th = s.theme
   let bg = c(th.bg)
@@ -771,6 +773,7 @@ def draw_inline_note(note : ReviewNote, idx : u64, th : Theme, mut v : View UiMs
   v.row("note_${idx}", Box { w = .Fill, h = .fixed(24.0), gap = 8.0, align = .Center, style = card_st }) \(mut v) ->
     v.spacer("pad", .fixed(76.0), .fixed(1.0))
     v.rect("bar", Box { w = .fixed(3.0), h = .fixed(16.0), style = bar_st })
+    if note.outdated then v.text("outdated", "[outdated]", hdr_st)
     v.text("tag", tag, hdr_st)
     v.text("body", note.body, body_st)
 
@@ -887,6 +890,8 @@ def draw_status_bar(s : AppState, prefs : ViewPrefs, chord : u8, mut v : View Ui
   let msg_st = v.style(Style { color = .Some(c(th.status_modified)), font = Font.sized(11.0, FACE_SEMIBOLD) })
   let accent_st = v.style(Style { color = .Some(c(th.accent)), font = Font.sized(11.0, FACE_SEMIBOLD) })
   v.row("status", Box { w = .Fill, h = .fixed(STATUS_H), gap = 10.0, align = .Center, style = bar_st }) \(mut v) ->
+    let stale = outdated_count(s.notes)
+    if stale > 0 then v.text("stale", "${stale} outdated", msg_st)
     v.text("hints", "scroll/j/k · ]c/[c hunk · ]f/[f file · s split · t theme · ⌘+/- zoom · ⌘P files · Space cmds · / search · v viewed · c note · ? help · q quit", hint_st)
     v.space()
     if chord == ']' then v.text("ch", "]…", accent_st)
@@ -928,6 +933,8 @@ def draw_modal_overlay(s : AppState, vp_w, vp_h : f32, mut v : View UiMsg) =
     .Picker { kind, .. } ->
       let w : f32 = if vp_w > 640.0 then 580.0 else if vp_w > 120.0 then vp_w - 48.0 else 280.0
       ("modal_bg", if kind == .Files then "file_picker" else "cmd_palette", w, 72.0, th.overlay_border, 14.0)
+    .SubmitPrReview { .. } ->
+      ("review_bg", "submit_review", if vp_w > 640.0 then 580.0 else vp_w - 32.0, 96.0, th.accent, 16.0)
     .NoteEditor { .. } ->
       ("note_bg", "note_editor", if vp_w > 600.0 then 520.0 else 300.0, 96.0, th.note_border, 14.0)
     _ -> return
@@ -940,9 +947,12 @@ def draw_modal_overlay(s : AppState, vp_w, vp_h : f32, mut v : View UiMsg) =
     v.on_click(.Act { action = .CloseOverlay })
     v.col("center", Box { w = .Fill, h = .Fill, align = .Center, style = center_st }) \(mut v) ->
       v.col(card_key, Box { w = .fixed(card_w), h = .Hug, gap = 10.0, style = card_st }) \(mut v) ->
+        -- A blocking overlay only accepts bindings registered inside its scope.
+        register_keys(s, 0, mut v)
         case s.overlay of
           .Help -> draw_help_body(s, mut v)
           .Picker { kind, query, cursor, hits } -> draw_picker_body(s, vp_h, kind == .Files, query, cursor, hits, mut v)
+          .SubmitPrReview { event, body } -> draw_submit_review(s, event, body, mut v)
           .NoteEditor { old_line, new_line, end_line, body } -> draw_note_body(s, old_line, new_line, end_line, body, mut v)
           _ -> ()
 
@@ -955,6 +965,7 @@ def draw_help_body(s : AppState, mut v : View UiMsg) =
     ("j / k, ↑ / ↓", "Move diff cursor", "V / y / Esc", "Visual select / copy / clear"),
     ("d / u, PgDn/Up", "Half-page scroll", "v / ]v / U", "Viewed / next / unviewed only"),
     ("g / G", "Jump top / bottom", "c / M", "Inline note / export Markdown"),
+    ("P", "Submit GitHub PR review", "↑ / ↓", "Cycle review event"),
     ("]c / [c, n / N", "Next / prev hunk or match", "a / x", "Stage / unstage current hunk"),
     ("]f / [f, } / {", "Next / prev file", "1 / 2 / 3", "Conflict: ours / theirs / both"),
     ("s / w", "Split view / soft wrap", "⌘P / f", "Fuzzy file picker"),
@@ -1129,3 +1140,29 @@ def draw_note_body(
   v.row("actions", Box { w = .Fill, h = .Hug, gap = 8.0, justify = Justify.End }) \(mut v) ->
     draw_pill_btn(mut v, "cancel", "Cancel", false, th, .Act { action = .CloseOverlay })
     draw_pill_btn(mut v, "save", "Save", true, th, .Act { action = .OverlayConfirm })
+
+def draw_submit_review(s : AppState, event : PrReviewEvent, body : str, mut v : View UiMsg) =
+  let target = case s.session.target of
+    .PullRequest { reference } -> reference
+    _ -> return
+  let th = s.theme
+  let count = comment_count(s.notes)
+  let summary = review_summary(event, "", count)
+  let title = v.style(Style { color = .Some(c(th.accent)), font = Font.sized(15.0, FACE_SEMIBOLD) })
+  let normal = v.style(Style { color = .Some(c(th.fg)), font = Font.sized(13.0, FACE_REGULAR) })
+  let warning = v.style(Style { color = .Some(c(th.status_modified)), font = Font.sized(13.0, FACE_SEMIBOLD) })
+  let field = v.style(Style {
+    bg = .Some(c(th.surface)), color = .Some(c(th.fg)), border = .Some(c(th.border)),
+    border_w = 1.0, radius = 8.0, pad = Insets.xy(10.0, 6.0), font = Font.sized(13.0, FACE_REGULAR),
+  })
+  v.text("title", "Submit PR review to GitHub", title)
+  v.text("target", target, normal)
+  v.text("count", review_counts(s.notes), if count < s.notes.len() then warning else normal)
+  v.row("event", Box { w = .Fill, h = .Hug, gap = 8.0, align = .Center }) \(mut v) ->
+    draw_pill_btn(mut v, "cycle", event.label(), true, th, .Act { action = .OverlayDown })
+    v.text("hint", "Click or use ↑/↓ to change", normal)
+  v.field("summary", if summary.is_empty() then "Review summary…" else summary, body, FieldSpec { style = field }) \(move text) ->
+    UiMsg.Act { action = .SetOverlayText { text } }
+  v.row("actions", Box { w = .Fill, h = .Hug, gap = 8.0, justify = Justify.End }) \(mut v) ->
+    draw_pill_btn(mut v, "cancel", "Cancel (Esc)", false, th, .Act { action = .CloseOverlay })
+    draw_pill_btn(mut v, "submit", "Submit (Enter / Ctrl+S)", true, th, .Act { action = .OverlayConfirm })

@@ -9,6 +9,7 @@ import bdiff_core.model (
   LineEdit, LoadedFileDiff, SearchMatch, SpaceMode, SplitRow,
 )
 
+import bdiff_core.review_store (content_fingerprint)
 import std.bytes (Bytes, eq as bytes_eq, find_byte)
 import std.text (ascii_lower, from_utf8_lossy)
 
@@ -487,12 +488,16 @@ def visible_gaps(cmp : Comparison, a, b : [u8], context : u64) -> Vec ContextGap
 --- context gaps using configurable whitespace and algorithm `opts`.
 pub def build_file_diff_with(path : str, old_bytes, new_bytes : [u8], context : u64, opts : DiffOpts) -> LoadedFileDiff =
   if is_binary(old_bytes) or is_binary(new_bytes) then
-    if bytes_eq(old_bytes, new_bytes) then return LoadedFileDiff.notice(path, "No text differences")
-    return LoadedFileDiff.binary(path)
+    let d = if bytes_eq(old_bytes, new_bytes) then LoadedFileDiff.notice(path, "No text differences") else LoadedFileDiff.binary(path)
+    d.source_fingerprint = content_fingerprint(old_bytes, new_bytes)
+    return d
   let lib_opts = comparison_options(opts)
   let (base, cmp) = compare_lines(old_bytes, new_bytes, lib_opts, context)
   let st = if opts.ignore_blank then cmp.visible_stats(old_bytes, new_bytes) else stats(cmp.edits.view_of())
-  if st.added == 0 and st.deleted == 0 then return LoadedFileDiff.notice(path, "No text differences")
+  if st.added == 0 and st.deleted == 0 then
+    let d = LoadedFileDiff.notice(path, "No text differences")
+    d.source_fingerprint = content_fingerprint(old_bytes, new_bytes)
+    return d
   let old_offsets = compute_line_offsets(old_bytes)
   let new_offsets = compute_line_offsets(new_bytes)
   let old_n = offset_line_count(old_offsets)

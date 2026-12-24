@@ -7,6 +7,7 @@ priv const INIT_H: f32 = 820.0
 
 /// Runtime state for the native GPU window.
 pub struct GuiState {
+    pub reviews: bdiff_core.review_session.ReviewStore = bdiff_core.review_session.ReviewStore {}
     pub cwd: str
     pub app: bdiff_core.state.AppState
     pub backend: bdiff_shell.cli.ReloadBackend = .Native
@@ -57,6 +58,7 @@ pub fn check_watch_tick(mut st: GuiState) -> bdiff_core.state.Effect needs { std
 
 priv fn run_effect(mut st: GuiState, move eff: bdiff_core.state.Effect, mut cmds: ui.Cmds<bdiff_gui.keys.UiMsg>) needs { std.sys.Fs, std.sys.Process } {
     match move eff {
+        .SubmitPrReview { reference, event, body } => bdiff_shell.ops.submit_confirmed_review(mut st.app, reference, event, body),
         .None => (),
         .Quit => cmds.quit(),
         .LoadFile { idx } => bdiff_shell.ops.load_file_into_app(mut st.app, idx),
@@ -232,6 +234,7 @@ pub fn handle_msg(mut st: GuiState, move msg: bdiff_gui.keys.UiMsg, mut cmds: ui
             run_effect(mut st, move eff, mut cmds)
         }
     }
+    bdiff_core.review_session.flush_review(st.reviews, mut st.app)
 }
 
 priv fn draw_gui(st: GuiState, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
@@ -245,7 +248,8 @@ pub fn configure_gui(mut st: GuiState, options: bdiff_shell.cli.CliOptions) {
     sync_viewport(mut st)
 }
 
-priv fn launch_window(move st: GuiState, options: bdiff_shell.cli.CliOptions) -> u8 needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
+priv fn launch_window(move st: GuiState, options: bdiff_shell.cli.CliOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    st.reviews = bdiff_core.review_session.open_review(mut st.app, st.pending_untracked)
     configure_gui(mut st, options)
     let can_watch = !st.app.session.repo_root.is_empty() || (st.app.session.target is .FilePair { .. } | .DirPair { .. })
     let watch_ok = options.watch && can_watch
