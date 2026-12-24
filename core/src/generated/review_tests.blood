@@ -81,3 +81,52 @@ test "build_hunk_patch preserves CRLF and missing final newline for clean apply"
     let applied_nonl = diff.apply_unified(no_nl_old, no_nl_patch)?
     assert applied_nonl.into_str_lossy() == no_nl_new
 }
+
+test "trimmed edges keep file coordinates for staging and full context expansion" {
+    let edge = std.bytes.Bytes.with_capacity(4096)
+    for i in 0u64..200u64 {
+        edge.push_str("unchanged line ${i}\r\n")
+    }
+    let block = edge.into_str_lossy()
+    let old = "${block}old\r\n${block}last"
+    let next = "${block}new\r\nextra\r\n${block}last"
+    let summary = bdiff_core.model.FileSummary { path: "file.txt", status: .Modified }
+    for context in [0u64, 3u64] {
+        let d = bdiff_core.diff_view.build_file_diff("file.txt", old, next, context)
+        assert d.added == 2 && d.deleted == 1
+        assert d.hunks.len() == 1 && d.gaps.len() == 2
+        assert d.gaps[0].hidden_lines() == 200 - context
+        assert d.gaps[1].hidden_lines() == 201 - context
+        let patch = bdiff_core.review.build_hunk_patch(summary, d, 0, false) ?? ""
+        let applied = diff.apply_unified(old, patch)?
+        assert applied.into_str_lossy() == next
+        assert bdiff_core.diff_view.expand_all_gaps(mut d)
+        assert d.rows[1].text == "unchanged line 0"
+        assert d.rows[201].old_line == .Some(201)
+        assert d.rows[203].new_line == .Some(202)
+        let last = d.rows[d.rows.len() - 1]
+        assert last.text == "last" && last.old_line == .Some(402) && last.new_line == .Some(403)
+        let expanded = bdiff_core.review.build_hunk_patch(summary, d, 0, false) ?? ""
+        let reapplied = diff.apply_unified(old, expanded)?
+        assert reapplied.into_str_lossy() == next
+    }
+}
+
+test "pretrimmed insertion and deletion can have an empty side at zero context" {
+    let r#buf = std.bytes.Bytes.with_capacity(4096)
+    for i in 0u64..300u64 {
+        r#buf.push_str("common line ${i}\n")
+    }
+    let block = r#buf.into_str_lossy()
+    let summary = bdiff_core.model.FileSummary { path: "file.txt", status: .Modified }
+    for changed in (["first\n${block}", "${block}last\n"]) {
+        let insertion = bdiff_core.diff_view.build_file_diff("file.txt", block, changed, 0)
+        let deletion = bdiff_core.diff_view.build_file_diff("file.txt", changed, block, 0)
+        assert insertion.added == 1 && insertion.deleted == 0
+        assert deletion.added == 0 && deletion.deleted == 1
+        let added = diff.apply_unified(block, bdiff_core.review.build_hunk_patch(summary, insertion, 0, false) ?? "")?
+        let removed = diff.apply_unified(changed, bdiff_core.review.build_hunk_patch(summary, deletion, 0, false) ?? "")?
+        assert added.into_str_lossy() == changed
+        assert removed.into_str_lossy() == block
+    }
+}

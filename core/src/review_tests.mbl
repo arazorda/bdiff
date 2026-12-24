@@ -2,7 +2,7 @@
 module bdiff_core.review_tests
 
 import diff (apply_unified)
-import bdiff_core.diff_view (build_file_diff)
+import bdiff_core.diff_view (build_file_diff, expand_all_gaps)
 import bdiff_core.model (ConflictChoice, DiffRowKind, FileSummary, SplitRow)
 import bdiff_core.review (build_hunk_patch, has_conflict_markers, parse_conflict_file, resolve_conflict_block)
 
@@ -88,3 +88,46 @@ test "build_hunk_patch preserves CRLF and missing final newline for clean apply"
   assert no_nl_patch.contains("-beta\n\\ No newline at end of file\n+BETA\n\\ No newline at end of file\n")
   let applied_nonl = apply_unified(no_nl_old, no_nl_patch)?
   assert applied_nonl.into_str_lossy() == no_nl_new
+
+test "trimmed edges keep file coordinates for staging and full context expansion" =
+  let edge = std.bytes.Bytes.with_capacity(4096)
+  for i in 0u64..200u64
+    edge.push_str("unchanged line ${i}\r\n")
+  let block = edge.into_str_lossy()
+  let old = "${block}old\r\n${block}last"
+  let next = "${block}new\r\nextra\r\n${block}last"
+  let summary = FileSummary { path = "file.txt", status = .Modified }
+  for context in [0u64, 3u64]
+    let d = build_file_diff("file.txt", old, next, context)
+    assert d.added == 2 and d.deleted == 1
+    assert d.hunks.len() == 1 and d.gaps.len() == 2
+    assert d.gaps[0].hidden_lines() == 200 - context
+    assert d.gaps[1].hidden_lines() == 201 - context
+    let patch = build_hunk_patch(summary, d, 0, false) ?? ""
+    let applied = apply_unified(old, patch)?
+    assert applied.into_str_lossy() == next
+    assert expand_all_gaps(mut d)
+    assert d.rows[1].text == "unchanged line 0"
+    assert d.rows[201].old_line == .Some(201)
+    assert d.rows[203].new_line == .Some(202)
+    let last = d.rows[d.rows.len() - 1]
+    assert last.text == "last" and last.old_line == .Some(402) and last.new_line == .Some(403)
+    let expanded = build_hunk_patch(summary, d, 0, false) ?? ""
+    let reapplied = apply_unified(old, expanded)?
+    assert reapplied.into_str_lossy() == next
+
+test "pretrimmed insertion and deletion can have an empty side at zero context" =
+  let buf = std.bytes.Bytes.with_capacity(4096)
+  for i in 0u64..300u64
+    buf.push_str("common line ${i}\n")
+  let block = buf.into_str_lossy()
+  let summary = FileSummary { path = "file.txt", status = .Modified }
+  for changed in ["first\n${block}", "${block}last\n"]
+    let insertion = build_file_diff("file.txt", block, changed, 0)
+    let deletion = build_file_diff("file.txt", changed, block, 0)
+    assert insertion.added == 1 and insertion.deleted == 0
+    assert deletion.added == 0 and deletion.deleted == 1
+    let added = apply_unified(block, build_hunk_patch(summary, insertion, 0, false) ?? "")?
+    let removed = apply_unified(changed, build_hunk_patch(summary, deletion, 0, false) ?? "")?
+    assert added.into_str_lossy() == changed
+    assert removed.into_str_lossy() == block

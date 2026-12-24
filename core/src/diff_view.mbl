@@ -2,7 +2,7 @@
 --- interactive context expansion, and case-insensitive in-diff search (`bdiff_core.diff_view`).
 module bdiff_core.diff_view
 
-import diff (Algorithm, Edit, EditOp, Options as DiffLibOptions, Space, compare, context_gap, is_binary, stats)
+import diff (Algorithm, Comparison, Edit, EditOp, Options as DiffLibOptions, Space, compare, compare_pretrimmed, context_gap, is_binary, stats, window)
 
 import bdiff_core.model (
   AlgoMode, ContextGap, DiffOpts, DiffRow, DiffRowKind, EditKind, HunkAnchor, IntralineSpan,
@@ -250,14 +250,37 @@ pub def display_line_at(raw : [u8], offsets : Vec u64, idx : u64) -> str =
   if hi > lo and raw[hi - 1] == '\r' then hi -= 1
   from_utf8_lossy(raw[lo..hi])
 
-def convert_edits(edits : Vec Edit) -> Vec LineEdit =
-  let out : Vec LineEdit = Vec.with_capacity @LineEdit(edits.len())
-  for e in edits
+--- Keep the same context on both sides as Blood's unified diff. Normalized
+--- comparisons still need the full input to align whitespace-only changes.
+def compare_lines(a, b : [u8], opts : DiffLibOptions, context : u64) -> (u64, Comparison) =
+  if a.len + b.len < 4096 or opts.normalizes() then
+    (0u64, compare(a, b, opts, context))
+  else
+    let w = window(a, b, context_gap(context))
+    (w.base, compare_pretrimmed(a[w.start..w.a_end], b[w.start..w.b_end], opts, w, context))
+
+--- Restore full-file coordinates and join the clipped edges to adjacent
+--- context so expansion and staging see one continuous run on each side.
+def convert_edits(edits : Vec Edit, base, tail, old_n, new_n : u64) -> Vec LineEdit =
+  let n = edits.len()
+  let out : Vec LineEdit = Vec.with_capacity @LineEdit(n + 2)
+  if base > 0 and edits[0].op != EditOp.Equal then
+    out.push(LineEdit { kind = .Equal, a_start = 0, b_start = 0, a_len = base, b_len = base })
+  for i in 0u64..n
+    let e = edits[i]
     let kind : EditKind = case e.op of
       EditOp.Equal  -> .Equal
       EditOp.Delete -> .Delete
       EditOp.Insert -> .Insert
-    out.push(LineEdit { kind, a_start = e.a_start, a_len = e.a_len, b_start = e.b_start, b_len = e.b_len })
+    let before = if i == 0 and kind == EditKind.Equal then base else 0
+    let after = if i + 1 == n and kind == EditKind.Equal then tail else 0
+    out.push(LineEdit {
+      kind,
+      a_start = base + e.a_start - before, a_len = before + e.a_len + after,
+      b_start = base + e.b_start - before, b_len = before + e.b_len + after,
+    })
+  if tail > 0 and edits[n - 1].op != EditOp.Equal then
+    out.push(LineEdit { kind = .Equal, a_start = old_n - tail, b_start = new_n - tail, a_len = tail, b_len = tail })
   out
 
 def initial_gaps(raw_edits : Vec LineEdit, context : u64) -> Vec ContextGap =
@@ -368,7 +391,7 @@ pub def build_file_diff_with(path : str, old_bytes, new_bytes : [u8], context : 
       AlgoMode.Standard -> Algorithm.Standard
       AlgoMode.Minimal  -> Algorithm.Minimal,
   }
-  let cmp = compare(old_bytes, new_bytes, lib_opts, context)
+  let (base, cmp) = compare_lines(old_bytes, new_bytes, lib_opts, context)
   let st = stats(cmp.edits.view_of())
   if st.added == 0 and st.deleted == 0 then return LoadedFileDiff.notice(path, "No text differences")
   let old_offsets = compute_line_offsets(old_bytes)
@@ -376,7 +399,8 @@ pub def build_file_diff_with(path : str, old_bytes, new_bytes : [u8], context : 
   let old_n = offset_line_count(old_offsets)
   let new_n = offset_line_count(new_offsets)
   let max_line = if old_n > new_n then old_n else new_n
-  let raw_edits = convert_edits(cmp.edits)
+  let tail = old_n - base - offset_line_count(cmp.left)
+  let raw_edits = convert_edits(cmp.edits, base, tail, old_n, new_n)
   let gaps = initial_gaps(raw_edits, context)
   let (rows, hunks, split_rows) = materialize_from_gaps(old_bytes, new_bytes, old_offsets, new_offsets, raw_edits, gaps)
   LoadedFileDiff {

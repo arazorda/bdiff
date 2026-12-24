@@ -275,15 +275,38 @@ pub fn display_line_at(raw: [u8], offsets: Vec<u64>, idx: u64) -> str {
     std.text.from_utf8_lossy(raw[lo..hi])
 }
 
-priv fn convert_edits(edits: Vec<diff.Edit>) -> Vec<bdiff_core.model.LineEdit> {
-    let out: Vec<bdiff_core.model.LineEdit> = Vec.with_capacity<bdiff_core.model.LineEdit>(edits.len())
-    for e in edits {
+/// Keep the same context on both sides as Blood's unified diff. Normalized
+/// comparisons still need the full input to align whitespace-only changes.
+priv fn compare_lines(a: [u8], b: [u8], opts: diff.Options, context: u64) -> (u64, diff.Comparison) {
+    if a.len + b.len < 4096 || opts.normalizes() {
+        (0u64, diff.compare(a, b, opts, context))
+    } else {
+        let w = diff.window(a, b, diff.context_gap(context));
+        (w.base, diff.compare_pretrimmed(a[w.start..w.a_end], b[w.start..w.b_end], opts, w, context))
+    }
+}
+
+/// Restore full-file coordinates and join the clipped edges to adjacent
+/// context so expansion and staging see one continuous run on each side.
+priv fn convert_edits(edits: Vec<diff.Edit>, base: u64, tail: u64, old_n: u64, new_n: u64) -> Vec<bdiff_core.model.LineEdit> {
+    let n = edits.len()
+    let out: Vec<bdiff_core.model.LineEdit> = Vec.with_capacity<bdiff_core.model.LineEdit>(n + 2)
+    if base > 0 && edits[0].op != diff.EditOp.Equal {
+        out.push(bdiff_core.model.LineEdit { kind: .Equal, a_start: 0, b_start: 0, a_len: base, b_len: base })
+    }
+    for i in 0u64..n {
+        let e = edits[i]
         let kind: bdiff_core.model.EditKind = match e.op {
             diff.EditOp.Equal => .Equal,
             diff.EditOp.Delete => .Delete,
             diff.EditOp.Insert => .Insert,
         }
-        out.push(bdiff_core.model.LineEdit { kind, a_start: e.a_start, a_len: e.a_len, b_start: e.b_start, b_len: e.b_len })
+        let before = if i == 0 && kind == bdiff_core.model.EditKind.Equal { base } else { 0 }
+        let after = if i + 1 == n && kind == bdiff_core.model.EditKind.Equal { tail } else { 0 }
+        out.push(bdiff_core.model.LineEdit { kind, a_start: base + e.a_start - before, a_len: before + e.a_len + after, b_start: base + e.b_start - before, b_len: before + e.b_len + after })
+    }
+    if tail > 0 && edits[n - 1].op != diff.EditOp.Equal {
+        out.push(bdiff_core.model.LineEdit { kind: .Equal, a_start: old_n - tail, b_start: new_n - tail, a_len: tail, b_len: tail })
     }
     out
 }
@@ -400,7 +423,7 @@ pub fn build_file_diff_with(path: str, old_bytes: [u8], new_bytes: [u8], context
         bdiff_core.model.AlgoMode.Standard => diff.Algorithm.Standard,
         bdiff_core.model.AlgoMode.Minimal => diff.Algorithm.Minimal,
     } }
-    let cmp = diff.compare(old_bytes, new_bytes, lib_opts, context)
+    let (base, cmp) = compare_lines(old_bytes, new_bytes, lib_opts, context)
     let st = diff.stats(cmp.edits.view_of())
     if st.added == 0 && st.deleted == 0 { return bdiff_core.model.LoadedFileDiff.notice(path, "No text differences") }
     let old_offsets = compute_line_offsets(old_bytes)
@@ -408,7 +431,8 @@ pub fn build_file_diff_with(path: str, old_bytes: [u8], new_bytes: [u8], context
     let old_n = offset_line_count(old_offsets)
     let new_n = offset_line_count(new_offsets)
     let max_line = if old_n > new_n { old_n } else { new_n }
-    let raw_edits = convert_edits(cmp.edits)
+    let tail = old_n - base - offset_line_count(cmp.left)
+    let raw_edits = convert_edits(cmp.edits, base, tail, old_n, new_n)
     let gaps = initial_gaps(raw_edits, context)
     let (rows, hunks, split_rows) = materialize_from_gaps(old_bytes, new_bytes, old_offsets, new_offsets, raw_edits, gaps)
     bdiff_core.model.LoadedFileDiff { path: path.clone(), is_binary: false, added: st.added, deleted: st.deleted, max_line, rows, split_rows, hunks, raw_old: to_owned_vec(old_bytes), raw_new: to_owned_vec(new_bytes), old_offsets, new_offsets, gaps, raw_edits }
