@@ -1,0 +1,105 @@
+module bdiff_wasm.encode
+
+import bdiff_core.highlight (Theme)
+import bdiff_core.model (DiffRow, DiffRowKind, LoadedFileDiff, SplitRow)
+import bdiff_wasm.palette (foreground)
+import std.json (Writer)
+
+def kind_name(kind : DiffRowKind) -> str =
+  case kind of
+    .HunkHeader     -> "hunkHeader"
+    .Context        -> "context"
+    .Added          -> "added"
+    .Deleted        -> "deleted"
+    .Notice         -> "notice"
+    .ConflictMarker -> "conflictMarker"
+    .ConflictOurs   -> "conflictOurs"
+    .ConflictTheirs -> "conflictTheirs"
+
+def line(mut w : Writer, row : DiffRow, theme : Theme) =
+  w.field_str("text", row.text)
+  w.key("spans")
+  w.begin_array()
+  for sp in row.spans
+    let (role, fg) = foreground(sp.style.fg, theme)
+    w.begin_object()
+    w.field_u64("start", sp.start)
+    w.field_u64("end", sp.end)
+    w.key("style")
+    w.begin_object()
+    if not role.is_empty() then w.field_str("role", role)
+    w.field_u64("fg", fg.to_u64())
+    w.field_u64("bg", sp.style.bg.to_u64())
+    w.field_bool("bold", sp.style.bold)
+    w.field_bool("italic", sp.style.italic)
+    w.field_bool("dim", sp.style.dim)
+    w.end_object()
+    w.end_object()
+  w.end_array()
+
+pub def code(mut w : Writer, loaded : LoadedFileDiff, theme : Theme) =
+  w.begin_object()
+  w.field_str("langName", loaded.lang_name)
+  w.key("lines")
+  w.begin_array()
+  for row in loaded.rows
+    w.begin_object()
+    line(mut w, row, theme)
+    w.end_object()
+  w.end_array()
+  w.end_object()
+
+pub def file(mut w : Writer, loaded : LoadedFileDiff, theme : Theme) =
+  w.begin_object()
+  w.field_str("path", loaded.path)
+  w.field_str("langName", loaded.lang_name)
+  w.field_str("theme", theme.name)
+  w.field_bool("isBinary", loaded.is_binary)
+  w.field_u64("added", loaded.added)
+  w.field_u64("deleted", loaded.deleted)
+  w.field_u64("maxLine", loaded.max_line)
+  w.key("rows")
+  w.begin_array()
+  for row in loaded.rows
+    w.begin_object()
+    w.field_str("kind", kind_name(row.kind))
+    w.field("oldLine", row.old_line)
+    w.field("newLine", row.new_line)
+    w.field("gapIdx", row.gap_idx)
+    line(mut w, row, theme)
+    w.key("intraline")
+    w.begin_array()
+    for sp in row.intraline
+      w.begin_object()
+      w.field_u64("start", sp.start)
+      w.field_u64("end", sp.end)
+      w.end_object()
+    w.end_array()
+    w.end_object()
+  w.end_array()
+  w.key("splitRows")
+  w.begin_array()
+  for pair in loaded.split_rows
+    w.begin_object()
+    case pair of
+      SplitRow.Full { row_idx } ->
+        w.field_str("kind", "full")
+        w.field_u64("rowIdx", row_idx)
+      SplitRow.Pair { left, right } ->
+        w.field_str("kind", "pair")
+        w.field("left", left)
+        w.field("right", right)
+    w.end_object()
+  w.end_array()
+  w.key("hunks")
+  w.begin_array()
+  for h in loaded.hunks
+    w.begin_object()
+    w.field_u64("rowIdx", h.row_idx)
+    w.field_u64("splitRowIdx", h.split_row_idx)
+    w.field_str("header", h.header)
+    w.field_u64("oldStart", h.old_start)
+    w.field_u64("newStart", h.new_start)
+    w.end_object()
+  w.end_array()
+  w.end_object()
