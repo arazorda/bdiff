@@ -1,5 +1,5 @@
 Workspace {
-    members: ["core", "tui", "gui"]
+    members: ["core", "shell", "tui", "gui"]
     grants: [
         Grant { via: ["git", "walk"], caps: [.Env, .Fs], allow_ffi: true }
     ]

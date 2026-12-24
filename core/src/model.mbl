@@ -3,8 +3,14 @@ module pdiff_core.model
 
 import git (Oid)
 
+--- Single source of truth for workspace CLI and GUI versions.
+pub const VERSION : str = "0.0.9"
+
 --- Diff layout mode (`Unified` single column or `Split` side-by-side).
 pub data ViewMode = Unified | Split deriving Copy, Eq, Show
+
+--- Which fuzzy picker overlay is open.
+pub data PickerKind = Files | Commands deriving Copy, Eq, Show
 
 --- What diff source a session inspects.
 pub data DiffTarget
@@ -193,19 +199,24 @@ pub record HunkAnchor
 
 --- Materialized diff rows, split-view layout, hunk anchors, and expandable context gaps for one file.
 pub record LoadedFileDiff
-  pub path       : str
-  pub lang_name  : str = ""
-  pub is_binary  : bool = false
-  pub added      : u64 = 0
-  pub deleted    : u64 = 0
-  pub rows       : Vec DiffRow = []
-  pub split_rows : Vec SplitRow = []
-  pub hunks      : Vec HunkAnchor = []
-  pub old_lines  : Vec str = []
-  pub new_lines  : Vec str = []
-  pub gaps       : Vec ContextGap = []
-  pub raw_edits  : Vec LineEdit = []
-  pub conflicts  : Vec ConflictBlock = []
+  pub path        : str
+  pub lang_name   : str = ""
+  pub is_binary   : bool = false
+  pub added       : u64 = 0
+  pub deleted     : u64 = 0
+  pub max_line    : u64 = 0
+  pub rows        : Vec DiffRow = []
+  pub split_rows  : Vec SplitRow = []
+  pub hunks       : Vec HunkAnchor = []
+  pub old_lines   : Vec str = []
+  pub new_lines   : Vec str = []
+  pub raw_old     : Vec u8 = []
+  pub raw_new     : Vec u8 = []
+  pub old_offsets : Vec u64 = []
+  pub new_offsets : Vec u64 = []
+  pub gaps        : Vec ContextGap = []
+  pub raw_edits   : Vec LineEdit = []
+  pub conflicts   : Vec ConflictBlock = []
   deriving Eq, Show
 
 pub def LoadedFileDiff.notice(path, message : str) -> LoadedFileDiff =

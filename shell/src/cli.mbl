@@ -1,0 +1,6 @@
+--- Shared CLI argument parsing and theme resolution for `pdiff` and `pdiff-gui`.
+module pdiff_shell.cli
+
+import pdiff_core.model (VERSION)
+
+pub def version_string(bin_name : str) -> str = "${bin_name} ${VERSION}"
