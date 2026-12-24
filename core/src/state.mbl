@@ -2,7 +2,7 @@
 module bdiff_core.state
 
 import fuzzy (CaseMode, Matcher, QueryMode)
-import bdiff_core.diff_view (EXPAND_STEP, expand_all_gaps, expand_gap, search_diff)
+import bdiff_core.diff_view (EXPAND_STEP, expand_all_gaps, expand_gap, refresh_intraline, search_diff)
 import bdiff_core.highlight (Theme, ThemePreset, highlight_file_diff, next_builtin_theme)
 
 import bdiff_core.model (
@@ -10,6 +10,7 @@ import bdiff_core.model (
   FuzzyHit, HunkAnchor, LoadedFileDiff, PickerKind, ReviewNote, SearchMatch, SpaceMode, ViewMode,
 )
 
+import bdiff_core.prefs (FONT_DEFAULT, UserPrefs, intraline_name)
 import bdiff_core.review (build_hunk_patch, format_notes_markdown)
 import bdiff_core.tree (FileTree, fuzzy_filter_files)
 
@@ -51,6 +52,9 @@ pub data Action
   | ToggleViewMode
   | SetViewMode { mode : ViewMode }
   | ToggleWrap
+  | ToggleLineNumbers
+  | CycleIntralineMode
+  | SavePreferences
   | ScrollX { delta : i64 }
   | ScrollXReset
   | ExpandGap { gap_idx : u64 }
@@ -105,6 +109,7 @@ pub record CommandSpec
 --- Side effects requested by `update` for the shell/runtime to perform.
 pub data Effect
   = None
+  | SavePreferences
   | LoadFile { idx : u64 }
   | CopyText { text : str, label : str }
   | GitApplyPatch { repo_root : str, patch : str, cached : bool, reverse : bool, label : str }
@@ -130,6 +135,12 @@ pub record AppState
   pub focus : FocusPane = .Diff
   pub view_mode : ViewMode = .Unified
   pub wrap_lines : bool = false
+  pub show_line_numbers : bool = true
+  pub tab_width : u64 = 4
+  pub font_family : str = ""
+  pub font_size : f32 = FONT_DEFAULT
+  pub config_path : str = ""
+  pub theme_spec : str = ""
   pub diff_opts : DiffOpts = DiffOpts {}
   pub watching : bool = false
   pub is_patch_mode : bool = false
@@ -158,6 +169,9 @@ pub def default_commands() -> Vec CommandSpec =
   [
     CommandSpec { title = "Toggle split / unified view", shortcut = "s", category = "View", action = .ToggleViewMode },
     CommandSpec { title = "Toggle line wrap", shortcut = "w", category = "View", action = .ToggleWrap },
+    CommandSpec { title = "Toggle line numbers", shortcut = "#", category = "View", action = .ToggleLineNumbers },
+    CommandSpec { title = "Cycle intraline highlighting: word / char / off", shortcut = "I", category = "Diff", action = .CycleIntralineMode },
+    CommandSpec { title = "Save preferences", shortcut = "", category = "View", action = .SavePreferences },
     CommandSpec { title = "Toggle file sidebar", shortcut = "b", category = "View", action = .ToggleSidebar },
     CommandSpec { title = "Widen file sidebar", shortcut = ">", category = "View", action = .ResizeSidebar { delta = 4 } },
     CommandSpec { title = "Narrow file sidebar", shortcut = "<", category = "View", action = .ResizeSidebar { delta = -4 } },
@@ -381,6 +395,7 @@ pub def merge_untracked_files(mut s : AppState, move untracked : Vec FileSummary
 
 --- Highlights `loaded`, installs it into `s.diffs[idx]` (zero duplicate clone), and syncs stats.
 pub def apply_loaded_diff(mut s : AppState, idx : u64, move loaded : LoadedFileDiff) =
+  let _ = refresh_intraline(mut loaded, s.diff_opts.intraline_mode)
   highlight_file_diff(mut loaded, s.theme)
   if idx < s.session.files.len() then
     s.total_added = s.total_added - s.session.files[idx].added + loaded.added
@@ -400,8 +415,34 @@ pub def apply_loaded_diff(mut s : AppState, idx : u64, move loaded : LoadedFileD
     clamp_cursor_in_bounds(mut s)
     if not s.search_query.is_empty() then refresh_search(mut s, false)
 
+--- Keep inactive cached files lazy, including preloaded patches without source blobs.
+pub def sync_intraline(mut s : AppState) =
+  let idx = s.selected_file
+  if idx >= s.diffs.len() then return
+  case move s.diffs[idx].take() of
+    .Some(d) ->
+      if refresh_intraline(mut d, s.diff_opts.intraline_mode) then
+        highlight_file_diff(mut d, s.theme)
+        s.diff_rev += 1
+      s.diffs[idx] = .Some(move d)
+    .None -> ()
+
+pub def current_prefs(s : AppState) -> UserPrefs =
+  UserPrefs {
+    theme = if s.theme_spec.is_empty() then s.theme.name.clone() else s.theme_spec.clone(),
+    view_mode = s.view_mode,
+    wrap_lines = s.wrap_lines,
+    show_line_numbers = s.show_line_numbers,
+    tab_width = s.tab_width,
+    intraline_mode = s.diff_opts.intraline_mode,
+    font_family = s.font_family.clone(),
+    font_size = s.font_size,
+    sidebar_width = s.sidebar_width,
+  }
+
 --- Switches `s.theme` and re-highlights every loaded diff in `s.diffs` once (no double work).
 pub def set_theme(mut s : AppState, move t : Theme) =
+  s.theme_spec = t.name.clone()
   s.theme = move t
   for slot in mut s.diffs
     case move slot.take() of
@@ -472,6 +513,17 @@ pub def update(mut s : AppState, action : Action) -> Effect =
     .ToggleViewMode ->
       set_view_mode(mut s, if s.view_mode == .Unified then ViewMode.Split else ViewMode.Unified)
     .SetViewMode { mode } -> set_view_mode(mut s, mode)
+    .SavePreferences -> return .SavePreferences
+    .ToggleLineNumbers ->
+      s.show_line_numbers = not s.show_line_numbers
+      s.status_msg = if s.show_line_numbers then "Line numbers on" else "Line numbers off"
+    .CycleIntralineMode ->
+      s.diff_opts.intraline_mode = case s.diff_opts.intraline_mode of
+        .Word -> .Char
+        .Char -> .Off
+        .Off -> .Word
+      sync_intraline(mut s)
+      s.status_msg = "Intraline: ${intraline_name(s.diff_opts.intraline_mode)}"
     .ToggleWrap ->
       s.wrap_lines = not s.wrap_lines
       s.scroll_x = 0
@@ -528,13 +580,13 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       if s.is_patch_mode then s.status_msg = "Patch input is pre-diffed"
       else
         let next = if s.diff_opts.space == .Exact then SpaceMode.IgnoreAll else SpaceMode.Exact
-        s.diff_opts = DiffOpts { space = next, algo = s.diff_opts.algo }
+        s.diff_opts.space = next
         return invalidate_for_opts(mut s, if next == .Exact then "Whitespace: exact" else "Whitespace: ignore all")
     .ToggleDiffAlgorithm ->
       if s.is_patch_mode then s.status_msg = "Patch input is pre-diffed"
       else
         let next = if s.diff_opts.algo == .Standard then AlgoMode.Minimal else AlgoMode.Standard
-        s.diff_opts = DiffOpts { space = s.diff_opts.space, algo = next }
+        s.diff_opts.algo = next
         return invalidate_for_opts(mut s, if next == .Standard then "Diff algorithm: standard" else "Diff algorithm: minimal")
     .CycleTheme          -> set_theme(mut s, next_builtin_theme(s.theme.name))
     .SetTheme { preset } -> set_theme(mut s, Theme.from_preset(preset))
@@ -1055,6 +1107,7 @@ def select_file_at(mut s : AppState, idx : u64) -> Effect =
   s.scroll_x = 0
   s.status_msg = ""
   if idx < s.diffs.len() and (s.diffs[idx] is .Some(_)) then
+    sync_intraline(mut s)
     clamp_scroll_in_bounds(mut s)
     clamp_cursor_in_bounds(mut s)
     if not s.search_query.is_empty() then refresh_search(mut s, false)

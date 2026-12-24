@@ -108,7 +108,7 @@ pub record StyledSpan
   pub style : SpanStyle
   deriving Copy, Eq, Show
 
---- Changed word/token byte range `[start, end)` within a `DiffRow.text`.
+--- Changed byte range `[start, end)` within a `DiffRow.text`.
 pub record IntralineSpan
   pub start : u64
   pub end   : u64
@@ -197,6 +197,7 @@ pub record HunkAnchor
 
 --- Materialized diff rows, split-view layout, hunk anchors, and expandable context gaps for one file.
 pub record LoadedFileDiff
+  pub intraline_mode : IntralineMode = .Word
   pub path        : str
   pub lang_name   : str = ""
   pub is_binary   : bool = false
@@ -264,8 +265,12 @@ pub data SpaceMode = Exact | IgnoreAll deriving Copy, Eq, Show
 --- Line diff algorithm selection.
 pub data AlgoMode = Standard | Minimal deriving Copy, Eq, Show
 
+--- Granularity of highlighting within paired deletions and additions.
+pub data IntralineMode = Word | Char | Off deriving Copy, Eq, Show
+
 --- Configurable diff algorithm and whitespace options.
 pub record DiffOpts
+  pub intraline_mode : IntralineMode = .Word
   pub space : SpaceMode = .Exact
   pub algo  : AlgoMode = .Standard
   deriving Copy, Eq, Show

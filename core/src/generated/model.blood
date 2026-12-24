@@ -138,7 +138,7 @@ pub struct StyledSpan {
     pub style: SpanStyle
 }
 
-/// Changed word/token byte range `[start, end)` within a `DiffRow.text`.
+/// Changed byte range `[start, end)` within a `DiffRow.text`.
 @derive(Copy, Eq, Show)
 pub struct IntralineSpan {
     pub start: u64
@@ -251,6 +251,7 @@ pub struct HunkAnchor {
 /// Materialized diff rows, split-view layout, hunk anchors, and expandable context gaps for one file.
 @derive(Eq, Show)
 pub struct LoadedFileDiff {
+    pub intraline_mode: IntralineMode = .Word
     pub path: str
     pub lang_name: str = ""
     pub is_binary: bool = false
@@ -324,9 +325,18 @@ pub enum AlgoMode {
     Minimal
 }
 
+/// Granularity of highlighting within paired deletions and additions.
+@derive(Copy, Eq, Show)
+pub enum IntralineMode {
+    Word
+    Char
+    Off
+}
+
 /// Configurable diff algorithm and whitespace options.
 @derive(Copy, Eq, Show)
 pub struct DiffOpts {
+    pub intraline_mode: IntralineMode = .Word
     pub space: SpaceMode = .Exact
     pub algo: AlgoMode = .Standard
 }

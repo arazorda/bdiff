@@ -60,6 +60,9 @@ priv fn run_effect(mut st: GuiState, move eff: bdiff_core.state.Effect, mut cmds
         .None => (),
         .Quit => cmds.quit(),
         .LoadFile { idx } => bdiff_shell.ops.load_file_into_app(mut st.app, idx),
+        .SavePreferences => {
+            bdiff_shell.cli.save_preferences(mut st.app)
+        }
         .CopyText { text, label } => {
             match bdiff_shell.ops.pipe_to_cmd("pbcopy", [], st.cwd, text) {
                 .Ok(_) => { st.app.status_msg = "Copied ${label}" }
@@ -162,14 +165,15 @@ pub fn apply_wheel_sidebar(mut st: GuiState, dy: f32, precise: bool) {
     }
 }
 
-/// Adjusts monospace font zoom clamped to `FONT_MIN..FONT_MAX` (or resets to `FONT_DEFAULT`) and updates viewport.
+/// Adjusts monospace font zoom clamped to `FONT_MIN..FONT_MAX` (or resets to the configured base size) and updates viewport.
 pub fn apply_zoom(mut st: GuiState, delta: f32, reset: bool) {
-    let next = if reset { bdiff_gui.draw.FONT_DEFAULT } else { st.prefs.font_size + delta }
-    let clamped = if next < bdiff_gui.draw.FONT_MIN { bdiff_gui.draw.FONT_MIN } else if next > bdiff_gui.draw.FONT_MAX { bdiff_gui.draw.FONT_MAX } else { next }
+    let next = if reset { st.prefs.base_font_size } else { st.prefs.font_size + delta }
+    let clamped = bdiff_core.prefs.clamp_font_size(next)
     st.prefs.font_size = clamped
+    st.app.font_size = clamped
     st.prefs.sub_scroll_y = 0.0
     sync_viewport(mut st)
-    st.app.status_msg = "Font ${clamped.to_u64()}pt"
+    st.app.status_msg = "Font ${clamped}pt"
 }
 
 /// Processes one `UiMsg` from the native GPU window and executes any resulting `Effect`.
@@ -234,18 +238,23 @@ priv fn draw_gui(st: GuiState, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
     bdiff_gui.draw.draw(st.app, st.prefs, st.chord, mut v)
 }
 
+pub fn configure_gui(mut st: GuiState, options: bdiff_shell.cli.CliOptions) {
+    bdiff_shell.cli.configure_app(mut st.app, options)
+    st.prefs.base_font_size = options.font_size
+    st.prefs.font_size = options.font_size
+    sync_viewport(mut st)
+}
+
 priv fn launch_window(move st: GuiState, options: bdiff_shell.cli.CliOptions) -> u8 needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
-    let _ = bdiff_core.state.update(mut st.app, .SetViewMode { mode: options.view_mode })
-    st.app.wrap_lines = options.wrap_lines
-    st.app.diff_opts = options.diff_opts
+    configure_gui(mut st, options)
     let can_watch = !st.app.session.repo_root.is_empty() || (st.app.session.target is .FilePair { .. })
     let watch_ok = options.watch && can_watch
     st.watching = watch_ok
     st.app.watching = watch_ok
-    sync_viewport(mut st)
     if watch_ok { st.watch_fp = bdiff_shell.ops.watch_fingerprint(st.app) }
     let r = ui.app.Runner.open<ui.app.Main, bdiff_gui.keys.UiMsg>()
     defer r.close()
+    if !st.app.font_family.is_empty() { r.font(ui.FACE_USER, st.app.font_family) }
     while (r.next(mut st, { s, mut sh =>
         sh.window(ui.app.MAIN, "bdiff — ${s.app.session.title}", INIT_W, INIT_H)
         sh.on_change({ w => bdiff_gui.keys.UiMsg.WindowResized { w: w.w, h: w.h } })
@@ -283,7 +292,7 @@ priv fn read_all_stdin() -> std.bytes.Bytes needs { std.sys.Stdio } {
 }
 
 priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, ui.WindowHost } {
-    match bdiff_shell.cli.parse_args(args, "bdiff-gui") {
+    match bdiff_shell.cli.resolve_args(args, "bdiff-gui") {
         .Help => write_stdout(bdiff_shell.cli.format_help("bdiff-gui", true)),
         .Version => write_stdout("${bdiff_shell.cli.version_string("bdiff-gui")}\n"),
         .ListThemes => write_stdout(bdiff_shell.cli.format_themes_list()),
@@ -296,6 +305,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
             2u8
         }
         .Run { target, options } => {
+            if !options.config_warning.is_empty() { std.sys.Stdio.eprintln("bdiff-gui: warning: ${options.config_warning}") }
             let (theme, _) = match bdiff_shell.cli.resolve_theme_spec(options.theme_arg) {
                 .Ok(pair) => move pair,
                 .Err(msg) => {

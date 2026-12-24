@@ -197,6 +197,8 @@ priv fn map_normal_key(mut r#buf: KeyBuffer, code: u32, mods: u8, focus: bdiff_c
         '3' => .Some(.ResolveActiveConflict { choice: .Both }),
         's' => .Some(.ToggleViewMode),
         'w' => .Some(.ToggleWrap),
+        'I' => .Some(.CycleIntralineMode),
+        '#' => .Some(.ToggleLineNumbers),
         'W' => .Some(.ToggleIgnoreWhitespace),
         'A' => .Some(.ToggleDiffAlgorithm),
         't' => .Some(.CycleTheme),

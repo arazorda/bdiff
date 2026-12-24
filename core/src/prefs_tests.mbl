@@ -1,0 +1,138 @@
+--- Character ranges, cache transitions and hermetic display preference I/O.
+module bdiff_core.prefs_tests
+
+import bdiff_core.diff_view (build_file_diff, build_file_diff_with, compute_intraline, compute_intraline_char, expand_all_gaps)
+import bdiff_core.model (DiffOpts, DiffSession, FileSummary, IntralineSpan)
+import bdiff_core.prefs (UserPrefs, config_path, load_prefs, parse_prefs, save_prefs)
+import bdiff_core.state (AppState, update)
+import std.sys (Env, MemFs, write_text)
+
+test "char intraline highlights one typo versus the whole word" =
+  let (a, b) = compute_intraline_char("fooBar", "fooBaz")
+  assert a == [IntralineSpan { start = 5, end = 6 }]
+  assert b == a
+  let (word, _) = compute_intraline("let fooBar = 1", "let fooBaz = 1")
+  let (ch, _) = compute_intraline_char("let fooBar = 1", "let fooBaz = 1")
+  assert word == [IntralineSpan { start = 4, end = 10 }]
+  assert ch == [IntralineSpan { start = 9, end = 10 }]
+
+test "char intraline respects shared UTF-8 leading and trailing bytes" =
+  let (a, b) = compute_intraline_char("café", "cafè")
+  assert a == [IntralineSpan { start = 3, end = 5 }]
+  assert a == b
+  let (c, d) = compute_intraline_char("🍐é🍐", "🍐ĩ🍐")
+  assert c == [IntralineSpan { start = 4, end = 6 }]
+  assert d == c
+  let (e, f) = compute_intraline_char("a🍐b", "a界b")
+  assert e == [IntralineSpan { start = 1, end = 5 }]
+  assert f == [IntralineSpan { start = 1, end = 4 }]
+
+test "char intraline handles pure inserts, deletes, equal and empty lines" =
+  let (a, b) = compute_intraline_char("ab", "a中b")
+  assert a.is_empty() and b == [IntralineSpan { start = 1, end = 4 }]
+  let (c, d) = compute_intraline_char("a中b", "ab")
+  assert c == b and d.is_empty()
+  let (e, f) = compute_intraline_char("unchanged", "unchanged")
+  assert e.is_empty() and f.is_empty()
+  let (g, h) = compute_intraline_char("", "whole")
+  assert g.is_empty() and h == [IntralineSpan { start = 0, end = 5 }]
+
+test "char LCS coalesces adjacent edits and preserves matching scalars" =
+  let (a, b) = compute_intraline_char("pXY界zw!", "p12界3!")
+  assert a == [IntralineSpan { start = 1, end = 3 }, IntralineSpan { start = 6, end = 8 }]
+  assert b == [IntralineSpan { start = 1, end = 3 }, IntralineSpan { start = 6, end = 7 }]
+
+test "char fallback bounds large middles but still trims long common context" =
+  let left = std.text.with_capacity(600)
+  let right = std.text.with_capacity(600)
+  for _ in 0u64..256u64
+    left.push("ax")
+    right.push("bx")
+  left.push("a")
+  right.push("b")
+  let (a, b) = compute_intraline_char("é${left}界", "é${right}界")
+  assert a == [IntralineSpan { start = 2, end = 515 }]
+  assert b == a
+  let (c, d) = compute_intraline_char("${left}x-y${right}", "${left}a-b${right}")
+  assert c == [IntralineSpan { start = 513, end = 514 }, IntralineSpan { start = 515, end = 516 }]
+  assert d == c
+
+test "off skips highlights and char mode survives gap expansion" =
+  let a = "one\ntwo\nlet fooBar = 1\nend\n"
+  let b = "one\ntwo\nlet fooBaz = 1\nend\n"
+  let off = build_file_diff_with("file", a, b, 0, DiffOpts { intraline_mode = .Off })
+  assert off.rows[1].intraline.is_empty() and off.rows[2].intraline.is_empty()
+  let d = build_file_diff_with("file", a, b, 0, DiffOpts { intraline_mode = .Char })
+  assert expand_all_gaps(mut d)
+  assert d.rows[3].intraline == [IntralineSpan { start = 9, end = 10 }]
+
+test "cycle refreshes active and subsequently selected preloaded diffs" =
+  let session = DiffSession {
+    title = "patch", repo_root = "", target = .PatchStdin,
+    files = [FileSummary { path = "a", status = .Modified }, FileSummary { path = "b", status = .Modified }],
+  }
+  let s = AppState.from_patch(move session, [build_file_diff("a", "fooBar", "fooBaz", 3), build_file_diff("b", "fooBar", "fooBaz", 3)])
+  assert update(mut s, .CycleIntralineMode) == .None
+  assert s.status_msg.contains("char")
+  let assert .Some(first) = s.diffs[0]
+  assert first.rows[1].intraline == [IntralineSpan { start = 5, end = 6 }]
+  let _ = update(mut s, .NextFile)
+  let assert .Some(second) = s.diffs[1]
+  assert second.rows[1].intraline == [IntralineSpan { start = 5, end = 6 }]
+  let _ = update(mut s, .CycleIntralineMode)
+  let assert .Some(off) = s.diffs[1]
+  assert off.rows[1].intraline.is_empty()
+  for sp in off.rows[1].spans
+    assert sp.style.bg == 0
+  let _ = update(mut s, .CycleIntralineMode)
+  assert s.diff_opts.intraline_mode == .Word
+
+test "preferences round trip escaped names and fractional points under BDIFF_CONFIG" =
+  provide MemFs, Env.Test
+    Env.Test.set("HOME", "/home/me")
+    assert config_path() == "/home/me/.config/bdiff/config.json"
+    Env.Test.set("XDG_CONFIG_HOME", "/settings")
+    assert config_path() == "/settings/bdiff/config.json"
+    Env.Test.set("BDIFF_CONFIG", "/tmp/bdiff/other.json")
+    let path = config_path()
+    assert path == "/tmp/bdiff/other.json"
+    let assert .Ok(defaults) = load_prefs(path)
+    assert defaults == UserPrefs {}
+    let p = UserPrefs {
+      theme = "my \"theme\".json", view_mode = .Split, wrap_lines = true, show_line_numbers = false,
+      tab_width = 8, intraline_mode = .Char, font_family = "JetBrains Mono", font_size = 15.5, sidebar_width = 41,
+    }
+    assert save_prefs(path, p) is .Ok(_)
+    let assert .Ok(saved) = load_prefs(path)
+    assert p == saved
+
+test "partial preferences merge defaults and clamp numeric settings" =
+  let assert .Ok(p) = parse_prefs("{\"tab_width\":99,\"font_size\":5,\"other\":42}")
+  assert p == UserPrefs { tab_width = 16, font_size = 8.0 }
+  let assert .Ok(q) = parse_prefs("{\"tab_width\":0,\"font_size\":80}")
+  assert q == UserPrefs { tab_width = 1, font_size = 32.0 }
+
+test "invalid JSON, types and unknown modes report errors" =
+  provide MemFs
+    write_text("bad.json", "{broken")?
+    let assert .Err(msg) = load_prefs("bad.json")
+    assert msg.contains("bad.json")
+    assert parse_prefs("[]") is .Err(_)
+    assert parse_prefs("{} junk") is .Err(_)
+    assert parse_prefs("{\"wrap_lines\":123}") is .Err(_)
+    assert parse_prefs("{\"intraline_mode\":\"stripe\"}") is .Err(_)
+
+test "algorithm and whitespace changes retain intraline preferences" =
+  let s = AppState.new(DiffSession { title = "", repo_root = "", target = .WorkingTree })
+  let _ = update(mut s, .CycleIntralineMode)
+  let _ = update(mut s, .ToggleIgnoreWhitespace)
+  let _ = update(mut s, .ToggleDiffAlgorithm)
+  assert s.diff_opts == DiffOpts { intraline_mode = .Char, space = .IgnoreAll, algo = .Minimal }
+
+test "tab remapping preserves character highlights inside a grapheme" =
+  let spans : Vec bdiff_core.model.StyledSpan = [
+    bdiff_core.model.StyledSpan { start = 2, end = 4, style = bdiff_core.model.SpanStyle { bold = true } },
+  ]
+  let (text, mapped) = bdiff_core.view_helpers.expand_tabs_with_spans("\te\u{301}", spans, 8)
+  assert text == "        e\u{301}"
+  assert mapped.len() == 1 and mapped[0].start == 9 and mapped[0].end == 11

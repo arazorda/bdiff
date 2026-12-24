@@ -66,9 +66,9 @@ import ui (
 import ui.motion (SETTLE)
 import ui.tokens (fit)
 
-pub const FONT_MIN : f32 = 10.0
-pub const FONT_MAX : f32 = 22.0
-pub const FONT_DEFAULT : f32 = 13.0
+pub const FONT_MIN : f32 = bdiff_core.prefs.FONT_MIN
+pub const FONT_MAX : f32 = bdiff_core.prefs.FONT_MAX
+pub const FONT_DEFAULT : f32 = bdiff_core.prefs.FONT_DEFAULT
 
 pub const TOOLBAR_H : f32 = 42.0
 pub const STICKY_H : f32 = 28.0
@@ -77,9 +77,14 @@ const SIDEBAR_ROW_H : f32 = 26.0
 
 --- GUI-only presentation preferences (zoom level and sub-pixel scroll offset).
 pub record ViewPrefs
+  pub base_font_size : f32 = FONT_DEFAULT
   pub font_size    : f32 = FONT_DEFAULT
   pub sub_scroll_y : f32 = 0.0
   deriving Copy, Eq, Show
+
+--- Custom families are registered in the first user slot by the window runner.
+pub def code_font(s : AppState, size : f32) -> Font =
+  Font.sized(size, if s.font_family.is_empty() then FACE_MONO else ui.FACE_USER)
 
 --- Line height in points derived comfortably from the active monospace font size.
 pub def ViewPrefs.row_height(p : ViewPrefs) -> f32 = p.font_size * 1.55
@@ -375,26 +380,33 @@ def wrap_cols_for_width(avail_pt, font_size : f32) -> u64 =
   if avail_pt <= char_w * 8.0 then 8
   else (avail_pt / char_w).to_u64()
 
-def row_wrapped_lines(diff : LoadedFileDiff, row_opt : Option u64, cols : u64) -> u64 =
+def code_cols(width, fs : f32, split, numbers : bool) -> u64 =
+  let gutter = if split then
+    if numbers then fs * 4.2 + 28.0 else fs * 1.2 + 23.0
+  else
+    if numbers then fs * 7.8 + 38.0 else fs * 1.4 + 26.0
+  wrap_cols_for_width((if split then (width - 1.0) * 0.5 else width) - gutter, fs)
+
+def row_wrapped_lines(diff : LoadedFileDiff, row_opt : Option u64, cols, tab_width : u64) -> u64 =
   case row_opt of
     .Some(i) if i < diff.rows.len() ->
       let r = diff.rows[i]
       if r.kind is .HunkHeader | .Notice | .ConflictMarker then 1
       else
-        let disp = if r.text.contains("\t") then expand_tabs_slice(r.text, 0, r.text.len()) else r.text.clone()
+        let disp = if r.text.contains("\t") then expand_tabs_slice(r.text, 0, r.text.len(), tab_width) else r.text.clone()
         wrap_line_segments(disp, cols).len()
     _ -> 1
 
-def wrapped_end(diff : LoadedFileDiff, split : bool, start, total, budget, cols : u64) -> u64 =
+def wrapped_end(diff : LoadedFileDiff, split : bool, start, total, budget, cols, tab_width : u64) -> u64 =
   let used : u64 = 0
   let i = start
   while i < total and used < budget
-    used += if not split then row_wrapped_lines(diff, .Some(i), cols)
+    used += if not split then row_wrapped_lines(diff, .Some(i), cols, tab_width)
     else case diff.split_rows[i] of
-      .Full { row_idx } -> row_wrapped_lines(diff, .Some(row_idx), cols)
+      .Full { row_idx } -> row_wrapped_lines(diff, .Some(row_idx), cols, tab_width)
       .Pair { left, right } ->
-        let l = row_wrapped_lines(diff, left, cols)
-        let r = row_wrapped_lines(diff, right, cols)
+        let l = row_wrapped_lines(diff, left, cols, tab_width)
+        let r = row_wrapped_lines(diff, right, cols, tab_width)
         if l > r then l else r
     i += 1
   if i == start and start < total then start + 1 else i
@@ -426,11 +438,8 @@ def draw_diff_pane(s : AppState, prefs : ViewPrefs, diff_pane_w, body_h : f32, m
           let effective_split = eff_mode == .Split and not diff.split_rows.is_empty()
           let total = if effective_split then diff.split_rows.len() else diff.rows.len()
           let start = if s.scroll_y < total then s.scroll_y else 0
-          let wrap_cols = if effective_split then
-            wrap_cols_for_width((diff_pane_w - 1.0) * 0.5 - (prefs.font_size * 4.2 + 28.0), prefs.font_size)
-          else
-            wrap_cols_for_width(diff_pane_w - (prefs.font_size * 7.8 + 38.0), prefs.font_size)
-          let end_row = if s.wrap_lines then wrapped_end(diff, effective_split, start, total, vp_rows, wrap_cols)
+          let wrap_cols = code_cols(diff_pane_w, prefs.font_size, effective_split, s.show_line_numbers)
+          let end_row = if s.wrap_lines then wrapped_end(diff, effective_split, start, total, vp_rows, wrap_cols, s.tab_width)
           else if start + vp_rows < total then start + vp_rows else total
           let list_at = ListAt {
             first = start,
@@ -461,7 +470,7 @@ def prepare_wrapped_line(row : DiffRow, row_idx : u64, s : AppState, wrap_cols :
     overlay_search_spans(row.spans, text.len(), s.search_matches, m_lo, m_hi, s.active_match, s.theme)
   else row.spans.clone()
   if text.contains("\t") then
-    let (exp, mapped) = expand_tabs_with_spans(text, base_spans)
+    let (exp, mapped) = expand_tabs_with_spans(text, base_spans, s.tab_width)
     let segs = wrap_line_segments(exp, wrap_cols)
     (move exp, move mapped, move segs)
   else
@@ -504,7 +513,7 @@ def draw_split_rows(
   let has_notes = not s.notes.is_empty() and notes_count_for_file(s, path) > 0
   let div_st = v.style(Style { bg = .Some(c(s.theme.border)) })
   let row_h = prefs.row_height()
-  let full_cols = wrap_cols_for_width(diff_pane_w - (prefs.font_size * 7.8 + 38.0), prefs.font_size)
+  let full_cols = code_cols(diff_pane_w, prefs.font_size, false, s.show_line_numbers)
   let si = start_row
   while si < end_row
     case diff.split_rows[si] of
@@ -622,7 +631,7 @@ def draw_unified_row(
     v.rect("cur", Box { w = .fixed(3.0), h = .Fill, style = bar_st })
     if row.kind is .HunkHeader | .Notice | .ConflictMarker then
       v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
-      draw_code_unwrapped(row, row_idx, s, fs, default_fg, 0, false, row_h, clip_st, mut v)
+      draw_code_unwrapped(row, row_idx, s, code_font(s, fs), default_fg, 0, false, row_h, clip_st, mut v)
       case row.gap_idx of
         .Some(g) if g < diff.gaps.len() ->
           let hidden = diff.gaps[g].hidden_lines()
@@ -654,15 +663,15 @@ def draw_unified_row(
             break
     else if wrap_active then
       v.row("gut", Box { w = .Hug, h = .fixed(row_h), gap = 6.0, align = .Center }) \(mut v) ->
-        v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
-        v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
+        if s.show_line_numbers then v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
+        if s.show_line_numbers then v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
         v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
-      draw_code_wrapped(w_text, w_spans, w_segs, fs, default_fg, row_h, clip_st, mut v)
+      draw_code_wrapped(w_text, w_spans, w_segs, code_font(s, fs), default_fg, row_h, clip_st, mut v)
     else
-      v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
-      v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
+      if s.show_line_numbers then v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
+      if s.show_line_numbers then v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
       v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
-      draw_code_unwrapped(row, row_idx, s, fs, default_fg, scroll_x, false, row_h, clip_st, mut v)
+      draw_code_unwrapped(row, row_idx, s, code_font(s, fs), default_fg, scroll_x, false, row_h, clip_st, mut v)
 
 def draw_split_filler(key : str, is_left, is_cursor, in_visual : bool, th : Theme, mut v : View UiMsg) =
   let fil_bg = if in_visual then c(th.visual_bg) else c(th.filler_bg)
@@ -704,9 +713,9 @@ def draw_split_side(
       v.row(key, Box { w = .Fill, h = .Fill, gap = 5.0, align = .Center, style = row_st }) \(mut v) ->
         if is_left then v.rect("cur", Box { w = .fixed(3.0), h = .Fill, style = bar_st })
         else v.spacer("sp", .fixed(4.0), .fixed(1.0))
-        v.text_box("ln", fmt_line(if is_left then row.old_line else row.new_line), .fixed(fs * 3.0), .Hug, gut_st)
+        if s.show_line_numbers then v.text_box("ln", fmt_line(if is_left then row.old_line else row.new_line), .fixed(fs * 3.0), .Hug, gut_st)
         v.text_box("sg", row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
-        draw_code_unwrapped(row, ri, s, fs, default_fg, s.scroll_x, false, row_h, clip_st, mut v)
+        draw_code_unwrapped(row, ri, s, code_font(s, fs), default_fg, s.scroll_x, false, row_h, clip_st, mut v)
     _ -> draw_split_filler(key, is_left, is_cursor, in_visual, th, mut v)
 
 def draw_split_side_wrapped(
@@ -743,9 +752,9 @@ def draw_split_side_wrapped(
         if is_left then v.rect("cur", Box { w = .fixed(3.0), h = .Fill, style = bar_st })
         else v.spacer("sp", .fixed(4.0), .fixed(1.0))
         v.row("gut", Box { w = .Hug, h = .fixed(row_h), gap = 5.0, align = .Center }) \(mut v) ->
-          v.text_box("ln", fmt_line(if is_left then row.old_line else row.new_line), .fixed(fs * 3.0), .Hug, gut_st)
+          if s.show_line_numbers then v.text_box("ln", fmt_line(if is_left then row.old_line else row.new_line), .fixed(fs * 3.0), .Hug, gut_st)
           v.text_box("sg", row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
-        draw_code_wrapped(w_text, w_spans, w_segs, fs, default_fg, row_h, clip_st, mut v)
+        draw_code_wrapped(w_text, w_spans, w_segs, code_font(s, fs), default_fg, row_h, clip_st, mut v)
     _ -> draw_split_filler(key, is_left, is_cursor, in_visual, th, mut v)
 
 def draw_inline_note(note : ReviewNote, idx : u64, th : Theme, mut v : View UiMsg) =
@@ -769,14 +778,13 @@ def draw_code_wrapped(
   text : str,
   spans_ref : Vec StyledSpan,
   segs : Vec (u64, u64),
-  font_size : f32,
+  mono : Font,
   default_fg : Color,
   row_h : f32,
   clip_st : StyleId,
   mut v : View UiMsg,
 ) =
   if text.is_empty() then return
-  let mono = Font.sized(font_size, FACE_MONO)
   let base_st = v.style(Style { color = .Some(default_fg), font = mono })
   if segs.len() > 1 then
     v.col("code_wrap", Box { w = .Fill, h = .Fill, justify = Justify.Start, style = clip_st }) \(mut v) ->
@@ -784,18 +792,18 @@ def draw_code_wrapped(
       while k < segs.len()
         let (sb, eb) = segs[k]
         v.row_ix(k, Box { w = .fixed(16000.0), h = .fixed(row_h), gap = 0.0, align = .Center }) \(mut v) ->
-          emit_token_range(text, spans_ref, sb, eb, false, default_fg, mono, base_st, mut v)
+          emit_token_range(text, spans_ref, sb, eb, 0, default_fg, mono, base_st, mut v)
         k += 1
   else
     v.col("code_clip", Box { w = .Fill, h = .fixed(row_h), justify = Justify.Center, style = clip_st }) \(mut v) ->
       v.row("code", Box { w = .fixed(16000.0), h = .Hug, gap = 0.0, align = .Center }) \(mut v) ->
-        emit_token_range(text, spans_ref, 0, text.len(), false, default_fg, mono, base_st, mut v)
+        emit_token_range(text, spans_ref, 0, text.len(), 0, default_fg, mono, base_st, mut v)
 
 def draw_code_unwrapped(
   row : DiffRow,
   row_idx : u64,
   s : AppState,
-  font_size : f32,
+  mono : Font,
   default_fg : Color,
   scroll_x : u64,
   top_fixed : bool,
@@ -811,26 +819,25 @@ def draw_code_unwrapped(
     overlay_search_spans(row.spans, text.len(), s.search_matches, m_lo, m_hi, s.active_match, s.theme)
   else []
   let spans_ref = if m_lo < m_hi then eff_spans else row.spans
-  let mono = Font.sized(font_size, FACE_MONO)
   let base_st = v.style(Style { color = .Some(default_fg), font = mono })
   v.col("code_clip", Box { w = .Fill, h = if top_fixed then .fixed(row_h) else .Fill, justify = Justify.Center, style = clip_st }) \(mut v) ->
     v.row("code", Box { w = .fixed(16000.0), h = .Hug, gap = 0.0, align = .Center }) \(mut v) ->
       if has_tab and scroll_x > 0 then
-        let (exp, mapped) = expand_tabs_with_spans(text, spans_ref)
+        let (exp, mapped) = expand_tabs_with_spans(text, spans_ref, s.tab_width)
         let (start_b, _) = col_skip_byte(exp, scroll_x)
         if start_b < exp.len() then
-          emit_token_range(exp, mapped, start_b, exp.len(), false, default_fg, mono, base_st, mut v)
+          emit_token_range(exp, mapped, start_b, exp.len(), 0, default_fg, mono, base_st, mut v)
       else
         let (start_b, _) = col_skip_byte(text, scroll_x)
         if start_b < text.len() then
-          emit_token_range(text, spans_ref, start_b, text.len(), has_tab, default_fg, mono, base_st, mut v)
+          emit_token_range(text, spans_ref, start_b, text.len(), if has_tab then s.tab_width else 0, default_fg, mono, base_st, mut v)
 
 def emit_token_range(
   text : str,
   spans_ref : Vec StyledSpan,
   start_b,
   end_b : u64,
-  has_tab : bool,
+  tab_width : u64,
   default_fg : Color,
   mono : Font,
   base_st : StyleId,
@@ -839,7 +846,7 @@ def emit_token_range(
   if start_b >= end_b then return
   if spans_ref.is_empty() then
     if text.is_char_boundary(start_b) and text.is_char_boundary(end_b) then
-      if has_tab then v.text_box("t0", expand_tabs_slice(text, start_b, end_b), .Hug, .Hug, base_st)
+      if tab_width > 0 then v.text_box("t0", expand_tabs_slice(text, start_b, end_b, tab_width), .Hug, .Hug, base_st)
       else v.text_box("t0", text[start_b..end_b], .Hug, .Hug, base_st)
     return
   let pos = start_b
@@ -853,7 +860,7 @@ def emit_token_range(
     if sp.style.bg == 0 and s0 > pos and text.is_char_boundary(pos) and text.is_char_boundary(s0) and text[pos..s0].trim().is_empty() then
       s0 = pos
     if s0 > pos and text.is_char_boundary(pos) and text.is_char_boundary(s0) then
-      if has_tab then v.text_box("g${tok_i}", expand_tabs_slice(text, pos, s0), .Hug, .Hug, base_st)
+      if tab_width > 0 then v.text_box("g${tok_i}", expand_tabs_slice(text, pos, s0, tab_width), .Hug, .Hug, base_st)
       else v.text_box("g${tok_i}", text[pos..s0], .Hug, .Hug, base_st)
       tok_i += 1
     if e0 > s0 and text.is_char_boundary(s0) and text.is_char_boundary(e0) then
@@ -865,12 +872,12 @@ def emit_token_range(
         radius = if sp.style.bg == 0 then 0.0 else 3.0,
         font = mono,
       })
-      if has_tab then v.text_box("t${tok_i}", expand_tabs_slice(text, s0, e0), .Hug, .Hug, st)
+      if tab_width > 0 then v.text_box("t${tok_i}", expand_tabs_slice(text, s0, e0, tab_width), .Hug, .Hug, st)
       else v.text_box("t${tok_i}", text[s0..e0], .Hug, .Hug, st)
       tok_i += 1
       pos = e0
   if pos < end_b and text.is_char_boundary(pos) and text.is_char_boundary(end_b) then
-    if has_tab then v.text_box("tail", expand_tabs_slice(text, pos, end_b), .Hug, .Hug, base_st)
+    if tab_width > 0 then v.text_box("tail", expand_tabs_slice(text, pos, end_b, tab_width), .Hug, .Hug, base_st)
     else v.text_box("tail", text[pos..end_b], .Hug, .Hug, base_st)
 
 def draw_status_bar(s : AppState, prefs : ViewPrefs, chord : u8, mut v : View UiMsg) =
@@ -885,7 +892,7 @@ def draw_status_bar(s : AppState, prefs : ViewPrefs, chord : u8, mut v : View Ui
     if chord == ']' then v.text("ch", "]…", accent_st)
     else if chord == '[' then v.text("ch", "[…", accent_st)
     if prefs.font_size != FONT_DEFAULT then
-      v.text("zoom", "${prefs.font_size.to_u64()}pt", hint_st)
+      v.text("zoom", "${prefs.font_size}pt", hint_st)
     if not s.status_msg.is_empty() then
       v.text("msg", fit(s.status_msg, 44, .Right), msg_st)
     else
@@ -951,6 +958,7 @@ def draw_help_body(s : AppState, mut v : View UiMsg) =
     ("]c / [c, n / N", "Next / prev hunk or match", "a / x", "Stage / unstage current hunk"),
     ("]f / [f, } / {", "Next / prev file", "1 / 2 / 3", "Conflict: ours / theirs / both"),
     ("s / w", "Split view / soft wrap", "⌘P / f", "Fuzzy file picker"),
+    ("I", "Cycle intraline highlighting", "#", "Toggle line numbers"),
     ("b / < / >", "Toggle / resize sidebar", "Space / ⌘K", "Command palette"),
     ("⌘+ / ⌘- / ⌘0", "Zoom font in / out / reset", "/ / t / r / ? / q", "Search / theme / reload / help / quit"),
   ]

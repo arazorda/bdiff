@@ -80,6 +80,34 @@ bdiff --git-cli               # Force `git diff` CLI fallback
 bdiff --completions zsh       # Print shell completions (zsh | bash | fish)
 ```
 
+## Display preferences
+
+```sh
+bdiff --intraline char --no-line-numbers --tab-width 2
+bdiff-gui --font "JetBrains Mono" --font-size 14.5 --line-numbers
+bdiff --config ./review.json --intraline=off
+```
+
+Press `I` to cycle through word, character and disabled intraline highlighting. Character mode compares Unicode codepoints and highlights the entire differing middle if either side exceeds 512 codepoints after trimming matching ends. Press `#` to toggle line numbers. Use **Save preferences** in the command palette to persist the current settings, including the GUI zoom level. `Cmd+0` resets zoom to the size configured at launch.
+
+Both frontends read and save the same JSON file. The first available path wins in the order `--config`, `BDIFF_CONFIG`, `$XDG_CONFIG_HOME/bdiff/config.json`, `$HOME/.config/bdiff/config.json`. All fields are optional. The defaults are shown below.
+
+```json
+{
+  "theme": "",
+  "view_mode": "unified",
+  "wrap_lines": false,
+  "show_line_numbers": true,
+  "tab_width": 4,
+  "intraline_mode": "word",
+  "font_family": "",
+  "font_size": 13,
+  "sidebar_width": 30
+}
+```
+
+CLI flags override environment variables, which override the file. Supported overrides are `BDIFF_THEME`, `BDIFF_VIEW_MODE`, `BDIFF_WRAP_LINES`, `BDIFF_SHOW_LINE_NUMBERS`, `BDIFF_TAB_WIDTH`, `BDIFF_INTRALINE`, `BDIFF_FONT` and `BDIFF_FONT_SIZE`. Use `true` or `false` for booleans. Tabs expand to 1–16 spaces. The GUI accepts a font family or font file path and sizes from 8 to 32 points. An empty family uses the platform monospace font. The terminal controls its own font.
+
 ## Native GPU desktop window (`bdiff-gui`)
 
 `bdiff-gui` builds from the same workspace and shares 100% of `bdiff_core` with zero duplicated diff, Git, lexer, or state logic:
@@ -227,6 +255,8 @@ Median of 15 warm iterations reusing `out : Vec syntax.Span` across synthetic re
 | `h` / `l`, `Left` / `Right`, `0` | Scroll horizontally left / right / reset column |
 | `s` | Toggle unified / side-by-side split view |
 | `w` | Toggle soft line wrap |
+| `I` | Cycle intraline highlighting (word / char / off) |
+| `#` | Toggle line numbers |
 | `e` / click gap row | Expand nearest / clicked hidden context gap (+20 lines) |
 | `E` | Expand all hidden context gaps in active file |
 | `]c` / `[c` (and `n` / `N` without search) | Next / previous hunk |

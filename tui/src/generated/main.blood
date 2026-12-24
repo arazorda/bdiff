@@ -90,6 +90,10 @@ priv fn run_effect(mut sh: ShellState, move eff: bdiff_core.state.Effect) -> tui
             bdiff_shell.ops.load_file_into_app(mut sh.app, idx)
             tui.Action.Redraw
         }
+        .SavePreferences => {
+            bdiff_shell.cli.save_preferences(mut sh.app)
+            tui.Action.Redraw
+        }
         .CopyText { text, .. } => {
             if !emit_osc52(text, sh.mux) {
                 sh.app.status_msg = "Copy failed (payload too large or write error)"
@@ -130,10 +134,8 @@ priv fn run_untracked_scan(repo_root: str, rx_ch: std.sync.Channel<bdiff_tui.dra
 }
 
 priv fn launch_tui(mut sh: ShellState, options: bdiff_shell.cli.CliOptions, enable_watch: bool, async_untracked: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
-    let _ = bdiff_core.state.update(mut sh.app, .SetViewMode { mode: options.view_mode })
-    sh.app.wrap_lines = options.wrap_lines
+    bdiff_shell.cli.configure_app(mut sh.app, options)
     sh.app.watching = enable_watch
-    sh.app.diff_opts = options.diff_opts
     let title = "bdiff — ${bdiff_tui.draw.sanitize_single_line(sh.app.session.title)}"
     let caps = terminal.caps_from_env()
     sh.mux = caps.mux
@@ -210,6 +212,7 @@ priv fn run_tui_loop(mut rt: tui.Runtime<bdiff_tui.draw.UiMsg>, mut sh: ShellSta
             terminal.Event.Background { light, .. } => {
                 if st.auto_theme && st.app.theme.is_light != light {
                     bdiff_core.state.set_theme(mut st.app, if light { bdiff_core.highlight.Theme.pierre_light() } else { bdiff_core.highlight.Theme.pierre_dark() })
+                    st.app.theme_spec = "auto"
                     st.app.status_msg = ""
                     return tui.Action.Redraw
                 }
@@ -257,7 +260,7 @@ priv fn run_stdin_patch(explicit: bool, options: bdiff_shell.cli.CliOptions, mov
 }
 
 priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
-    match bdiff_shell.cli.parse_args(args, "bdiff") {
+    match bdiff_shell.cli.resolve_args(args, "bdiff") {
         .Help => write_stdout(bdiff_shell.cli.format_help("bdiff", false)),
         .Version => write_stdout("${bdiff_shell.cli.version_string("bdiff")}\n"),
         .ListThemes => write_stdout(bdiff_shell.cli.format_themes_list()),
@@ -275,6 +278,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
             2
         }
         .Run { target, options } => {
+            if !options.config_warning.is_empty() { std.sys.Stdio.eprintln("bdiff: warning: ${options.config_warning}") }
             let (resolved_theme, auto_theme) = match bdiff_shell.cli.resolve_theme_spec(options.theme_arg) {
                 .Ok(pair) => move pair,
                 .Err(msg) => {

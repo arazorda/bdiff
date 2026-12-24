@@ -772,3 +772,37 @@ test "v0.0.9 visual selection V+y copy, ranged note, help modal, resizable sideb
   assert app.contains("[unviewed]")
   let _ = send_key(mut s, mut kb, 63, 0)
   assert s.overlay == Overlay.None
+
+test "TUI # removes the gutter, tabs follow preferences, and I cycles highlighting" =
+  let s = sample_state()
+  s.sidebar_open = false
+  s.tab_width = 2
+  apply_loaded_diff(mut s, 0, build_file_diff("plain.txt", "fooBar\n", "fooBaz\nA\tB\n", 3))
+  let vl = VListState {}
+  let kb = KeyBuffer {}
+  let app = TestApp.new @UiMsg(120u16, 18u16)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert app.contains("2 + A  B")
+  let _ = send_key(mut s, mut kb, '#', 0)
+  assert not s.show_line_numbers
+  let _ = send_key(mut s, mut kb, 'I', 0)
+  assert s.diff_opts.intraline_mode == .Char
+  let assert .Some(d) = s.diffs[0]
+  assert d.rows[1].intraline[0].start == 5
+  s.tab_width = 7
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert app.contains("+ A       B")
+  assert not app.contains("2 + A")
+  assert app.contains("Intraline: char")
+  let _ = send_key(mut s, mut kb, 'I', 0)
+  assert s.diff_opts.intraline_mode == .Off
+  let _ = update(mut s, .ToggleViewMode)
+  let _ = update(mut s, .ToggleWrap)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert app.contains("[split]") and app.contains("+ A       B")
+  assert not app.contains("2 + A")
+  let _ = send_key(mut s, mut kb, '#', 0)
+  let _ = send_key(mut s, mut kb, 'I', 0)
+  let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
+  assert app.contains("2 + A       B")
+  assert s.diff_opts.intraline_mode == .Word

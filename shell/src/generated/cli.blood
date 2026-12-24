@@ -10,6 +10,13 @@ pub struct CliOptions {
     pub git_cli: bool = false
     pub diff_opts: bdiff_core.model.DiffOpts = bdiff_core.model.DiffOpts {}
     pub theme_arg: str = ""
+    pub show_line_numbers: bool = true
+    pub tab_width: u64 = 4
+    pub font_family: str = ""
+    pub font_size: f32 = bdiff_core.prefs.FONT_DEFAULT
+    pub sidebar_width: u16 = 30
+    pub config_path: str = ""
+    pub config_warning: str = ""
 }
 
 /// Parsed CLI command shared by both frontends.
@@ -36,9 +43,97 @@ pub fn version_string(bin_name: str) -> str {
     "${bin_name} ${bdiff_core.model.VERSION}"
 }
 
+priv fn parse_display_value(mut opts: CliOptions, flag: str, value: str) -> Option<str> {
+    if value.is_empty() { return .Some("${flag} requires a value") }
+    match flag {
+        "--config" => { opts.config_path = value.clone() }
+        "--font" => { opts.font_family = value.clone() }
+        "--intraline" => {
+            match bdiff_core.prefs.parse_intraline(value) {
+                .Some(mode) => { opts.diff_opts.intraline_mode = mode }
+                .None => return .Some("--intraline expects word, char or off"),
+            }
+        }
+        "--tab-width" => {
+            try { opts.tab_width = bdiff_core.prefs.clamp_tab_width(std.num.parse_u64(value)?) } catch {
+                Malformed { .. } | std.Overflow { .. } => return .Some("--tab-width expects an unsigned integer"),
+            }
+        }
+        "--font-size" => {
+            let pt = {
+                try { std.num.parse_f32(value)? } catch {
+                    Malformed { .. } => return .Some("--font-size expects a number in points"),
+                }
+            }
+            if !std.f32.is_finite(pt) { return .Some("--font-size expects a finite number in points") }
+            opts.font_size = bdiff_core.prefs.clamp_font_size(pt)
+        }
+        _ => return .Some("unknown option: ${flag}"),
+    };
+    .None
+}
+
+priv fn env_bool(key: str, fallback: bool) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(key) ?? "" {
+        "1" | "true" | "yes" => true,
+        "0" | "false" | "no" => false,
+        _ => fallback,
+    }
+}
+
+/// Parse once to identify the config path (respecting option values and --), then
+/// replay explicit flags over the environment and file defaults in any argument order.
+pub fn resolve_args(args: Vec<str>, bin_name: str) -> CliCmd needs { std.sys.Fs, std.sys.Env } {
+    let cmd = parse_args(args, bin_name)
+    let path = match cmd {
+        .Run { options, .. } => if options.config_path.is_empty() { bdiff_core.prefs.config_path() } else { options.config_path.clone() },
+        _ => return move cmd,
+    }
+    let warning = ""
+    let p = match bdiff_core.prefs.load_prefs(path) {
+        .Ok(prefs) => move prefs,
+        .Err(msg) => {
+            warning = msg
+            bdiff_core.prefs.UserPrefs {}
+        }
+    }
+    let opts = CliOptions { config_path: path, config_warning: warning, theme_arg: std.sys.Env.var_non_empty("BDIFF_THEME") ?? p.theme.clone(), view_mode: p.view_mode, wrap_lines: env_bool("BDIFF_WRAP_LINES", p.wrap_lines), show_line_numbers: env_bool("BDIFF_SHOW_LINE_NUMBERS", p.show_line_numbers), tab_width: p.tab_width, diff_opts: bdiff_core.model.DiffOpts { intraline_mode: p.intraline_mode }, font_family: p.font_family.clone(), font_size: p.font_size, sidebar_width: p.sidebar_width }
+    match std.sys.Env.var("BDIFF_VIEW_MODE") ?? "" {
+        "split" => { opts.view_mode = .Split }
+        "unified" => { opts.view_mode = .Unified }
+        _ => (),
+    }
+    for (name, flag) in [("BDIFF_INTRALINE", "--intraline"), ("BDIFF_TAB_WIDTH", "--tab-width"), ("BDIFF_FONT", "--font"), ("BDIFF_FONT_SIZE", "--font-size")] {
+        if std.sys.Env.var_non_empty(name) is .Some(value) {
+            let _ = parse_display_value(mut opts, flag, value)
+        }
+    }
+    parse_args(args, bin_name, move opts)
+}
+
+pub fn configure_app(mut app: bdiff_core.state.AppState, opts: CliOptions) {
+    let _ = bdiff_core.state.update(mut app, .SetViewMode { mode: opts.view_mode })
+    app.wrap_lines = opts.wrap_lines
+    app.show_line_numbers = opts.show_line_numbers
+    app.tab_width = opts.tab_width
+    app.sidebar_width = opts.sidebar_width
+    app.font_family = opts.font_family.clone()
+    app.font_size = opts.font_size
+    app.config_path = opts.config_path.clone()
+    app.theme_spec = opts.theme_arg.clone()
+    app.diff_opts = opts.diff_opts
+    bdiff_core.state.sync_intraline(mut app)
+}
+
+pub fn save_preferences(mut app: bdiff_core.state.AppState) needs { std.sys.Fs } {
+    app.status_msg = match bdiff_core.prefs.save_prefs(app.config_path, bdiff_core.state.current_prefs(app)) {
+        .Ok(_) => "Saved preferences to ${app.config_path}",
+        .Err(msg) => msg,
+    }
+}
+
 /// Parses command-line arguments (excluding `argv[0]`) into a `CliCmd`.
-pub fn parse_args(args: Vec<str>, bin_name: str) -> CliCmd {
-    let opts = CliOptions {}
+pub fn parse_args(args: Vec<str>, bin_name: str, move opts: CliOptions = CliOptions {}) -> CliCmd {
     let staged = false
     let tracked_only = false
     let stop_flags = false
@@ -76,6 +171,16 @@ pub fn parse_args(args: Vec<str>, bin_name: str) -> CliCmd {
                     opts.wrap_lines = true
                     continue
                 }
+                "--line-numbers" | "--no-line-numbers" => {
+                    opts.show_line_numbers = a == "--line-numbers"
+                    continue
+                }
+                "--config" | "--font" | "--font-size" | "--intraline" | "--tab-width" => {
+                    if i >= args.len() { return .BadArgs { message: "${a} requires a value" } }
+                    if parse_display_value(mut opts, a, args[i]) is .Some(msg) { return .BadArgs { message: msg.clone() } }
+                    i += 1
+                    continue
+                }
                 "-W" | "--watch" => {
                     opts.watch = true
                     continue
@@ -111,6 +216,14 @@ pub fn parse_args(args: Vec<str>, bin_name: str) -> CliCmd {
                     continue
                 }
                 _ => {
+                    if a.starts_with("--config=") || a.starts_with("--font=") || a.starts_with("--font-size=") || a.starts_with("--intraline=") || a.starts_with("--tab-width=") {
+                        let eq: u64 = 0
+                        while eq < a.len() && a.byte(eq) != '=' {
+                            eq += 1
+                        }
+                        if parse_display_value(mut opts, a[0..eq].clone(), a[(eq + 1)..a.len()].clone()) is .Some(msg) { return .BadArgs { message: msg.clone() } }
+                        continue
+                    }
                     if a.starts_with("--completions=") {
                         let val = a[14..a.len()]
                         if val.is_empty() {
@@ -221,9 +334,17 @@ pub fn format_help(bin_name: str, is_gui: bool) -> str {
     out.push("    -w, --wrap              enable soft line wrapping\n")
     out.push("    -W, --watch             live-reload working tree / git diffs on file changes\n")
     out.push("    -b, --ignore-space      ignore all whitespace changes\n")
+    out.push("    --config <path>         read and save preferences at this JSON path\n")
+    out.push("    --intraline <mode>      word (default), char, or off\n")
+    out.push("    --line-numbers          show line numbers (default)\n")
+    out.push("    --no-line-numbers       hide line numbers\n")
+    out.push("    --tab-width <N>         spaces per tab (1–16, default 4)\n")
+    out.push("    --font <family>         GUI monospace font family or path\n")
+    out.push("    --font-size <pt>        GUI font size (8–32, default 13)\n")
     out.push("    --minimal               use minimal diff algorithm\n")
     out.push("    --git-cli               force git CLI diff backend (also automatic for reftable/unsupported repos)\n\n")
     out.push("  environment:\n")
+    out.push("    BDIFF_CONFIG            overrides XDG_CONFIG_HOME/bdiff/config.json\n")
     out.push("    BDIFF_THEME             default theme name or VS Code JSON/JSONC path when --theme is unset\n")
     if !is_gui {
         out.push("\n  keys:\n")
@@ -245,6 +366,7 @@ pub fn format_help(bin_name: str, is_gui: bool) -> str {
         out.push("    ]c / [c                 next / previous hunk (n / N when not searching)\n")
         out.push("    ]f / [f, } / {          next / previous file\n")
         out.push("    s / w                   toggle split view / soft line wrapping\n")
+        out.push("    I / #                   cycle intraline highlights / toggle line numbers\n")
         out.push("    W / A                   toggle ignore whitespace / minimal diff algorithm\n")
         out.push("    e / E                   expand nearest hidden context gap / expand all\n")
         out.push("    Tab / Enter             switch focus / open file or toggle folder\n")

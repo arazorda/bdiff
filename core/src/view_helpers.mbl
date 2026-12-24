@@ -1,6 +1,7 @@
 --- Pure, renderer-agnostic view helpers shared by both `bdiff_tui` and `bdiff_gui`.
 module bdiff_core.view_helpers
 
+import bdiff_core.prefs (clamp_tab_width)
 import bdiff_core.highlight (Theme)
 import bdiff_core.model (DiffRowKind, SearchMatch, SpanStyle, StyledSpan)
 
@@ -85,44 +86,36 @@ pub def overlay_search_spans(
     if pos < sp.end then out.push(StyledSpan { start = pos, end = sp.end, style = sp.style })
   out
 
---- Expands `\t` to 4 spaces inside `text[start_b..end_b]` without copying intermediate slices.
-pub def expand_tabs_slice(text : str, start_b, end_b : u64) -> str =
+--- Expands `\t` to a configurable number of spaces inside `text[start_b..end_b]` without copying intermediate slices.
+pub def expand_tabs_slice(text : str, start_b, end_b : u64, tab_width : u64 = 4) -> str =
   let n = text.len()
   let lo = if start_b < n then start_b else n
   let hi = if end_b < n then end_b else n
   if lo >= hi then return ""
   let out = std.text.with_capacity(hi - lo + 16)
+  let spaces = "                "[0..clamp_tab_width(tab_width)]
   let run = lo
   let i = lo
   while i < hi
     if text.byte(i) == 9 then
       if i > run then out.push(text[run..i])
-      out.push("    ")
+      out.push(spaces)
       run = i + 1
     i += 1
   if run < hi then out.push(text[run..hi])
   out
 
---- Expands `\t` to 4 spaces across `text` and remaps every `StyledSpan` byte range.
-pub def expand_tabs_with_spans(text : str, spans : Vec StyledSpan) -> (str, Vec StyledSpan) =
+--- Expands `\t` to a configurable number of spaces across `text` and remaps every `StyledSpan` byte range.
+pub def expand_tabs_with_spans(text : str, spans : Vec StyledSpan, tab_width : u64 = 4) -> (str, Vec StyledSpan) =
   let n = text.len()
-  let out = std.text.with_capacity(n + 16)
+  let width = clamp_tab_width(tab_width)
+  let out = expand_tabs_slice(text, 0, n, width)
+  -- Map every byte, including codepoint boundaries inside a grapheme cluster.
   let byte_map : Vec u64 = Vec.with_capacity @u64(n + 1)
-  let i : u64 = 0
-  while i < n
-    byte_map.push(out.len())
-    if text.byte(i) == 9 then
-      out.push("    ")
-      i += 1
-    else
-      let cl = std.text.cluster_bounded(text, i, n)
-      let end = if cl.end > i then cl.end else i + 1
-      let k = i + 1
-      while k < end
-        byte_map.push(out.len())
-        k += 1
-      out.push(text[i..end])
-      i = end
+  let extra : u64 = 0
+  for i in 0u64..n
+    byte_map.push(i + extra)
+    if text.byte(i) == 9 then extra += width - 1
   byte_map.push(out.len())
   let mapped : Vec StyledSpan = Vec.with_capacity @StyledSpan(spans.len())
   for sp in spans

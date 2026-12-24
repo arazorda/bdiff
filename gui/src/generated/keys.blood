@@ -99,6 +99,8 @@ pub fn register_keys(s: bdiff_core.state.AppState, chord: u8, mut v: ui.View<UiM
             bind_shifted(mut v, 'Y', .Act { action: .CopyCurrentHunk })
             bind_char(mut v, 'a', none, .Act { action: .StageCurrentHunk })
             bind_char(mut v, 'x', none, .Act { action: .UnstageCurrentHunk })
+            bind_shifted(mut v, 'I', .Act { action: .CycleIntralineMode })
+            bind_shifted(mut v, '#', .Act { action: .ToggleLineNumbers })
             bind_shifted(mut v, 'W', .Act { action: .ToggleIgnoreWhitespace })
             bind_shifted(mut v, 'A', .Act { action: .ToggleDiffAlgorithm })
             bind_char(mut v, 'r', none, .Act { action: .Reload })

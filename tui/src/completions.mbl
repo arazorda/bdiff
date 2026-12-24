@@ -30,6 +30,13 @@ const ZSH_COMPLETION : str = """
       '(-w --wrap)'{-w,--wrap}'[enable soft line wrapping]' \\
       '(-W --watch)'{-W,--watch}'[live-reload working tree diffs on file changes]' \\
       '(-b --ignore-space)'{-b,--ignore-space}'[ignore all whitespace changes]' \\
+      '--intraline[highlight changed words or characters]:mode:(word char off)' \\
+      '(--line-numbers --no-line-numbers)--line-numbers[show line numbers]' \\
+      '(--line-numbers --no-line-numbers)--no-line-numbers[hide line numbers]' \\
+      '--tab-width[spaces per tab]:spaces:' \\
+      '--font[GUI font family or path]:font:' \\
+      '--font-size[GUI font size]:points:' \\
+      '--config[preferences file]:config:_files' \\
       '--minimal[use minimal diff algorithm]' \\
       '--git-cli[force git CLI diff backend]' \\
       '(-T --theme)'{-T,--theme}'[color theme name or VS Code JSON/JSONC path]:theme:->theme' \\
@@ -62,11 +69,15 @@ const BASH_COMPLETION : str = """
       prev="$${COMP_WORDS[COMP_CWORD-1]}"
     fi
 
-    opts="--staged --cached --tracked -uno --split -s --unified -u --wrap -w --watch -W --ignore-space -b --minimal --theme -T --list-themes --git-cli --completions --help -h --version -V pr"
+    opts="--staged --cached --tracked -uno --split -s --unified -u --wrap -w --watch -W --ignore-space -b --minimal --intraline --line-numbers --no-line-numbers --tab-width --font --font-size --config --theme -T --list-themes --git-cli --completions --help -h --version -V pr"
     themes="pierre-dark pierre-light github-dark catppuccin-mocha auto"
     shells="zsh bash fish"
 
     case "$$prev" in
+      --intraline)
+        COMPREPLY=( $$(compgen -W "word char off" -- "$$cur") )
+        return 0
+        ;;
       -T|--theme)
         COMPREPLY=( $$(compgen -W "$$themes" -- "$$cur") $$(compgen -f -- "$$cur") )
         return 0
@@ -123,6 +134,13 @@ const FISH_COMPLETION : str = """
   complete -c bdiff -s w -l wrap -d 'Enable soft line wrapping'
   complete -c bdiff -s W -l watch -d 'Live-reload working tree diffs on file changes'
   complete -c bdiff -s b -l ignore-space -d 'Ignore all whitespace changes'
+  complete -c bdiff -l intraline -x -a 'word char off' -d 'Intraline highlighting'
+  complete -c bdiff -l line-numbers -d 'Show line numbers'
+  complete -c bdiff -l no-line-numbers -d 'Hide line numbers'
+  complete -c bdiff -l tab-width -x -d 'Spaces per tab'
+  complete -c bdiff -l font -r -d 'GUI font family or path'
+  complete -c bdiff -l font-size -x -d 'GUI font size in points'
+  complete -c bdiff -l config -r -d 'Preferences file'
   complete -c bdiff -l minimal -d 'Use minimal diff algorithm'
   complete -c bdiff -l git-cli -d 'Force git CLI diff backend'
   complete -c bdiff -s T -l theme -r -a 'pierre-dark pierre-light github-dark catppuccin-mocha auto' -d 'Color theme or VS Code JSON/JSONC path'

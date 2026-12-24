@@ -651,3 +651,38 @@ test "v0.0.9 visual selection V+y copy, ranged note, help modal, resizable sideb
     let _ = send_key(mut s, mut kb, 63, 0)
     assert s.overlay == bdiff_core.state.Overlay.None
 }
+
+test "TUI # removes the gutter, tabs follow preferences, and I cycles highlighting" {
+    let s = sample_state()
+    s.sidebar_open = false
+    s.tab_width = 2
+    bdiff_core.state.apply_loaded_diff(mut s, 0, bdiff_core.diff_view.build_file_diff("plain.txt", "fooBar\n", "fooBaz\nA\tB\n", 3))
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(120u16, 18u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.contains("2 + A  B")
+    let _ = send_key(mut s, mut kb, '#', 0)
+    assert !s.show_line_numbers
+    let _ = send_key(mut s, mut kb, 'I', 0)
+    assert s.diff_opts.intraline_mode == .Char
+    let assert .Some(d) = s.diffs[0]
+    assert d.rows[1].intraline[0].start == 5
+    s.tab_width = 7
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.contains("+ A       B")
+    assert !app.contains("2 + A")
+    assert app.contains("Intraline: char")
+    let _ = send_key(mut s, mut kb, 'I', 0)
+    assert s.diff_opts.intraline_mode == .Off
+    let _ = bdiff_core.state.update(mut s, .ToggleViewMode)
+    let _ = bdiff_core.state.update(mut s, .ToggleWrap)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.contains("[split]") && app.contains("+ A       B")
+    assert !app.contains("2 + A")
+    let _ = send_key(mut s, mut kb, '#', 0)
+    let _ = send_key(mut s, mut kb, 'I', 0)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.contains("2 + A       B")
+    assert s.diff_opts.intraline_mode == .Word
+}

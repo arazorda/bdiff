@@ -21,7 +21,9 @@ import bdiff_shell.cli (
   ReloadBackend,
   format_help,
   format_themes_list,
-  parse_args,
+  configure_app,
+  resolve_args,
+  save_preferences,
   resolve_theme_spec,
   version_string,
 )
@@ -127,6 +129,9 @@ def run_effect(mut sh : ShellState, move eff : Effect) -> TuiAction
     .LoadFile { idx } ->
       load_file_into_app(mut sh.app, idx)
       TuiAction.Redraw
+    .SavePreferences ->
+      save_preferences(mut sh.app)
+      TuiAction.Redraw
     .CopyText { text, .. } ->
       if not emit_osc52(text, sh.mux) then
         sh.app.status_msg = "Copy failed (payload too large or write error)"
@@ -156,10 +161,8 @@ def run_untracked_scan(repo_root : str, rx_ch : Channel UiMsg, waker : Waker)
 
 def launch_tui(mut sh : ShellState, options : CliOptions, enable_watch, async_untracked : bool) -> u8
   needs Fs, Env, Stdio, Process, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
-  let _ = update(mut sh.app, .SetViewMode { mode = options.view_mode })
-  sh.app.wrap_lines = options.wrap_lines
+  configure_app(mut sh.app, options)
   sh.app.watching = enable_watch
-  sh.app.diff_opts = options.diff_opts
   let title = "bdiff — ${sanitize_single_line(sh.app.session.title)}"
   let caps = caps_from_env()
   sh.mux = caps.mux
@@ -240,6 +243,7 @@ def run_tui_loop(
         Event.Background { light, .. } ->
           if st.auto_theme and st.app.theme.is_light != light then
             set_theme(mut st.app, if light then Theme.pierre_light() else Theme.pierre_dark())
+            st.app.theme_spec = "auto"
             st.app.status_msg = ""
             return TuiAction.Redraw
           return TuiAction.None
@@ -292,7 +296,7 @@ def run_stdin_patch(explicit : bool, options : CliOptions, move theme : Theme, a
 
 def run_cli(args : Vec str) -> u8
   needs Fs, Env, Stdio, Process, Clock, Tasks, HostSys, TermWakeCtlSys, TermWakeSys, Libc, ExitCleanup =
-  case parse_args(args, "bdiff") of
+  case resolve_args(args, "bdiff") of
     .Help       -> write_stdout(format_help("bdiff", false))
     .Version    -> write_stdout("${version_string("bdiff")}\n")
     .ListThemes -> write_stdout(format_themes_list())
@@ -306,6 +310,7 @@ def run_cli(args : Vec str) -> u8
       Stdio.eprintln("bdiff: ${message}")
       2
     .Run { target, options } ->
+      if not options.config_warning.is_empty() then Stdio.eprintln("bdiff: warning: ${options.config_warning}")
       let (resolved_theme, auto_theme) = case resolve_theme_spec(options.theme_arg) of
         .Ok(pair) -> move pair
         .Err(msg) ->

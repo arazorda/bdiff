@@ -15,9 +15,6 @@ import bdiff_core.state (
 )
 
 import bdiff_gui.draw (
-  FONT_DEFAULT,
-  FONT_MAX,
-  FONT_MIN,
   STATUS_H,
   STICKY_H,
   TOOLBAR_H,
@@ -33,7 +30,9 @@ import bdiff_shell.cli (
   ReloadBackend,
   format_help,
   format_themes_list,
-  parse_args,
+  configure_app,
+  resolve_args,
+  save_preferences,
   resolve_theme_spec,
   version_string,
 )
@@ -109,6 +108,8 @@ def run_effect(mut st : GuiState, move eff : Effect, mut cmds : Cmds UiMsg)
     .None -> ()
     .Quit -> cmds.quit()
     .LoadFile { idx } -> load_file_into_app(mut st.app, idx)
+    .SavePreferences ->
+      save_preferences(mut st.app)
     .CopyText { text, label } ->
       case pipe_to_cmd("pbcopy", [], st.cwd, text) of
         .Ok(_)    -> st.app.status_msg = "Copied ${label}"
@@ -186,14 +187,15 @@ pub def apply_wheel_sidebar(mut st : GuiState, dy : f32, precise : bool) =
     let back = (-delta).to_u64()
     st.app.tree_scroll = if st.app.tree_scroll > back then st.app.tree_scroll - back else 0
 
---- Adjusts monospace font zoom clamped to `FONT_MIN..FONT_MAX` (or resets to `FONT_DEFAULT`) and updates viewport.
+--- Adjusts monospace font zoom clamped to `FONT_MIN..FONT_MAX` (or resets to the configured base size) and updates viewport.
 pub def apply_zoom(mut st : GuiState, delta : f32, reset : bool) =
-  let next = if reset then FONT_DEFAULT else st.prefs.font_size + delta
-  let clamped = if next < FONT_MIN then FONT_MIN else if next > FONT_MAX then FONT_MAX else next
+  let next = if reset then st.prefs.base_font_size else st.prefs.font_size + delta
+  let clamped = bdiff_core.prefs.clamp_font_size(next)
   st.prefs.font_size = clamped
+  st.app.font_size = clamped
   st.prefs.sub_scroll_y = 0.0
   sync_viewport(mut st)
-  st.app.status_msg = "Font ${clamped.to_u64()}pt"
+  st.app.status_msg = "Font ${clamped}pt"
 
 --- Processes one `UiMsg` from the native GPU window and executes any resulting `Effect`.
 pub def handle_msg(mut st : GuiState, move msg : UiMsg, mut cmds : Cmds UiMsg)
@@ -244,19 +246,23 @@ pub def handle_msg(mut st : GuiState, move msg : UiMsg, mut cmds : Cmds UiMsg)
 def draw_gui(st : GuiState, mut v : View UiMsg) =
   draw_app(st.app, st.prefs, st.chord, mut v)
 
+pub def configure_gui(mut st : GuiState, options : CliOptions) =
+  configure_app(mut st.app, options)
+  st.prefs.base_font_size = options.font_size
+  st.prefs.font_size = options.font_size
+  sync_viewport(mut st)
+
 def launch_window(move st : GuiState, options : CliOptions) -> u8
   needs Fs, Process, WindowHost =
-  let _ = update(mut st.app, .SetViewMode { mode = options.view_mode })
-  st.app.wrap_lines = options.wrap_lines
-  st.app.diff_opts = options.diff_opts
+  configure_gui(mut st, options)
   let can_watch = not st.app.session.repo_root.is_empty() or (st.app.session.target is .FilePair { .. })
   let watch_ok = options.watch and can_watch
   st.watching = watch_ok
   st.app.watching = watch_ok
-  sync_viewport(mut st)
   if watch_ok then st.watch_fp = watch_fingerprint(st.app)
   let r = ui.app.Runner.open @ui.app.Main @UiMsg()
   defer r.close()
+  if not st.app.font_family.is_empty() then r.font(ui.FACE_USER, st.app.font_family)
   while r.next(
     mut st,
     \(s, mut sh) ->
@@ -293,7 +299,7 @@ def read_all_stdin() -> Bytes
 
 def run_cli(args : Vec str) -> u8
   needs Fs, Env, Stdio, Process, Tasks, WindowHost =
-  case parse_args(args, "bdiff-gui") of
+  case resolve_args(args, "bdiff-gui") of
     .Help       -> write_stdout(format_help("bdiff-gui", true))
     .Version    -> write_stdout("${version_string("bdiff-gui")}\n")
     .ListThemes -> write_stdout(format_themes_list())
@@ -304,6 +310,7 @@ def run_cli(args : Vec str) -> u8
       Stdio.eprintln("bdiff-gui: ${message}")
       2u8
     .Run { target, options } ->
+      if not options.config_warning.is_empty() then Stdio.eprintln("bdiff-gui: warning: ${options.config_warning}")
       let (theme, _) = case resolve_theme_spec(options.theme_arg) of
         .Ok(pair) -> move pair
         .Err(msg) ->

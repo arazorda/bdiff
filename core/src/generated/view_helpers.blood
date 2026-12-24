@@ -86,19 +86,20 @@ pub fn overlay_search_spans(base_spans: Vec<bdiff_core.model.StyledSpan>, text_l
     out
 }
 
-/// Expands `\t` to 4 spaces inside `text[start_b..end_b]` without copying intermediate slices.
-pub fn expand_tabs_slice(text: str, start_b: u64, end_b: u64) -> str {
+/// Expands `\t` to a configurable number of spaces inside `text[start_b..end_b]` without copying intermediate slices.
+pub fn expand_tabs_slice(text: str, start_b: u64, end_b: u64, tab_width: u64 = 4) -> str {
     let n = text.len()
     let lo = if start_b < n { start_b } else { n }
     let hi = if end_b < n { end_b } else { n }
     if lo >= hi { return "" }
     let out = std.text.with_capacity(hi - lo + 16)
+    let spaces = "                "[0..bdiff_core.prefs.clamp_tab_width(tab_width)]
     let run = lo
     let i = lo
     while i < hi {
         if text.byte(i) == 9 {
             if i > run { out.push(text[run..i]) }
-            out.push("    ")
+            out.push(spaces)
             run = i + 1
         }
         i += 1
@@ -107,28 +108,16 @@ pub fn expand_tabs_slice(text: str, start_b: u64, end_b: u64) -> str {
     out
 }
 
-/// Expands `\t` to 4 spaces across `text` and remaps every `StyledSpan` byte range.
-pub fn expand_tabs_with_spans(text: str, spans: Vec<bdiff_core.model.StyledSpan>) -> (str, Vec<bdiff_core.model.StyledSpan>) {
+/// Expands `\t` to a configurable number of spaces across `text` and remaps every `StyledSpan` byte range.
+pub fn expand_tabs_with_spans(text: str, spans: Vec<bdiff_core.model.StyledSpan>, tab_width: u64 = 4) -> (str, Vec<bdiff_core.model.StyledSpan>) {
     let n = text.len()
-    let out = std.text.with_capacity(n + 16)
+    let width = bdiff_core.prefs.clamp_tab_width(tab_width)
+    let out = expand_tabs_slice(text, 0, n, width)
     let byte_map: Vec<u64> = Vec.with_capacity<u64>(n + 1)
-    let i: u64 = 0
-    while i < n {
-        byte_map.push(out.len())
-        if text.byte(i) == 9 {
-            out.push("    ")
-            i += 1
-        } else {
-            let cl = std.text.cluster_bounded(text, i, n)
-            let end = if cl.end > i { cl.end } else { i + 1 }
-            let k = i + 1
-            while k < end {
-                byte_map.push(out.len())
-                k += 1
-            }
-            out.push(text[i..end])
-            i = end
-        }
+    let extra: u64 = 0
+    for i in 0u64..n {
+        byte_map.push(i + extra)
+        if text.byte(i) == 9 { extra += width - 1 }
     }
     byte_map.push(out.len())
     let mapped: Vec<bdiff_core.model.StyledSpan> = Vec.with_capacity<bdiff_core.model.StyledSpan>(spans.len())

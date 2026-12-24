@@ -1,0 +1,122 @@
+--- Persisted display preferences. File and environment access use only the core Fs and Env services.
+module bdiff_core.prefs
+
+import bdiff_core.model (IntralineMode, ViewMode)
+import std.json (Bad, Cursor, Kind, encode)
+import std.sys (Env, Fs, IoError, IoKind)
+
+pub const FONT_MIN : f32 = 8.0
+pub const FONT_MAX : f32 = 32.0
+pub const FONT_DEFAULT : f32 = 13.0
+
+pub record UserPrefs
+  pub theme : str = ""
+  pub view_mode : ViewMode = .Unified
+  pub wrap_lines : bool = false
+  pub show_line_numbers : bool = true
+  pub tab_width : u64 = 4
+  pub intraline_mode : IntralineMode = .Word
+  pub font_family : str = ""
+  pub font_size : f32 = FONT_DEFAULT
+  pub sidebar_width : u16 = 30
+  deriving Eq, Show
+
+pub def clamp_tab_width(n : u64) -> u64 = if n < 1 then 1 else if n > 16 then 16 else n
+
+pub def clamp_font_size(pt : f32) -> f32 =
+  if pt < FONT_MIN then FONT_MIN else if pt > FONT_MAX then FONT_MAX else pt
+
+pub def intraline_name(mode : IntralineMode) -> str =
+  case mode of
+    .Word -> "word"
+    .Char -> "char"
+    .Off -> "off"
+
+pub def parse_intraline(value : str) -> Option IntralineMode =
+  case value of
+    "word" -> .Some(.Word)
+    "char" -> .Some(.Char)
+    "off" -> .Some(.Off)
+    _ -> .None
+
+pub def config_path() -> str
+  needs Env =
+  if Env.var_non_empty("BDIFF_CONFIG") is .Some(path) then return path.clone()
+  if Env.var_non_empty("XDG_CONFIG_HOME") is .Some(dir) then return "${dir}/bdiff/config.json"
+  if Env.var_non_empty("HOME") is .Some(home) then return "${home}/.config/bdiff/config.json"
+  ""
+
+def decode_prefs(text : str) -> Result UserPrefs str
+  fails Bad =
+  let root = Cursor.new(text)
+  let check = Cursor.new(text)
+  check.skip_value()?
+  if not check.at_end() then return .Err("unexpected trailing content")
+  if root.kind()? != Kind.Object then return .Err("expected a JSON object")
+  let p = UserPrefs {}
+  p.theme = root.str_or("theme", p.theme)?
+  p.view_mode = case root.str_or("view_mode", "unified")? of
+    "unified" -> .Unified
+    "split" -> .Split
+    _ -> return .Err("view_mode must be unified or split")
+  p.wrap_lines = root.bool_or("wrap_lines", p.wrap_lines)?
+  p.show_line_numbers = root.bool_or("show_line_numbers", p.show_line_numbers)?
+  let width = root.i64_or("tab_width", p.tab_width.to_i64())?
+  p.tab_width = if width < 1 then 1 else clamp_tab_width(width.to_u64())
+  p.intraline_mode = case parse_intraline(root.str_or("intraline_mode", "word")?) of
+    .Some(mode) -> mode
+    .None -> return .Err("intraline_mode must be word, char or off")
+  p.font_family = root.str_or("font_family", p.font_family)?
+  p.font_size = clamp_font_size(root.f64_or("font_size", p.font_size.to_f64())?.to_f32())
+  let sidebar = root.i64_or("sidebar_width", p.sidebar_width.to_i64())?
+  p.sidebar_width = (if sidebar < 18 then 18 else if sidebar > 60 then 60 else sidebar).to_u16()
+  .Ok(move p)
+
+pub def parse_prefs(text : str) -> Result UserPrefs str =
+  try decode_prefs(text)?
+  catch
+    err -> .Err(err.format())
+
+pub def prefs_json(p : UserPrefs) -> str =
+  let mode = if p.view_mode == .Split then "split" else "unified"
+  """
+  {
+    "theme": ${encode(p.theme)},
+    "view_mode": "${mode}",
+    "wrap_lines": ${p.wrap_lines},
+    "show_line_numbers": ${p.show_line_numbers},
+    "tab_width": ${p.tab_width},
+    "intraline_mode": "${intraline_name(p.intraline_mode)}",
+    "font_family": ${encode(p.font_family)},
+    "font_size": ${p.font_size},
+    "sidebar_width": ${p.sidebar_width}
+  }
+
+  """
+
+pub def load_prefs(path : str) -> Result UserPrefs str
+  needs Fs =
+  if path.is_empty() then return .Ok(UserPrefs {})
+  let text =
+    try Fs.read_text(path)?
+    catch
+      IoError { kind = IoKind.NotFound, .. } -> return .Ok(UserPrefs {})
+      IoError { kind, .. } -> return .Err("cannot read config '${path}': ${kind.message()}")
+      Malformed { .. } -> return .Err("config '${path}' is not valid UTF-8")
+  case parse_prefs(text) of
+    .Ok(p) -> .Ok(move p)
+    .Err(msg) -> .Err("invalid config '${path}': ${msg}")
+
+pub def save_prefs(path : str, p : UserPrefs) -> Result () str
+  needs Fs =
+  if path.is_empty() then return .Err("No config path available. Set BDIFF_CONFIG or HOME")
+  let dir =
+    try std.path.parent(path)?
+    catch
+      NotFound { .. } -> ""
+  try
+    if not dir.is_empty() then Fs.make_dir_all(dir)?
+    Fs.write_atomic(path, prefs_json(p))?
+    .Ok(())
+  catch
+    IoError { kind, .. } -> .Err("cannot save config '${path}': ${kind.message()}")

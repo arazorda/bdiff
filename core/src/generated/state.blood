@@ -45,6 +45,9 @@ pub enum Action {
     ToggleViewMode
     SetViewMode { mode: bdiff_core.model.ViewMode }
     ToggleWrap
+    ToggleLineNumbers
+    CycleIntralineMode
+    SavePreferences
     ScrollX { delta: i64 }
     ScrollXReset
     ExpandGap { gap_idx: u64 }
@@ -101,6 +104,7 @@ pub struct CommandSpec {
 @derive(Eq, Show)
 pub enum Effect {
     None
+    SavePreferences
     LoadFile { idx: u64 }
     CopyText { text: str, label: str }
     GitApplyPatch { repo_root: str, patch: str, cached: bool, reverse: bool, label: str }
@@ -126,6 +130,12 @@ pub struct AppState {
     pub focus: FocusPane = .Diff
     pub view_mode: bdiff_core.model.ViewMode = .Unified
     pub wrap_lines: bool = false
+    pub show_line_numbers: bool = true
+    pub tab_width: u64 = 4
+    pub font_family: str = ""
+    pub font_size: f32 = bdiff_core.prefs.FONT_DEFAULT
+    pub config_path: str = ""
+    pub theme_spec: str = ""
     pub diff_opts: bdiff_core.model.DiffOpts = bdiff_core.model.DiffOpts {}
     pub watching: bool = false
     pub is_patch_mode: bool = false
@@ -152,7 +162,7 @@ pub struct AppState {
 
 /// Built-in command palette catalog.
 pub fn default_commands() -> Vec<CommandSpec> {
-    [CommandSpec { title: "Toggle split / unified view", shortcut: "s", category: "View", action: .ToggleViewMode }, CommandSpec { title: "Toggle line wrap", shortcut: "w", category: "View", action: .ToggleWrap }, CommandSpec { title: "Toggle file sidebar", shortcut: "b", category: "View", action: .ToggleSidebar }, CommandSpec { title: "Widen file sidebar", shortcut: ">", category: "View", action: .ResizeSidebar { delta: 4 } }, CommandSpec { title: "Narrow file sidebar", shortcut: "<", category: "View", action: .ResizeSidebar { delta: -4 } }, CommandSpec { title: "Toggle ignore whitespace", shortcut: "W", category: "Diff", action: .ToggleIgnoreWhitespace }, CommandSpec { title: "Toggle minimal diff algorithm", shortcut: "A", category: "Diff", action: .ToggleDiffAlgorithm }, CommandSpec { title: "Cycle color theme", shortcut: "t", category: "Theme", action: .CycleTheme }, CommandSpec { title: "Theme: Pierre Dark", shortcut: "", category: "Theme", action: .SetTheme { preset: .PierreDark } }, CommandSpec { title: "Theme: Pierre Light", shortcut: "", category: "Theme", action: .SetTheme { preset: .PierreLight } }, CommandSpec { title: "Theme: GitHub Dark", shortcut: "", category: "Theme", action: .SetTheme { preset: .GithubDark } }, CommandSpec { title: "Theme: Catppuccin Mocha", shortcut: "", category: "Theme", action: .SetTheme { preset: .CatppuccinMocha } }, CommandSpec { title: "Toggle file viewed", shortcut: "v", category: "Review", action: .ToggleViewed }, CommandSpec { title: "Filter unviewed files", shortcut: "U", category: "Review", action: .ToggleUnviewedFilter }, CommandSpec { title: "Next unviewed file", shortcut: "]v", category: "Review", action: .NextUnviewedFile }, CommandSpec { title: "Clear all viewed marks", shortcut: "", category: "Review", action: .ClearAllViewed }, CommandSpec { title: "Toggle visual line selection", shortcut: "V", category: "Select", action: .ToggleVisual }, CommandSpec { title: "Copy selected lines", shortcut: "y", category: "Copy", action: .CopySelection }, CommandSpec { title: "Add or edit review note", shortcut: "c", category: "Review", action: .OpenNoteEditor }, CommandSpec { title: "Export review notes (Markdown)", shortcut: "M", category: "Review", action: .ExportNotesMarkdown }, CommandSpec { title: "Stage current hunk", shortcut: "a", category: "Git", action: .StageCurrentHunk }, CommandSpec { title: "Unstage current hunk", shortcut: "x", category: "Git", action: .UnstageCurrentHunk }, CommandSpec { title: "Conflict: accept ours", shortcut: "1", category: "Conflict", action: .ResolveActiveConflict { choice: .Ours } }, CommandSpec { title: "Conflict: accept theirs", shortcut: "2", category: "Conflict", action: .ResolveActiveConflict { choice: .Theirs } }, CommandSpec { title: "Conflict: accept both", shortcut: "3", category: "Conflict", action: .ResolveActiveConflict { choice: .Both } }, CommandSpec { title: "Expand all hidden context", shortcut: "E", category: "Diff", action: .ExpandAllGaps }, CommandSpec { title: "Collapse all folders", shortcut: "", category: "Tree", action: .CollapseAllDirs }, CommandSpec { title: "Expand all folders", shortcut: "", category: "Tree", action: .ExpandAllDirs }, CommandSpec { title: "Copy active file path", shortcut: "y", category: "Copy", action: .CopyFilePath }, CommandSpec { title: "Copy current hunk patch", shortcut: "Y", category: "Copy", action: .CopyCurrentHunk }, CommandSpec { title: "Copy current line text", shortcut: "", category: "Copy", action: .CopyCurrentLine }, CommandSpec { title: "Reload diff", shortcut: "r", category: "Diff", action: .Reload }, CommandSpec { title: "Jump to next hunk", shortcut: "]c", category: "Navigate", action: .NextHunk }, CommandSpec { title: "Jump to previous hunk", shortcut: "[c", category: "Navigate", action: .PrevHunk }, CommandSpec { title: "Next changed file", shortcut: "]f", category: "Navigate", action: .NextFile }, CommandSpec { title: "Previous changed file", shortcut: "[f", category: "Navigate", action: .PrevFile }, CommandSpec { title: "Show keyboard shortcuts", shortcut: "?", category: "App", action: .OpenHelp }, CommandSpec { title: "Quit bdiff", shortcut: "q", category: "App", action: .Quit }]
+    [CommandSpec { title: "Toggle split / unified view", shortcut: "s", category: "View", action: .ToggleViewMode }, CommandSpec { title: "Toggle line wrap", shortcut: "w", category: "View", action: .ToggleWrap }, CommandSpec { title: "Toggle line numbers", shortcut: "#", category: "View", action: .ToggleLineNumbers }, CommandSpec { title: "Cycle intraline highlighting: word / char / off", shortcut: "I", category: "Diff", action: .CycleIntralineMode }, CommandSpec { title: "Save preferences", shortcut: "", category: "View", action: .SavePreferences }, CommandSpec { title: "Toggle file sidebar", shortcut: "b", category: "View", action: .ToggleSidebar }, CommandSpec { title: "Widen file sidebar", shortcut: ">", category: "View", action: .ResizeSidebar { delta: 4 } }, CommandSpec { title: "Narrow file sidebar", shortcut: "<", category: "View", action: .ResizeSidebar { delta: -4 } }, CommandSpec { title: "Toggle ignore whitespace", shortcut: "W", category: "Diff", action: .ToggleIgnoreWhitespace }, CommandSpec { title: "Toggle minimal diff algorithm", shortcut: "A", category: "Diff", action: .ToggleDiffAlgorithm }, CommandSpec { title: "Cycle color theme", shortcut: "t", category: "Theme", action: .CycleTheme }, CommandSpec { title: "Theme: Pierre Dark", shortcut: "", category: "Theme", action: .SetTheme { preset: .PierreDark } }, CommandSpec { title: "Theme: Pierre Light", shortcut: "", category: "Theme", action: .SetTheme { preset: .PierreLight } }, CommandSpec { title: "Theme: GitHub Dark", shortcut: "", category: "Theme", action: .SetTheme { preset: .GithubDark } }, CommandSpec { title: "Theme: Catppuccin Mocha", shortcut: "", category: "Theme", action: .SetTheme { preset: .CatppuccinMocha } }, CommandSpec { title: "Toggle file viewed", shortcut: "v", category: "Review", action: .ToggleViewed }, CommandSpec { title: "Filter unviewed files", shortcut: "U", category: "Review", action: .ToggleUnviewedFilter }, CommandSpec { title: "Next unviewed file", shortcut: "]v", category: "Review", action: .NextUnviewedFile }, CommandSpec { title: "Clear all viewed marks", shortcut: "", category: "Review", action: .ClearAllViewed }, CommandSpec { title: "Toggle visual line selection", shortcut: "V", category: "Select", action: .ToggleVisual }, CommandSpec { title: "Copy selected lines", shortcut: "y", category: "Copy", action: .CopySelection }, CommandSpec { title: "Add or edit review note", shortcut: "c", category: "Review", action: .OpenNoteEditor }, CommandSpec { title: "Export review notes (Markdown)", shortcut: "M", category: "Review", action: .ExportNotesMarkdown }, CommandSpec { title: "Stage current hunk", shortcut: "a", category: "Git", action: .StageCurrentHunk }, CommandSpec { title: "Unstage current hunk", shortcut: "x", category: "Git", action: .UnstageCurrentHunk }, CommandSpec { title: "Conflict: accept ours", shortcut: "1", category: "Conflict", action: .ResolveActiveConflict { choice: .Ours } }, CommandSpec { title: "Conflict: accept theirs", shortcut: "2", category: "Conflict", action: .ResolveActiveConflict { choice: .Theirs } }, CommandSpec { title: "Conflict: accept both", shortcut: "3", category: "Conflict", action: .ResolveActiveConflict { choice: .Both } }, CommandSpec { title: "Expand all hidden context", shortcut: "E", category: "Diff", action: .ExpandAllGaps }, CommandSpec { title: "Collapse all folders", shortcut: "", category: "Tree", action: .CollapseAllDirs }, CommandSpec { title: "Expand all folders", shortcut: "", category: "Tree", action: .ExpandAllDirs }, CommandSpec { title: "Copy active file path", shortcut: "y", category: "Copy", action: .CopyFilePath }, CommandSpec { title: "Copy current hunk patch", shortcut: "Y", category: "Copy", action: .CopyCurrentHunk }, CommandSpec { title: "Copy current line text", shortcut: "", category: "Copy", action: .CopyCurrentLine }, CommandSpec { title: "Reload diff", shortcut: "r", category: "Diff", action: .Reload }, CommandSpec { title: "Jump to next hunk", shortcut: "]c", category: "Navigate", action: .NextHunk }, CommandSpec { title: "Jump to previous hunk", shortcut: "[c", category: "Navigate", action: .PrevHunk }, CommandSpec { title: "Next changed file", shortcut: "]f", category: "Navigate", action: .NextFile }, CommandSpec { title: "Previous changed file", shortcut: "[f", category: "Navigate", action: .PrevFile }, CommandSpec { title: "Show keyboard shortcuts", shortcut: "?", category: "App", action: .OpenHelp }, CommandSpec { title: "Quit bdiff", shortcut: "q", category: "App", action: .Quit }]
 }
 
 /// Constructs initial `AppState` for `session` with `theme` (defaults to `Theme.pierre_dark()`).
@@ -349,6 +359,7 @@ pub fn merge_untracked_files(mut s: AppState, move untracked: Vec<bdiff_core.mod
 
 /// Highlights `loaded`, installs it into `s.diffs[idx]` (zero duplicate clone), and syncs stats.
 pub fn apply_loaded_diff(mut s: AppState, idx: u64, move loaded: bdiff_core.model.LoadedFileDiff) {
+    let _ = bdiff_core.diff_view.refresh_intraline(mut loaded, s.diff_opts.intraline_mode)
     bdiff_core.highlight.highlight_file_diff(mut loaded, s.theme)
     if idx < s.session.files.len() {
         s.total_added = s.total_added - s.session.files[idx].added + loaded.added
@@ -373,8 +384,29 @@ pub fn apply_loaded_diff(mut s: AppState, idx: u64, move loaded: bdiff_core.mode
     }
 }
 
+/// Keep inactive cached files lazy, including preloaded patches without source blobs.
+pub fn sync_intraline(mut s: AppState) {
+    let idx = s.selected_file
+    if idx >= s.diffs.len() { return }
+    match move s.diffs[idx].take() {
+        .Some(d) => {
+            if bdiff_core.diff_view.refresh_intraline(mut d, s.diff_opts.intraline_mode) {
+                bdiff_core.highlight.highlight_file_diff(mut d, s.theme)
+                s.diff_rev += 1
+            }
+            s.diffs[idx] = .Some(move d)
+        }
+        .None => (),
+    }
+}
+
+pub fn current_prefs(s: AppState) -> bdiff_core.prefs.UserPrefs {
+    bdiff_core.prefs.UserPrefs { theme: if s.theme_spec.is_empty() { s.theme.name.clone() } else { s.theme_spec.clone() }, view_mode: s.view_mode, wrap_lines: s.wrap_lines, show_line_numbers: s.show_line_numbers, tab_width: s.tab_width, intraline_mode: s.diff_opts.intraline_mode, font_family: s.font_family.clone(), font_size: s.font_size, sidebar_width: s.sidebar_width }
+}
+
 /// Switches `s.theme` and re-highlights every loaded diff in `s.diffs` once (no double work).
 pub fn set_theme(mut s: AppState, move t: bdiff_core.highlight.Theme) {
+    s.theme_spec = t.name.clone()
     s.theme = move t
     for slot in mut s.diffs {
         match move slot.take() {
@@ -466,6 +498,20 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
             set_view_mode(mut s, if s.view_mode == .Unified { bdiff_core.model.ViewMode.Split } else { bdiff_core.model.ViewMode.Unified })
         }
         .SetViewMode { mode } => set_view_mode(mut s, mode),
+        .SavePreferences => return .SavePreferences,
+        .ToggleLineNumbers => {
+            s.show_line_numbers = !s.show_line_numbers
+            s.status_msg = if s.show_line_numbers { "Line numbers on" } else { "Line numbers off" }
+        }
+        .CycleIntralineMode => {
+            s.diff_opts.intraline_mode = match s.diff_opts.intraline_mode {
+                .Word => .Char,
+                .Char => .Off,
+                .Off => .Word,
+            }
+            sync_intraline(mut s)
+            s.status_msg = "Intraline: ${bdiff_core.prefs.intraline_name(s.diff_opts.intraline_mode)}"
+        }
         .ToggleWrap => {
             s.wrap_lines = !s.wrap_lines
             s.scroll_x = 0
@@ -532,14 +578,14 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
         .ToggleIgnoreWhitespace => {
             if s.is_patch_mode { s.status_msg = "Patch input is pre-diffed" } else {
                 let next = if s.diff_opts.space == .Exact { bdiff_core.model.SpaceMode.IgnoreAll } else { bdiff_core.model.SpaceMode.Exact }
-                s.diff_opts = bdiff_core.model.DiffOpts { space: next, algo: s.diff_opts.algo }
+                s.diff_opts.space = next
                 return invalidate_for_opts(mut s, if next == .Exact { "Whitespace: exact" } else { "Whitespace: ignore all" })
             }
         }
         .ToggleDiffAlgorithm => {
             if s.is_patch_mode { s.status_msg = "Patch input is pre-diffed" } else {
                 let next = if s.diff_opts.algo == .Standard { bdiff_core.model.AlgoMode.Minimal } else { bdiff_core.model.AlgoMode.Standard }
-                s.diff_opts = bdiff_core.model.DiffOpts { space: s.diff_opts.space, algo: next }
+                s.diff_opts.algo = next
                 return invalidate_for_opts(mut s, if next == .Standard { "Diff algorithm: standard" } else { "Diff algorithm: minimal" })
             }
         }
@@ -1192,6 +1238,7 @@ priv fn select_file_at(mut s: AppState, idx: u64) -> Effect {
     s.scroll_x = 0
     s.status_msg = ""
     if idx < s.diffs.len() && (s.diffs[idx] is .Some(_)) {
+        sync_intraline(mut s)
         clamp_scroll_in_bounds(mut s)
         clamp_cursor_in_bounds(mut s)
         if !s.search_query.is_empty() { refresh_search(mut s, false) } else {

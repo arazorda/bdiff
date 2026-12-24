@@ -285,18 +285,13 @@ pub fn reload_app_session(mut app: bdiff_core.state.AppState, cwd: str, backend:
         .GitCli { target } => {
             match (try fallback_git_diff(cwd, target, app.diff_opts)) {
                 .Ok(parsed) => {
-                    let th = app.theme.clone()
-                    let vm = app.view_mode
-                    let wr = app.wrap_lines
-                    let dopts = app.diff_opts
-                    let watching = app.watching
-                    let next_app = bdiff_core.state.AppState.from_patch_reloadable(move parsed.session, move parsed.diffs, move th)
-                    next_app.view_mode = vm
-                    next_app.wrap_lines = wr
-                    next_app.diff_opts = dopts
-                    next_app.watching = watching
-                    next_app.status_msg = ok_msg.clone()
-                    app = move next_app
+                    let _ = bdiff_core.state.apply_session(mut app, move parsed.session)
+                    let idx: u64 = 0
+                    for d in move parsed.diffs {
+                        bdiff_core.state.apply_loaded_diff(mut app, idx, move d)
+                        idx += 1
+                    }
+                    app.status_msg = ok_msg.clone()
                 }
                 .Err(GitOpError.Failed { message }) => { app.status_msg = "Reload failed: ${message}" }
             }

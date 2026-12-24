@@ -1,11 +1,11 @@
---- Pure diff-to-row builder, word/token intraline differ, side-by-side split-row builder,
+--- Pure diff-to-row builder, word and character intraline differs, side-by-side split-row builder,
 --- interactive context expansion, and case-insensitive in-diff search (`bdiff_core.diff_view`).
 module bdiff_core.diff_view
 
 import diff (Algorithm, Comparison, Edit, EditOp, Options as DiffLibOptions, Space, compare, compare_pretrimmed, context_gap, is_binary, stats, window)
 
 import bdiff_core.model (
-  AlgoMode, ContextGap, DiffOpts, DiffRow, DiffRowKind, EditKind, HunkAnchor, IntralineSpan,
+  AlgoMode, ContextGap, DiffOpts, DiffRow, DiffRowKind, EditKind, HunkAnchor, IntralineMode, IntralineSpan,
   LineEdit, LoadedFileDiff, SearchMatch, SpaceMode, SplitRow,
 )
 
@@ -122,6 +122,23 @@ pub def compute_intraline(old_text, new_text : str) -> (Vec IntralineSpan, Vec I
     new_end -= 1
   let m = old_end - pref
   let k = new_end - pref
+  if k > 0 and m > MAX_LCS_CELLS / k then return ([], [])
+  let (old_spans, new_spans, middle_bytes, middle_non_ws) = diff_middle(old_text, new_text, old_toks, new_toks, pref, m, k)
+  matched_bytes += middle_bytes
+  matched_non_ws += middle_non_ws
+  let max_bytes = if old_n > new_n then old_n else new_n
+  if matched_bytes * 4 < max_bytes then return ([], [])
+  if has_non_ws(old_toks) and has_non_ws(new_toks) and matched_non_ws == 0 then return ([], [])
+  (old_spans, new_spans)
+
+--- Shared bounded LCS. Word mode also uses the matched byte counts for its similarity filter.
+def diff_middle(
+  old_text, new_text : str,
+  old_toks, new_toks : Vec Token,
+  pref, m, k : u64,
+) -> (Vec IntralineSpan, Vec IntralineSpan, u64, u64) =
+  let matched_bytes : u64 = 0
+  let matched_non_ws : u64 = 0
   let old_spans : Vec IntralineSpan = []
   let new_spans : Vec IntralineSpan = []
   if m == 0 then
@@ -131,7 +148,6 @@ pub def compute_intraline(old_text, new_text : str) -> (Vec IntralineSpan, Vec I
     for i in 0u64..m
       push_span(mut old_spans, old_toks[pref + i])
   else
-    if m > MAX_LCS_CELLS / k then return ([], [])
     let stride = k + 1
     let dp : Vec u32 = Vec.filled @u32((m + 1) * stride, 0u32)
     let ri = m
@@ -169,14 +185,69 @@ pub def compute_intraline(old_text, new_text : str) -> (Vec IntralineSpan, Vec I
     while j < k
       push_span(mut new_spans, new_toks[pref + j])
       j += 1
-  let max_bytes = if old_n > new_n then old_n else new_n
-  if matched_bytes * 4 < max_bytes then return ([], [])
-  if has_non_ws(old_toks) and has_non_ws(new_toks) and matched_non_ws == 0 then return ([], [])
-  (old_spans, new_spans)
+  (old_spans, new_spans, matched_bytes, matched_non_ws)
+
+const MAX_CHAR_MIDDLE : u64 = 512
+
+def char_tokens(text : str, start, end : u64) -> Vec Token =
+  let toks : Vec Token = []
+  let i = start
+  while i < end and toks.len() <= MAX_CHAR_MIDDLE
+    let next = i + utf8_step(text.byte(i))
+    toks.push(Token { start = i, end = next, is_ws = false })
+    i = next
+  toks
+
+def middle_span(start, end : u64) -> Vec IntralineSpan =
+  if start < end then [IntralineSpan { start, end }] else []
+
+--- Trim equal bytes and back up to scalar boundaries before allocating any tokens.
+--- A large differing middle gets a single highlight per side, regardless of line length.
+pub def compute_intraline_char(old_text, new_text : str) -> (Vec IntralineSpan, Vec IntralineSpan) =
+  let a = old_text.len()
+  let b = new_text.len()
+  let start : u64 = 0
+  while start < a and start < b and old_text.byte(start) == new_text.byte(start)
+    start += 1
+  while start > 0 and not old_text.is_char_boundary(start)
+    start -= 1
+  while a > start and b > start and old_text.byte(a - 1) == new_text.byte(b - 1)
+    a -= 1
+    b -= 1
+  while a < old_text.len() and not old_text.is_char_boundary(a)
+    a += 1
+    b += 1
+  if a == start or b == start or a - start > MAX_CHAR_MIDDLE * 4 or b - start > MAX_CHAR_MIDDLE * 4 then
+    return (middle_span(start, a), middle_span(start, b))
+  let left = char_tokens(old_text, start, a)
+  let right = char_tokens(new_text, start, b)
+  if left.len() > MAX_CHAR_MIDDLE or right.len() > MAX_CHAR_MIDDLE then
+    return (middle_span(start, a), middle_span(start, b))
+  let (osp, nsp, _, _) = diff_middle(old_text, new_text, left, right, 0, left.len(), right.len())
+  (osp, nsp)
+
+def diff_pair(old_text, new_text : str, mode : IntralineMode) -> (Vec IntralineSpan, Vec IntralineSpan) =
+  case mode of
+    .Word -> compute_intraline(old_text, new_text)
+    .Char -> compute_intraline_char(old_text, new_text)
+    .Off  -> ([], [])
+
+--- Reuse pairing, preserving context expansion, hunk anchors and search offsets.
+pub def refresh_intraline(mut d : LoadedFileDiff, mode : IntralineMode) -> bool =
+  if mode == d.intraline_mode then return false
+  d.intraline_mode = mode
+  for pair in d.split_rows
+    case pair of
+      .Pair { left = .Some(i), right = .Some(j) } if i != j ->
+        let (osp, nsp) = diff_pair(d.rows[i].text, d.rows[j].text, mode)
+        d.rows[i].intraline = osp
+        d.rows[j].intraline = nsp
+      _ -> ()
+  true
 
 --- Single-pass intraline pairing + side-by-side `SplitRow` construction, updating every
 --- `HunkAnchor.split_row_idx` and populating `row.intraline` on paired delete/add blocks.
-pub def build_split_rows(mut rows : Vec DiffRow, mut hunks : Vec HunkAnchor) -> Vec SplitRow =
+pub def build_split_rows(mut rows : Vec DiffRow, mut hunks : Vec HunkAnchor, mode : IntralineMode = .Word) -> Vec SplitRow =
   let out : Vec SplitRow = []
   let n = rows.len()
   let hi : u64 = 0
@@ -203,7 +274,7 @@ pub def build_split_rows(mut rows : Vec DiffRow, mut hunks : Vec HunkAnchor) -> 
         let add_n = i - add_start
         let pair_n = if del_n < add_n then del_n else add_n
         for k in 0u64..pair_n
-          let (osp, nsp) = compute_intraline(rows[del_start + k].text, rows[add_start + k].text)
+          let (osp, nsp) = diff_pair(rows[del_start + k].text, rows[add_start + k].text, mode)
           rows[del_start + k].intraline = osp
           rows[add_start + k].intraline = nsp
         let count = if del_n > add_n then del_n else add_n
@@ -346,6 +417,7 @@ def materialize_from_gaps(
   old_offsets, new_offsets : Vec u64,
   raw_edits : Vec LineEdit,
   gaps : Vec ContextGap,
+  mode : IntralineMode,
 ) -> (Vec DiffRow, Vec HunkAnchor, Vec SplitRow) =
   let old_n = offset_line_count(old_offsets)
   let new_n = offset_line_count(new_offsets)
@@ -369,17 +441,17 @@ def materialize_from_gaps(
     emit_hunk_segment(raw_old, raw_new, old_offsets, new_offsets, raw_edits, mut ei, cur_a, old_n, cur_b, new_n, pending_gap, mut rows, mut hunks)
   else if pending_gap is .Some(gi) then
     rows.push(DiffRow { kind = .HunkHeader, text = "···", gap_idx = .Some(gi) })
-  let split_rows = build_split_rows(mut rows, mut hunks)
+  let split_rows = build_split_rows(mut rows, mut hunks, mode)
   (rows, hunks, split_rows)
 
 def rebuild_with_gaps(mut loaded : LoadedFileDiff, move next_gaps : Vec ContextGap) =
-  let (rows, hunks, split_rows) = materialize_from_gaps(loaded.raw_old.view_of(), loaded.raw_new.view_of(), loaded.old_offsets, loaded.new_offsets, loaded.raw_edits, next_gaps)
+  let (rows, hunks, split_rows) = materialize_from_gaps(loaded.raw_old.view_of(), loaded.raw_new.view_of(), loaded.old_offsets, loaded.new_offsets, loaded.raw_edits, next_gaps, loaded.intraline_mode)
   loaded.gaps = next_gaps
   loaded.rows = rows
   loaded.hunks = hunks
   loaded.split_rows = split_rows
 
---- Computes line-level diff rows, intraline word spans, split rows, hunk anchors, and expandable
+--- Computes line-level diff rows, intraline spans, split rows, hunk anchors, and expandable
 --- context gaps using configurable whitespace and algorithm `opts`.
 pub def build_file_diff_with(path : str, old_bytes, new_bytes : [u8], context : u64, opts : DiffOpts) -> LoadedFileDiff =
   if is_binary(old_bytes) or is_binary(new_bytes) then return LoadedFileDiff.binary(path)
@@ -402,9 +474,10 @@ pub def build_file_diff_with(path : str, old_bytes, new_bytes : [u8], context : 
   let tail = old_n - base - offset_line_count(cmp.left)
   let raw_edits = convert_edits(cmp.edits, base, tail, old_n, new_n)
   let gaps = initial_gaps(raw_edits, context)
-  let (rows, hunks, split_rows) = materialize_from_gaps(old_bytes, new_bytes, old_offsets, new_offsets, raw_edits, gaps)
+  let (rows, hunks, split_rows) = materialize_from_gaps(old_bytes, new_bytes, old_offsets, new_offsets, raw_edits, gaps, opts.intraline_mode)
   LoadedFileDiff {
     path = path.clone(),
+    intraline_mode = opts.intraline_mode,
     is_binary = false,
     added = st.added,
     deleted = st.deleted,
