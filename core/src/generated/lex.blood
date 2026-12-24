@@ -470,6 +470,24 @@ priv fn scan_tail(d: [u8], i: u64, mut out: Vec<syntax.Span>) -> u64 {
     }
 }
 
+@inline @overflow(wrap)
+priv fn scan_slash_comment(d: [u8], i: u64, mut state: LexState, mut out: Vec<syntax.Span>) -> u64 {
+    let n = d.len
+    if d[i + 1] == '/' {
+        out.push(syntax.Span { start: i, end: n, tone: syntax.Tone.Comment })
+        return n
+    }
+    let at = std.bytes.find(d, i + 2, n, b"*/")
+    if at < n {
+        out.push(syntax.Span { start: i, end: at + 2, tone: syntax.Tone.Comment })
+        at + 2
+    } else {
+        out.push(syntax.Span { start: i, end: n, tone: syntax.Tone.Comment })
+        state.mode = .BlockComment
+        n
+    }
+}
+
 @overflow(wrap)
 priv fn lex_json(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
     let n = d.len
@@ -513,22 +531,8 @@ priv fn lex_json(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
         } else if b == 'n' && i + 4 <= n && std.bytes.eq(d[i..(i + 4)], b"null") {
             out.push(syntax.Span { start: i, end: i + 4, tone: syntax.Tone.Constant })
             i += 4
-        } else if b == '/' && i + 1 < n {
-            if d[i + 1] == '/' {
-                out.push(syntax.Span { start: i, end: n, tone: syntax.Tone.Comment })
-                return
-            } else if d[i + 1] == '*' {
-                let s0 = i
-                let at = std.bytes.find(d, i + 2, n, b"*/")
-                if at < n {
-                    out.push(syntax.Span { start: s0, end: at + 2, tone: syntax.Tone.Comment })
-                    i = at + 2
-                } else {
-                    out.push(syntax.Span { start: s0, end: n, tone: syntax.Tone.Comment })
-                    state.mode = .BlockComment
-                    return
-                }
-            } else { i += 1 }
+        } else if b == '/' && i + 1 < n && (d[i + 1] == '/' || d[i + 1] == '*') {
+            i = scan_slash_comment(d, i, mut state, mut out)
         } else if b == '\t' || b == '\r' { i += 1 } else {
             let nxt = advance_char(d, i)
             out.push(syntax.Span { start: i, end: nxt, tone: syntax.Tone.Plain })
@@ -703,52 +707,31 @@ priv fn lex_webscript(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
     while i < n {
         let b = d[i]
         let c = ASCII[b.to_u64()]
-        if (c & C_WS) != 0 {
-            i += 1
-            while i < n && (ASCII[d[i].to_u64()] & C_WS) != 0 {
-                i += 1
-            }
-            prev_dot = false
-        } else if (c & C_ID0) != 0 || b == '$' {
+        let was_dot = prev_dot
+        prev_dot = false
+        if (c & C_WS) != 0 { i = skip_ws(d, i) } else if (c & C_ID0) != 0 || b == '$' {
             let end = i + 1
             while end < n && ((ASCII[d[end].to_u64()] & C_IDC) != 0 || d[end] == '$') {
                 end += 1
             }
             let tone: syntax.Tone = {
-                if is_ts_kw(d, i, end) { syntax.Tone.Keyword } else if is_ts_const(d, i, end) { syntax.Tone.Constant } else if is_ts_type(d, i, end) { syntax.Tone.Type } else if (c & C_UPPER) != 0 { if is_all_caps(d, i, end) { syntax.Tone.Constant } else { syntax.Tone.Type } } else if end < n && d[end] == '(' { syntax.Tone.Function } else if prev_dot { syntax.Tone.Property } else { syntax.Tone.Plain }
+                if is_ts_kw(d, i, end) { syntax.Tone.Keyword } else if is_ts_const(d, i, end) { syntax.Tone.Constant } else if is_ts_type(d, i, end) { syntax.Tone.Type } else if (c & C_UPPER) != 0 { if is_all_caps(d, i, end) { syntax.Tone.Constant } else { syntax.Tone.Type } } else if end < n && d[end] == '(' { syntax.Tone.Function } else if was_dot { syntax.Tone.Property } else { syntax.Tone.Plain }
             }
             out.push(syntax.Span { start: i, end, tone })
             i = end
-            prev_dot = false
         } else if b == '"' || b == '\'' {
             let end = scan_quoted(d, i, b)
             out.push(syntax.Span { start: i, end, tone: syntax.Tone.StringLit })
             i = end
-            prev_dot = false
         } else if b == '`' {
             out.push(syntax.Span { start: i, end: i + 1, tone: syntax.Tone.StringLit })
             i = scan_ts_template(d, i + 1, mut state, mut out)
-            prev_dot = false
         } else if b == '/' && i + 1 < n && (d[i + 1] == '/' || d[i + 1] == '*') {
-            if d[i + 1] == '/' {
-                out.push(syntax.Span { start: i, end: n, tone: syntax.Tone.Comment })
-                return
-            }
-            let at = std.bytes.find(d, i + 2, n, b"*/")
-            if at < n {
-                out.push(syntax.Span { start: i, end: at + 2, tone: syntax.Tone.Comment })
-                i = at + 2
-            } else {
-                out.push(syntax.Span { start: i, end: n, tone: syntax.Tone.Comment })
-                state.mode = .BlockComment
-                return
-            }
-            prev_dot = false
+            i = scan_slash_comment(d, i, mut state, mut out)
         } else if (c & C_DIGIT) != 0 {
             let end = scan_number(d, i)
             out.push(syntax.Span { start: i, end, tone: syntax.Tone.Number })
             i = end
-            prev_dot = false
         } else if (c & C_PUNCT) != 0 {
             out.push(syntax.Span { start: i, end: i + 1, tone: syntax.Tone.Punctuation })
             prev_dot = b == '.'
@@ -756,17 +739,14 @@ priv fn lex_webscript(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
         } else if (c & C_OP) != 0 {
             out.push(syntax.Span { start: i, end: i + 1, tone: syntax.Tone.Operator })
             i += 1
-            prev_dot = false
         } else if b == '@' && i + 1 < n && (ASCII[d[i + 1].to_u64()] & C_ID0) != 0 {
             let end = scan_ident(d, i + 1)
             out.push(syntax.Span { start: i, end, tone: syntax.Tone.Info })
             i = end
-            prev_dot = false
         } else {
             let nxt = advance_char(d, i)
             out.push(syntax.Span { start: i, end: nxt, tone: syntax.Tone.Plain })
             i = nxt
-            prev_dot = false
         }
     }
 }
@@ -858,19 +838,14 @@ priv fn lex_rust(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
     while i < n {
         let b = d[i]
         let c = ASCII[b.to_u64()]
-        if (c & C_WS) != 0 {
-            i += 1
-            while i < n && (ASCII[d[i].to_u64()] & C_WS) != 0 {
-                i += 1
-            }
-            prev_dot = false
-        } else if (c & C_ID0) != 0 {
+        let was_dot = prev_dot
+        prev_dot = false
+        if (c & C_WS) != 0 { i = skip_ws(d, i) } else if (c & C_ID0) != 0 {
             if (b == 'r' || b == 'b') && i + 1 < n && (d[i + 1] == '"' || b == 'b' && d[i + 1] == '\'' || b == 'r' && d[i + 1] == '#') {
                 let s0 = i
                 if b == 'b' {
                     i = scan_quoted(d, i + 1, d[i + 1])
                     out.push(syntax.Span { start: s0, end: i, tone: syntax.Tone.StringLit })
-                    prev_dot = false
                     continue
                 }
                 let p = i + 1
@@ -899,7 +874,6 @@ priv fn lex_rust(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
                     }
                     out.push(syntax.Span { start: s0, end: p, tone: syntax.Tone.StringLit })
                     i = p
-                    prev_dot = false
                     continue
                 }
             }
@@ -907,16 +881,14 @@ priv fn lex_rust(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
             let tone: syntax.Tone = {
                 if is_rust_kw(d, i, end) { syntax.Tone.Keyword } else if end - i == 4 && std.bytes.eq(d[i..end], b"true") || end - i == 5 && std.bytes.eq(d[i..end], b"false") {
                     syntax.Tone.Constant
-                } else if is_rust_type(d, i, end) { syntax.Tone.Type } else if (c & C_UPPER) != 0 { if is_all_caps(d, i, end) { syntax.Tone.Constant } else { syntax.Tone.Type } } else if end < n && (d[end] == '(' || d[end] == '!') { syntax.Tone.Function } else if prev_dot { syntax.Tone.Property } else { syntax.Tone.Variable }
+                } else if is_rust_type(d, i, end) { syntax.Tone.Type } else if (c & C_UPPER) != 0 { if is_all_caps(d, i, end) { syntax.Tone.Constant } else { syntax.Tone.Type } } else if end < n && (d[end] == '(' || d[end] == '!') { syntax.Tone.Function } else if was_dot { syntax.Tone.Property } else { syntax.Tone.Variable }
             }
             out.push(syntax.Span { start: i, end, tone })
             i = end
-            prev_dot = false
         } else if b == '"' {
             let end = scan_quoted(d, i, '"')
             out.push(syntax.Span { start: i, end, tone: syntax.Tone.StringLit })
             i = end
-            prev_dot = false
         } else if b == '\'' {
             if i + 2 < n && (d[i + 1] == '\\' || d[i + 2] == '\'') {
                 let end = scan_quoted(d, i, '\'')
@@ -930,33 +902,17 @@ priv fn lex_rust(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
                 out.push(syntax.Span { start: i, end: i + 1, tone: syntax.Tone.Punctuation })
                 i += 1
             }
-            prev_dot = false
         } else if b == '/' && i + 1 < n && (d[i + 1] == '/' || d[i + 1] == '*') {
-            if d[i + 1] == '/' {
-                out.push(syntax.Span { start: i, end: n, tone: syntax.Tone.Comment })
-                return
-            }
-            let at = std.bytes.find(d, i + 2, n, b"*/")
-            if at < n {
-                out.push(syntax.Span { start: i, end: at + 2, tone: syntax.Tone.Comment })
-                i = at + 2
-            } else {
-                out.push(syntax.Span { start: i, end: n, tone: syntax.Tone.Comment })
-                state.mode = .BlockComment
-                return
-            }
-            prev_dot = false
+            i = scan_slash_comment(d, i, mut state, mut out)
         } else if b == '#' && i + 1 < n && (d[i + 1] == '[' || d[i + 1] == '!' && i + 2 < n && d[i + 2] == '[') {
             let close = std.bytes.find_byte(d, i + 2, n, ']')
             let end = if close < n { close + 1 } else { n }
             out.push(syntax.Span { start: i, end, tone: syntax.Tone.Info })
             i = end
-            prev_dot = false
         } else if (c & C_DIGIT) != 0 {
             let end = scan_number(d, i)
             out.push(syntax.Span { start: i, end, tone: syntax.Tone.Number })
             i = end
-            prev_dot = false
         } else if (c & C_PUNCT) != 0 {
             out.push(syntax.Span { start: i, end: i + 1, tone: syntax.Tone.Punctuation })
             prev_dot = b == '.'
@@ -964,12 +920,10 @@ priv fn lex_rust(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
         } else if (c & C_OP) != 0 {
             out.push(syntax.Span { start: i, end: i + 1, tone: syntax.Tone.Operator })
             i += 1
-            prev_dot = false
         } else {
             let nxt = advance_char(d, i)
             out.push(syntax.Span { start: i, end: nxt, tone: syntax.Tone.Plain })
             i = nxt
-            prev_dot = false
         }
     }
 }
@@ -1106,12 +1060,12 @@ priv fn lex_blood_ml(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
     while i < n {
         let b = d[i]
         let c = ASCII[b.to_u64()]
+        let was_dot = prev_dot
+        let can_var = allow_variant
+        prev_dot = false
+        allow_variant = false
         if (c & C_WS) != 0 {
-            i += 1
-            while i < n && (ASCII[d[i].to_u64()] & C_WS) != 0 {
-                i += 1
-            }
-            prev_dot = false
+            i = skip_ws(d, i)
             allow_variant = true
         } else if (c & C_ID0) != 0 {
             if (b == 'r' || b == 'b') && i + 1 < n && d[i + 1] == '"' {
@@ -1121,20 +1075,16 @@ priv fn lex_blood_ml(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
                 } else { scan_quoted(d, i + 1, '"') }
                 out.push(syntax.Span { start: i, end, tone: syntax.Tone.StringLit })
                 i = end
-                prev_dot = false
-                allow_variant = false
                 continue
             }
             let end = scan_ident(d, i + 1)
             let tone: syntax.Tone = {
                 if is_mbl_kw(d, i, end) { syntax.Tone.Keyword } else if end - i == 4 && std.bytes.eq(d[i..end], b"true") || end - i == 5 && std.bytes.eq(d[i..end], b"false") {
                     syntax.Tone.Constant
-                } else if is_mbl_type(d, i, end) { syntax.Tone.Type } else if (c & C_UPPER) != 0 { if is_all_caps(d, i, end) { syntax.Tone.Constant } else { syntax.Tone.Type } } else if end < n && d[end] == '(' { syntax.Tone.Function } else if prev_dot { syntax.Tone.Property } else { syntax.Tone.Plain }
+                } else if is_mbl_type(d, i, end) { syntax.Tone.Type } else if (c & C_UPPER) != 0 { if is_all_caps(d, i, end) { syntax.Tone.Constant } else { syntax.Tone.Type } } else if end < n && d[end] == '(' { syntax.Tone.Function } else if was_dot { syntax.Tone.Property } else { syntax.Tone.Plain }
             }
             out.push(syntax.Span { start: i, end, tone })
             i = end
-            prev_dot = false
-            allow_variant = false
         } else if b == '-' && i + 1 < n && d[i + 1] == '-' {
             out.push(syntax.Span { start: i, end: n, tone: syntax.Tone.Comment })
             return
@@ -1147,20 +1097,14 @@ priv fn lex_blood_ml(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
                 emit_interp_body(d, i, end, mut out)
                 i = end
             }
-            prev_dot = false
-            allow_variant = false
         } else if b == '\'' {
             let end = scan_quoted(d, i, '\'')
             out.push(syntax.Span { start: i, end, tone: syntax.Tone.StringLit })
             i = end
-            prev_dot = false
-            allow_variant = false
-        } else if b == '.' && allow_variant && i + 1 < n && (ASCII[d[i + 1].to_u64()] & C_UPPER) != 0 {
+        } else if b == '.' && can_var && i + 1 < n && (ASCII[d[i + 1].to_u64()] & C_UPPER) != 0 {
             let end = scan_ident(d, i + 1)
             out.push(syntax.Span { start: i, end, tone: syntax.Tone.Constant })
             i = end
-            prev_dot = false
-            allow_variant = false
         } else if b == '@' && i + 1 < n && (ASCII[d[i + 1].to_u64()] & C_ID0) != 0 {
             let end = scan_ident(d, i + 1)
             let tone = {
@@ -1168,14 +1112,10 @@ priv fn lex_blood_ml(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
             }
             out.push(syntax.Span { start: i, end, tone })
             i = end
-            prev_dot = false
-            allow_variant = false
         } else if (c & C_DIGIT) != 0 {
             let end = scan_number(d, i)
             out.push(syntax.Span { start: i, end, tone: syntax.Tone.Number })
             i = end
-            prev_dot = false
-            allow_variant = false
         } else if (c & C_PUNCT) != 0 {
             out.push(syntax.Span { start: i, end: i + 1, tone: syntax.Tone.Punctuation })
             prev_dot = b == '.'
@@ -1184,23 +1124,17 @@ priv fn lex_blood_ml(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
         } else if (c & C_OP) != 0 {
             out.push(syntax.Span { start: i, end: i + 1, tone: syntax.Tone.Operator })
             i += 1
-            prev_dot = false
             allow_variant = true
         } else {
             let nxt = advance_char(d, i)
             out.push(syntax.Span { start: i, end: nxt, tone: syntax.Tone.Plain })
             i = nxt
-            prev_dot = false
-            allow_variant = false
         }
     }
 }
 
+@derive(Copy)
 priv struct CodeCfg {
-    priv keywords: str
-    priv prim_types: str = ""
-    priv consts: str = "true false null nil nullptr undefined iota"
-    priv c_types: bool = true
     priv line_cmt: u8 = 1
     priv block_cmt: u8 = 1
     priv triple_dq: bool = false
@@ -1213,44 +1147,111 @@ priv struct CodeCfg {
     priv dot_prop: bool = true
 }
 
+@inline @overflow(wrap)
+priv fn in_bucket(d: [u8], lo: u64, hi: u64, words: [str]) -> bool {
+    let w = hi - lo
+    if w >= words.len { return false }
+    let t: [u8] = words[w]
+    let i: u64 = 0
+    while i < t.len {
+        if t[i] == d[lo] && std.bytes.eq(d[lo..hi], t[i..(i + w)]) { return true }
+        i += w
+    }
+    false
+}
+
+priv const C_TY: [str; 20] = ["", "", "", "int", "voidboolcharlongbyte", "shortfloatbytes", "doublestring", "", "", "", "", "", "", "", "", "", "", "", "", ""]
+
+priv const C_CO: [str; 20] = ["", "", "", "nil", "truenulliota", "false", "", "nullptr", "", "undefined", "", "", "", "", "", "", "", "", "", ""]
+
+priv const RL_CO: [str; 20] = ["", "", "", "nil", "true", "false", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]
+
+priv const CPP_KW: [str; 20] = ["", "", "doif", "fornewtry", "autocaseelseenumgotothis", "breakcatchclassconstfinalthrowunionusingwhile", "deleteexportexternfriendinlinepublicreturnsizeofstaticstructswitch", "defaultmutableprivatetypedefvirtualconcept", "continueexplicitnoexceptoperatoroverridetemplatetypenamevolatileco_awaitco_yieldrequires", "constexprconstevalnamespaceprotectedco_return", "", "", "", "static_assert", "", "", "", "", "", ""]
+
+priv const CPP_TY: [str; 20] = ["", "", "", "int", "voidboolcharlongbyte", "shortfloatbytes", "doublestringsignedsize_tint8_t", "ssize_tuint8_tint16_tint32_tint64_twchar_tchar8_t", "unsigneduint16_tuint32_tuint64_tchar16_tchar32_t", "", "", "", "", "", "", "", "", "", "", ""]
+
+priv const GO_KW: [str; 20] = ["", "", "goif", "formapvar", "casechanelsefuncgototype", "breakconstdeferrange", "importreturnselectstructswitch", "defaultpackage", "continue", "interface", "", "fallthrough", "", "", "", "", "", "", "", ""]
+
+priv const GO_TY: [str; 20] = ["", "", "", "intany", "voidboolcharlongbyteint8uintrune", "shortfloatbytesint16int32int64uint8error", "doublestringuint16uint32uint64", "uintptrfloat32float64", "", "complex64", "complex128", "", "", "", "", "", "", "", "", ""]
+
+priv const ZIG_KW: [str; 20] = ["", "", "fnifor", "andasmforpubtryvar", "elseenumtest", "alignasyncawaitbreakcatchconstdefererrorunionwhile", "exportexterninlineopaqueorelsepackedresumereturnstructswitch", "anytypenoaliassuspend", "anyframecallconvcomptimecontinueerrdefernoinlinevolatile", "addrspaceallowzeronosuspend", "", "linksectionthreadlocalunreachable", "", "", "", "", "", "", "", ""]
+
+priv const ZIG_TY: [str; 20] = ["", "", "u8i8", "intu16u32u64i16i32i64f16f32f64", "voidboolcharlongbyteu128i128f128type", "shortfloatbytesusizeisizec_int", "doublestringc_uintc_char", "", "noreturnanyerror", "anyopaque", "", "", "", "", "", "", "", "", "", ""]
+
+priv const JAVA_KW: [str; 20] = ["", "", "doif", "fornewtryvar", "caseelseenumthis", "breakcatchclassfinalsuperthrowwhileyield", "assertimportnativepublicrecordreturnsealedstaticswitchthrows", "defaultextendsfinallypackageprivate", "abstractcontinuevolatile", "interfaceprotectedtransient", "implementsinstanceof", "", "synchronized", "", "", "", "", "", "", ""]
+
+priv const KOTLIN_KW: [str; 20] = ["", "", "asbydoifinis", "forfunouttryvalvar", "dataelseenuminitopenthiswhen", "breakcatchclassconstsuperthrowwherewhile", "importinlineobjectpublicreturnsealed", "finallypackageprivatesuspend", "abstractcontinueinternallateinitoperatoroverride", "companioninterfaceprotectedtypealias", "", "constructor", "", "", "", "", "", "", "", ""]
+
+priv const SWIFT_KW: [str; 20] = ["", "", "asdoifinis", "forlettryvar", "caseelseenumfuncinitopenselfSelfsome", "actorasyncawaitbreakcatchclassdeferguardinoutsuperthrowwherewhile", "deinitimportpublicrepeatreturnstaticstructswitchthrows", "defaultprivate", "continueinternalmutatingoperatoroverrideprotocolrethrows", "extensionsubscripttypealias", "", "fallthroughfileprivate", "", "", "associatedtype", "", "", "", "", ""]
+
+priv const CSHARP_KW: [str; 20] = ["", "", "asdoifinis", "fornewoutreftryvar", "basecaseelseenumgotolockthis", "asyncawaitbreakcatchclassconsteventfixedthrowusingwhileyield", "externparamspublicrecordreturnsealedsizeofstaticstructswitchtypeofunsafe", "checkeddefaultfinallyforeachpartialprivatevirtual", "abstractcontinuedelegateexplicitimplicitinternaloperatoroverridereadonlyrequiredvolatile", "interfacenamespaceprotectedunchecked", "", "", "", "", "", "", "", "", "", ""]
+
+priv const CSHARP_TY: [str; 20] = ["", "", "", "int", "voidboolcharlongbyteuintnint", "shortfloatbytessbyteulongnuint", "doublestringushortobject", "decimaldynamic", "", "", "", "", "", "", "", "", "", "", "", ""]
+
+priv const PROTO_KW: [str; 20] = ["", "", "to", "rpcmapmax", "weakenum", "oneof", "syntaximportpublicoptionstreamextend", "editionpackagemessageservicereturns", "repeatedoptionalrequiredreserved", "", "extensions", "", "", "", "", "", "", "", "", ""]
+
+priv const PROTO_TY: [str; 20] = ["", "", "", "int", "voidboolcharlongbyte", "shortfloatbytesint32int64", "doublestringuint32uint64sint32sint64", "fixed32fixed64", "sfixed32sfixed64", "", "", "", "", "", "", "", "", "", "", ""]
+
+priv const RUBY_KW: [str; 20] = ["", "", "doifinor", "ENDanddefendfornot", "caseelsenextredoselfthenwhen", "BEGINaliasbeginbreakclasselsifretrysuperundefuntilwhileyieldraise", "ensuremodulerescuereturnunlessextendpublic", "requireincludeprivate", "defined?", "protected", "", "attr_readerattr_writer", "", "attr_accessor", "", "", "require_relative", "", "", ""]
+
+priv const LUA_KW: [str; 20] = ["", "", "doifinor", "andendfornot", "elsegotothen", "breaklocaluntilwhile", "elseifrepeatreturn", "", "function", "", "", "", "", "", "", "", "", "", "", ""]
+
+priv const HASKELL_KW: [str; 20] = ["", "", "doifinofas", "let", "casedataelsethentype", "classinfixwhere", "forallhidingimportinfixlinfixrmodulefamily", "defaultforeignnewtypepattern", "derivinginstance", "qualified", "", "", "", "", "", "", "", "", "", ""]
+
+priv const HASKELL_CO: [str; 20] = ["", "", "", "", "True", "False", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]
+
+priv const NIX_KW: [str; 20] = ["", "", "inifor", "letrec", "withthenelse", "", "assertimport", "inherit", "", "", "", "", "", "", "", "", "", "", "", ""]
+
+priv const NIX_CO: [str; 20] = ["", "", "", "", "truenull", "false", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]
+
+priv fn is_kw_of(lang: LangId, d: [u8], lo: u64, hi: u64) -> bool {
+    match lang {
+        .Cpp => in_bucket(d, lo, hi, CPP_KW),
+        .Go => in_bucket(d, lo, hi, GO_KW),
+        .Zig => in_bucket(d, lo, hi, ZIG_KW),
+        .Java => in_bucket(d, lo, hi, JAVA_KW),
+        .Kotlin => in_bucket(d, lo, hi, KOTLIN_KW),
+        .Swift => in_bucket(d, lo, hi, SWIFT_KW),
+        .CSharp => in_bucket(d, lo, hi, CSHARP_KW),
+        .Proto => in_bucket(d, lo, hi, PROTO_KW),
+        .Ruby => in_bucket(d, lo, hi, RUBY_KW),
+        .Lua => in_bucket(d, lo, hi, LUA_KW),
+        .Haskell => in_bucket(d, lo, hi, HASKELL_KW),
+        _ => in_bucket(d, lo, hi, NIX_KW),
+    }
+}
+
+priv fn is_ty_of(lang: LangId, d: [u8], lo: u64, hi: u64) -> bool {
+    match lang {
+        .Cpp => in_bucket(d, lo, hi, CPP_TY),
+        .Go => in_bucket(d, lo, hi, GO_TY),
+        .Zig => in_bucket(d, lo, hi, ZIG_TY),
+        .Java | .Kotlin | .Swift => in_bucket(d, lo, hi, C_TY),
+        .CSharp => in_bucket(d, lo, hi, CSHARP_TY),
+        .Proto => in_bucket(d, lo, hi, PROTO_TY),
+        _ => false,
+    }
+}
+
+priv fn is_co_of(lang: LangId, d: [u8], lo: u64, hi: u64) -> bool {
+    match lang {
+        .Ruby | .Lua => in_bucket(d, lo, hi, RL_CO),
+        .Haskell => in_bucket(d, lo, hi, HASKELL_CO),
+        .Nix => in_bucket(d, lo, hi, NIX_CO),
+        _ => in_bucket(d, lo, hi, C_CO),
+    }
+}
+
 priv fn code_cfg(lang: LangId) -> CodeCfg {
     match lang {
-        .Cpp => {
-            CodeCfg { keywords: "auto break case catch class const constexpr consteval continue default delete do else enum explicit export extern final for friend goto if inline mutable namespace new noexcept operator override private protected public return sizeof static static_assert struct switch template this throw try typedef typename union using virtual volatile while co_await co_return co_yield concept requires", prim_types: "unsigned signed size_t ssize_t uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t wchar_t char8_t char16_t char32_t", hash_preproc: true }
-        }
-        .Go => {
-            CodeCfg { keywords: "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var", prim_types: "int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 uintptr float32 float64 complex64 complex128 rune error any" }
-        }
-        .Zig => {
-            CodeCfg { keywords: "addrspace align allowzero and anyframe anytype asm async await break callconv catch comptime const continue defer else enum errdefer error export extern fn for if inline linksection noalias noinline nosuspend opaque or orelse packed pub resume return struct suspend switch test threadlocal try union unreachable var volatile while", prim_types: "u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f16 f32 f64 f128 noreturn type anyerror anyopaque c_int c_uint c_char", at_attr: true }
-        }
-        .Java => {
-            CodeCfg { keywords: "abstract assert break case catch class continue default do else enum extends final finally for if implements import instanceof interface native new package private protected public record return sealed static super switch synchronized this throw throws transient try var volatile while yield", triple_dq: true, at_attr: true }
-        }
-        .Kotlin => {
-            CodeCfg { keywords: "abstract as break by catch class companion const constructor continue data do else enum finally for fun if import in init inline interface internal is lateinit object open operator out override package private protected public return sealed super suspend this throw try typealias val var when where while", triple_dq: true, at_attr: true }
-        }
-        .Swift => {
-            CodeCfg { keywords: "actor as associatedtype async await break case catch class continue default defer deinit do else enum extension fallthrough fileprivate for func guard if import in init inout internal is let mutating open operator override private protocol public repeat rethrows return self Self some static struct subscript super switch throw throws try typealias var where while", triple_dq: true, at_attr: true }
-        }
-        .CSharp => {
-            CodeCfg { keywords: "abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern finally fixed for foreach goto if implicit in interface internal is lock namespace new operator out override params partial private protected public readonly record ref required return sealed sizeof static struct switch this throw try typeof unchecked unsafe using var virtual volatile while yield", prim_types: "sbyte ushort uint ulong decimal object dynamic nint nuint", triple_dq: true, hash_preproc: true }
-        }
-        .Proto => {
-            CodeCfg { keywords: "syntax edition package import public weak option message enum service rpc returns stream repeated optional required oneof map reserved extensions extend to max", prim_types: "int32 int64 uint32 uint64 sint32 sint64 fixed32 fixed64 sfixed32 sfixed64" }
-        }
-        .Ruby => {
-            CodeCfg { keywords: "BEGIN END alias and begin break case class def defined? do else elsif end ensure for if in module next not or redo rescue retry return self super then undef unless until when while yield require require_relative include extend attr_reader attr_writer attr_accessor private protected public raise", consts: "true false nil", c_types: false, line_cmt: 3, block_cmt: 0 }
-        }
-        .Lua => {
-            CodeCfg { keywords: "and break do else elseif end for function goto if in local not or repeat return then until while", consts: "true false nil", c_types: false, line_cmt: 2, block_cmt: 3, upper_type: false, all_caps: false }
-        }
-        .Haskell => {
-            CodeCfg { keywords: "case class data default deriving do else forall foreign hiding if import in infix infixl infixr instance let module newtype of qualified then type where as family pattern", consts: "True False", c_types: false, line_cmt: 2, block_cmt: 2, all_caps: false, call_fn: false, dot_prop: false }
-        }
-        _ => {
-            CodeCfg { keywords: "let in with rec inherit if then else assert or import", consts: "true false null", c_types: false, line_cmt: 3, block_cmt: 1, interp_str: true, upper_type: false, all_caps: false, call_fn: false, dot_prop: false }
-        }
+        .Cpp | .CSharp => CodeCfg { triple_dq: lang == .CSharp, hash_preproc: true },
+        .Zig => CodeCfg { at_attr: true },
+        .Java | .Kotlin | .Swift => CodeCfg { triple_dq: true, at_attr: true },
+        .Go | .Proto => CodeCfg {},
+        .Ruby => CodeCfg { line_cmt: 3, block_cmt: 0 },
+        .Lua => CodeCfg { line_cmt: 2, block_cmt: 3, upper_type: false, all_caps: false },
+        .Haskell => CodeCfg { line_cmt: 2, block_cmt: 2, all_caps: false, call_fn: false, dot_prop: false },
+        _ => CodeCfg { line_cmt: 3, block_cmt: 1, interp_str: true, upper_type: false, all_caps: false, call_fn: false, dot_prop: false },
     }
 }
 
@@ -1336,9 +1337,8 @@ priv fn lex_code(lang: LangId, mut state: LexState, d: [u8], mut out: Vec<syntax
                     end += 1
                 }
             }
-            let is_c_prim = cfg.c_types && in_words(d, i, end, "void bool char short int long float double byte string bytes", false)
             let tone: syntax.Tone = {
-                if in_words(d, i, end, cfg.keywords, false) { syntax.Tone.Keyword } else if in_words(d, i, end, cfg.consts, false) { syntax.Tone.Constant } else if is_c_prim || in_words(d, i, end, cfg.prim_types, false) { syntax.Tone.Type } else if cfg.all_caps && is_all_caps(d, i, end) { syntax.Tone.Constant } else if cfg.upper_type && (c & C_UPPER) != 0 { syntax.Tone.Type } else if cfg.call_fn && end < n && d[end] == '(' { syntax.Tone.Function } else if cfg.dot_prop && was_dot { syntax.Tone.Property } else if lang == .Nix && next_non_ws_is(d, end, '=') { syntax.Tone.Property } else { syntax.Tone.Plain }
+                if is_kw_of(lang, d, i, end) { syntax.Tone.Keyword } else if is_co_of(lang, d, i, end) { syntax.Tone.Constant } else if is_ty_of(lang, d, i, end) { syntax.Tone.Type } else if cfg.all_caps && is_all_caps(d, i, end) { syntax.Tone.Constant } else if cfg.upper_type && (c & C_UPPER) != 0 { syntax.Tone.Type } else if cfg.call_fn && end < n && d[end] == '(' { syntax.Tone.Function } else if cfg.dot_prop && was_dot { syntax.Tone.Property } else if lang == .Nix && next_non_ws_is(d, end, '=') { syntax.Tone.Property } else { syntax.Tone.Plain }
             }
             emit(mut out, i, end, tone)
             i = end
@@ -1724,19 +1724,7 @@ priv fn lex_css(mut state: LexState, d: [u8], mut out: Vec<syntax.Span>) {
             out.push(syntax.Span { start: i, end, tone: syntax.Tone.StringLit })
             i = end
         } else if b == '/' && i + 1 < n && (d[i + 1] == '*' || d[i + 1] == '/') {
-            if d[i + 1] == '/' {
-                out.push(syntax.Span { start: i, end: n, tone: syntax.Tone.Comment })
-                return
-            }
-            let at = std.bytes.find(d, i + 2, n, b"*/")
-            if at < n {
-                out.push(syntax.Span { start: i, end: at + 2, tone: syntax.Tone.Comment })
-                i = at + 2
-            } else {
-                out.push(syntax.Span { start: i, end: n, tone: syntax.Tone.Comment })
-                state.mode = .BlockComment
-                return
-            }
+            i = scan_slash_comment(d, i, mut state, mut out)
         } else if (c & (C_OP | C_PUNCT)) != 0 {
             out.push(syntax.Span { start: i, end: i + 1, tone: if (c & C_OP) != 0 { syntax.Tone.Operator } else { syntax.Tone.Punctuation } })
             i += 1
