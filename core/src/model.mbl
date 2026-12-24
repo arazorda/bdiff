@@ -120,7 +120,7 @@ pub data SplitRow
   | Pair { left : Option u64, right : Option u64 }
   deriving Copy, Eq, Show
 
---- Hidden unchanged line range (0-based half-open indices into `old_lines` / `new_lines`).
+--- Hidden unchanged line range (0-based half-open line indices into `raw_old` / `raw_new`).
 pub record ContextGap
   pub old_start : u64
   pub old_end   : u64
@@ -135,7 +135,7 @@ pub def ContextGap.hidden_lines(g : ContextGap) -> u64 =
 --- Line-level edit operation stored on `LoadedFileDiff.raw_edits` for interactive context expansion.
 pub data EditKind = Equal | Delete | Insert deriving Copy, Eq, Show
 
---- Maximal line edit run referencing 0-based slices of `old_lines` (`a`) and `new_lines` (`b`).
+--- Maximal line edit run referencing 0-based line slices of `raw_old` (`a`) and `raw_new` (`b`).
 pub record LineEdit
   pub kind    : EditKind
   pub a_start : u64
@@ -177,15 +177,13 @@ pub record ConflictBlock
   pub end_row   : u64
   deriving Copy, Eq, Show
 
---- An inline review note attached to a file and single diff row/line or multi-line visual range.
+--- An inline review note attached to a file and single diff line or multi-line visual range.
 pub record ReviewNote
-  pub file_path   : str
-  pub old_line    : Option u64 = .None
-  pub new_line    : Option u64 = .None
-  pub row_idx     : u64 = 0
-  pub end_row_idx : Option u64 = .None
-  pub end_line    : Option u64 = .None
-  pub body        : str
+  pub file_path : str
+  pub old_line  : Option u64 = .None
+  pub new_line  : Option u64 = .None
+  pub end_line  : Option u64 = .None
+  pub body      : str
   deriving Eq, Show
 
 --- Index entry pointing to a hunk header row inside `LoadedFileDiff.rows` and `split_rows`.
@@ -208,8 +206,6 @@ pub record LoadedFileDiff
   pub rows        : Vec DiffRow = []
   pub split_rows  : Vec SplitRow = []
   pub hunks       : Vec HunkAnchor = []
-  pub old_lines   : Vec str = []
-  pub new_lines   : Vec str = []
   pub raw_old     : Vec u8 = []
   pub raw_new     : Vec u8 = []
   pub old_offsets : Vec u64 = []

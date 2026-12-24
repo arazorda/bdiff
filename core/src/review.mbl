@@ -108,7 +108,7 @@ def format_note_line(note : ReviewNote) -> str =
           case note.end_line of
             .Some(el) -> if el != ol then "L${ol}–L${el} (old)" else "L${ol} (old)"
             .None     -> "L${ol} (old)"
-        .None -> "Row ${note.row_idx + 1}"
+        .None -> "File"
 
 --- Formats `notes` grouped by `file_path` (preserving first-seen order) as Markdown.
 pub def format_notes_markdown(notes : Vec ReviewNote, session_title : str) -> str =

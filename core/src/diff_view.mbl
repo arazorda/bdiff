@@ -498,11 +498,3 @@ pub def row_matches_range(matches : Vec SearchMatch, row_idx : u64) -> (u64, u64
   while end < n and matches[end].row_idx == row_idx
     end += 1
   (lo, end)
-
---- Compatibility wrapper returning match indices as a `Vec u64` (use `row_matches_range` in new code).
-pub def row_matches(matches : Vec SearchMatch, row_idx : u64) -> Vec u64 =
-  let (lo, hi) = row_matches_range(matches, row_idx)
-  let out : Vec u64 = Vec.with_capacity @u64(hi - lo)
-  for i in lo..hi
-    out.push(i)
-  out

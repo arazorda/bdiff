@@ -103,7 +103,7 @@ priv fn format_note_line(note: pdiff_core.model.ReviewNote) -> str {
                         .None => "L${ol} (old)",
                     }
                 }
-                .None => "Row ${note.row_idx + 1}",
+                .None => "File",
             }
         }
     }

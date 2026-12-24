@@ -524,13 +524,3 @@ pub fn row_matches_range(matches: Vec<pdiff_core.model.SearchMatch>, row_idx: u6
     };
     (lo, end)
 }
-
-/// Compatibility wrapper returning match indices as a `Vec u64` (use `row_matches_range` in new code).
-pub fn row_matches(matches: Vec<pdiff_core.model.SearchMatch>, row_idx: u64) -> Vec<u64> {
-    let (lo, hi) = row_matches_range(matches, row_idx)
-    let out: Vec<u64> = Vec.with_capacity<u64>(hi - lo)
-    for i in lo..hi {
-        out.push(i)
-    }
-    out
-}

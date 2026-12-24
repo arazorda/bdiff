@@ -152,7 +152,7 @@ pub enum SplitRow {
     Pair { left: Option<u64>, right: Option<u64> }
 }
 
-/// Hidden unchanged line range (0-based half-open indices into `old_lines` / `new_lines`).
+/// Hidden unchanged line range (0-based half-open line indices into `raw_old` / `raw_new`).
 @derive(Copy, Eq, Show)
 pub struct ContextGap {
     pub old_start: u64
@@ -174,7 +174,7 @@ pub enum EditKind {
     Insert
 }
 
-/// Maximal line edit run referencing 0-based slices of `old_lines` (`a`) and `new_lines` (`b`).
+/// Maximal line edit run referencing 0-based line slices of `raw_old` (`a`) and `raw_new` (`b`).
 @derive(Copy, Eq, Show)
 pub struct LineEdit {
     pub kind: EditKind
@@ -228,14 +228,12 @@ pub struct ConflictBlock {
     pub end_row: u64
 }
 
-/// An inline review note attached to a file and single diff row/line or multi-line visual range.
+/// An inline review note attached to a file and single diff line or multi-line visual range.
 @derive(Eq, Show)
 pub struct ReviewNote {
     pub file_path: str
     pub old_line: Option<u64> = .None
     pub new_line: Option<u64> = .None
-    pub row_idx: u64 = 0
-    pub end_row_idx: Option<u64> = .None
     pub end_line: Option<u64> = .None
     pub body: str
 }
@@ -262,8 +260,6 @@ pub struct LoadedFileDiff {
     pub rows: Vec<DiffRow> = []
     pub split_rows: Vec<SplitRow> = []
     pub hunks: Vec<HunkAnchor> = []
-    pub old_lines: Vec<str> = []
-    pub new_lines: Vec<str> = []
     pub raw_old: Vec<u8> = []
     pub raw_new: Vec<u8> = []
     pub old_offsets: Vec<u64> = []
