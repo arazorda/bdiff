@@ -1,0 +1,76 @@
+name: CI & Release
+
+on:
+  push:
+    branches: ['main']
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, host: macos-arm64 }
+          - { os: ubuntu-24.04, host: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, host: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Blood 0.0.20
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/aca318dd3399d2e5fd63f1c4ac201eb34419c615/tools/install/install.sh -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.20
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch dependencies, check, test, and lint
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then ulimit -s 65536; fi
+          blood pkg fetch
+          blood check
+          blood test
+          blood lint
+      - name: Build release binaries
+        run: |
+          blood build --release pdiff_tui.main -o pdiff
+          ./pdiff --version
+          if [ "$RUNNER_OS" = macOS ]; then
+            blood build --release pdiff_gui.main -o pdiff-gui
+            ./pdiff-gui --version
+          fi
+      - name: Package release tarballs
+        if: github.ref_type == 'tag'
+        run: |
+          tar czf "pdiff-${{ matrix.host }}.tar.gz" pdiff LICENSE README.md
+          if [ "$RUNNER_OS" = macOS ]; then
+            tar czf "pdiff-gui-${{ matrix.host }}.tar.gz" pdiff-gui LICENSE README.md
+          fi
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: dist-${{ matrix.host }}
+          path: pdiff*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Attach release tarballs to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber pdiff*.tar.gz
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes pdiff*.tar.gz
+          fi

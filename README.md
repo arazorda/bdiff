@@ -1,4 +1,4 @@
-# pdiff (v0.0.8)
+# pdiff (v0.0.9)
 
 A fast, Pierre-inspired terminal & native GPU diff viewer written in [blood-ml](https://github.com/anomalyco/blood) with a strict `core` + `tui` + `gui` architecture so the terminal frontend (`pkg/tui`) and native GPU desktop window (`pkg/ui`) share 100% of `pdiff_core`.
 
@@ -8,7 +8,12 @@ A fast, Pierre-inspired terminal & native GPU diff viewer written in [blood-ml](
 
 ## Features
 
-- **Native GPU desktop window (`v0.0.8`, `pdiff-gui`)** — hardware-accelerated Metal/Vulkan/D3D12 window over Blood's `pkg/ui` + `pkg/ui.app`, reusing 100% of `pdiff_core` untouched: native vertical + horizontal trackpad/wheel scrolling, `Cmd+=`/`Cmd+-`/`Cmd+0` font zoom, compacted file tree, unified & split diff views, syntax/intraline/search highlighting, clickable gap expanders, review notes, 3-way conflict resolution, and floating overlays
+- **Interactive UX, PR review & async monorepo speed (`v0.0.9`)**:
+  - **GitHub PR review mode** (`pdiff pr <num|url>` and `pdiff-gui pr <num|url>`) — opens PR diffs directly with PR number, title, and branch metadata via `gh`
+  - **Instant monorepo working tree** — renders tracked changes immediately (`<30 ms` on 6,000-file repos) while streaming untracked files asynchronously in the background, or pass `--tracked` / `-uno` for tracked-only mode
+  - **Real diff cursor & visual selection (`V`)** — `j`/`k` cursor with `scrolloff`, click-to-cursor, per-file cursor & scroll memory, `V` line-range selection (`y` copies clean code lines via OSC 52, `c` attaches multi-line `L42–L48` review notes)
+  - **Resizable sidebar (`<`/`>`) with stat bars, `U` unviewed-only filter, `?` floating Help cheat-sheet modal, and `pdiff-gui --watch` live reload**
+- **Native GPU desktop window (`v0.0.8`, `pdiff-gui`)** — hardware-accelerated Metal/Vulkan/D3D12 window over Blood's `pkg/ui` + `pkg/ui.app`, reusing 100% of `pdiff_core` untouched: native vertical + horizontal trackpad/wheel scrolling, `Cmd+=`/`Cmd+-`/`Cmd+0` font zoom, compacted file tree, unified & split diff views, soft wrap, syntax/intraline/search highlighting, clickable gap expanders, review notes, 3-way conflict resolution, and floating overlays
 - **Scale & monorepo hardening (`v0.0.7`)**:
   - **O(viewport) virtualized sidebar & diff rendering** — both the compacted file tree and diff viewport render strictly visible rows for instant navigation across 1,000-file / 10,000-line diffs
   - **Transparent `git` CLI fallback** — automatically falls back to `git diff` on unsupported repository extensions (`reftable`, `multi-pack-index`, split-index, sparse-checkout), or force it anytime with `--git-cli`
@@ -32,11 +37,16 @@ A fast, Pierre-inspired terminal & native GPU diff viewer written in [blood-ml](
 ## Usage
 
 ```sh
-# Working tree diff (unstaged + untracked)
+# Working tree diff (tracked immediately, untracked streamed async)
 pdiff
+pdiff --tracked               # Tracked changes only (-uno)
 
 # Staged changes
 pdiff --staged
+
+# GitHub Pull Request review (requires `gh` CLI)
+pdiff pr 123
+pdiff pr https://github.com/owner/repo/pull/123
 
 # Single commit diff
 pdiff <rev>
@@ -63,6 +73,7 @@ pdiff --split                 # Start in side-by-side split view (-s)
 pdiff --unified               # Start in unified view (-u, default)
 pdiff --wrap                  # Wrap long lines (-w)
 pdiff --watch                 # Live reload on repo file changes (-W)
+pdiff --tracked               # Skip untracked directory walk (-uno)
 pdiff --ignore-space          # Ignore all whitespace differences (-b)
 pdiff --minimal               # Use minimal diff algorithm
 pdiff --git-cli               # Force `git diff` CLI fallback
@@ -76,8 +87,11 @@ pdiff --completions zsh       # Print shell completions (zsh | bash | fish)
 ```sh
 blood build --release pdiff_gui.main -o pdiff-gui
 
-# Same target & theme flags as the CLI
+# Same target, watch & theme flags as the CLI
 pdiff-gui                             # Working tree
+pdiff-gui --watch                     # Live reload as files change
+pdiff-gui --tracked                   # Tracked changes only (-uno)
+pdiff-gui pr 123                      # Review a GitHub PR
 pdiff-gui --split HEAD~1..HEAD        # Side-by-side split view
 pdiff-gui --theme pierre-light HEAD   # Daylight theme
 pdiff-gui changes.patch               # Multi-file patch file
@@ -85,11 +99,19 @@ pdiff-gui changes.patch               # Multi-file patch file
 
 - **Scrolling:** native vertical & horizontal trackpad/wheel scrolling in both unified and split views
 - **Font zoom:** `Cmd+=` / `Cmd+-` to zoom code font size, `Cmd+0` to reset
-- **Shortcuts:** `Cmd+P` / `f` file picker, `Cmd+K` / `Space` command palette, `Cmd+F` / `/` search, `Cmd+B` / `b` toggle sidebar, `s` split view, `w` wrap, `t` cycle theme, `v` viewed, `c` note, `q` / `Cmd+W` quit
+- **Shortcuts:** `?` help modal, `Cmd+P` / `f` file picker, `Cmd+K` / `Space` command palette, `Cmd+F` / `/` search, `Cmd+B` / `b` toggle sidebar, `V` visual selection, `U` unviewed filter, `s` split view, `w` wrap, `t` cycle theme, `v` viewed, `c` note, `q` / `Cmd+W` quit
 
-## Release build & install
+## Quick install & release build
 
-With `blood-ml` (translates `.mbl` sources before building):
+One-command install (requires stock `blood`, builds `--release` `pdiff` and on macOS `pdiff-gui` into `~/.local/bin`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/arazorda/pdiff/main/scripts/install.sh | bash
+# or from a local checkout:
+./scripts/install.sh
+```
+
+Or build manually with `blood-ml` (translates `.mbl` sources before building):
 
 ```sh
 blood-ml check
@@ -179,18 +201,20 @@ Median of 15 warm iterations reusing `out : Vec syntax.Span` across synthetic re
 
 | Key | Action |
 |---|---|
+| `?` | Open floating Help keybinding cheat sheet |
 | `Ctrl+P` / `f` | Open fuzzy file picker |
 | `Space` / `:` | Open command palette |
 | `/` | Search within active diff (`n`/`N` next/prev match, `Esc` clear) |
-| `v` / `]v` | Toggle active file viewed (`✓`) / jump to next unviewed file |
-| `c` / `M` | Add or edit inline review note / export all notes as Markdown (OSC 52) |
+| `V` | Toggle visual line-range selection (`y` copy lines, `c` multi-line `L..–L..` note, `Esc` cancel) |
+| `v` / `]v` / `U` | Toggle file viewed (`✓`) / jump to next unviewed / toggle unviewed-only sidebar filter |
+| `c` / `M` | Add or edit inline review note (single line or visual range) / export Markdown (OSC 52) |
 | `a` / `x` | Stage current hunk (`--cached`) / unstage current hunk (`--staged`) |
 | `1` / `2` / `3` | Resolve active merge conflict block (ours / theirs / both) |
 | `t` | Cycle built-in theme (`pierre-dark` → `pierre-light` → `github-dark` → `catppuccin-mocha`) |
-| `y` / `Y` | Copy active file path / current hunk via OSC 52 |
+| `y` / `Y` | Copy visual selection (or active file path) / current hunk via OSC 52 |
 | `W` | Toggle ignore whitespace (`Exact` / `IgnoreAll`) |
 | `A` | Toggle diff algorithm (`Standard` / `Minimal`) |
-| `j` / `k`, `Down` / `Up` | Scroll diff (or move file-tree cursor when sidebar focused) |
+| `j` / `k`, `Down` / `Up`, click row | Move diff cursor (with `scrolloff`) or sidebar tree cursor |
 | `Enter` | Open file or toggle directory in sidebar |
 | `d` / `u`, `Ctrl+d` / `Ctrl+u`, `PgDn` / `PgUp` | Half-page / page down & up |
 | `gg` / `Home`, `G` / `End` | Jump to top / bottom |
@@ -202,7 +226,7 @@ Median of 15 warm iterations reusing `out : Vec syntax.Span` across synthetic re
 | `]c` / `[c` (and `n` / `N` without search) | Next / previous hunk |
 | `]f` / `[f`, `}` / `{` | Next / previous file |
 | `Tab` | Switch focus between sidebar and diff pane |
-| `b` | Toggle file tree sidebar |
+| `b`, `<` / `>` | Toggle file tree sidebar / resize sidebar width |
 | `r` | Reload diff |
 | `q` / `Ctrl+c` | Quit |
 
