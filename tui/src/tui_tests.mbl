@@ -13,16 +13,17 @@ import pdiff_core.model (
   HunkAnchor,
   LoadedFileDiff,
   SpaceMode,
+  VERSION,
   ViewMode,
 )
 
 import pdiff_core.patch (parse_patch)
 import pdiff_core.review (parse_conflict_file)
 import pdiff_core.state (AppState, Effect, Overlay, apply_loaded_diff, update)
+import pdiff_core.view_helpers (col_skip_byte)
 
-import pdiff_tui (
+import pdiff_shell.cli (
   CliOptions,
-  VERSION,
   format_themes_list,
   is_light_colorfgbg,
   parse_args,
@@ -34,7 +35,6 @@ import pdiff_tui.completions (generate as generate_completions)
 import pdiff_tui.draw (
   UiMsg,
   VListState,
-  col_skip_byte,
   draw_with_vlist,
   expand_tabs,
   sanitize_code_line,
@@ -156,7 +156,7 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" =
   assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
   assert audit_focus(app.rt).is_empty()
   let screen = app.text()
-  assert screen.contains("pdiff v0.0.9")
+  assert screen.contains("pdiff v${VERSION}")
   assert screen.contains("src/greet.mbl")
   assert screen.contains("+3")
   assert screen.contains("-1")
@@ -197,7 +197,7 @@ test "fuzzy file picker modal opens with Ctrl+P, filters live, and jumps on Ente
   let kb = KeyBuffer {}
   let app = TestApp.new @UiMsg(110u16, 22u16)
   let _ = send_key(mut s, mut kb, 112, MOD_CTRL)
-  assert s.overlay is Overlay.FilePicker { .. }
+  assert s.overlay is Overlay.Picker { kind = .Files, .. }
   let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
   assert lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
   assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
@@ -223,7 +223,7 @@ test "command palette modal opens with Space, filters, and executes ToggleSplit"
   let app = TestApp.new @UiMsg(110u16, 22u16)
   assert s.view_mode == ViewMode.Unified
   let _ = send_key(mut s, mut kb, 32, 0)
-  assert s.overlay is Overlay.CommandPalette { .. }
+  assert s.overlay is Overlay.Picker { kind = .Commands, .. }
   for ch in [115u32, 112u32, 108u32, 105u32, 116u32]
     let _ = send_key(mut s, mut kb, ch, 0)
   let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
@@ -409,17 +409,16 @@ test "terminal hazard escapes are sanitized across unified, split, scrolled, wra
   assert sanitize_code_line("\t\u{1b}[31mhi\u{1b}[0m") == "    hi"
 
 test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cli, theme, patch/pipe, and merge-base targets" =
-  assert VERSION == "0.0.9"
-  assert parse_args(["--tracked"]) == .Run { target = .WorkingTreeTracked, options = CliOptions {} }
-  assert parse_args(["-uno"]) == .Run { target = .WorkingTreeTracked, options = CliOptions {} }
-  assert parse_args(["pr", "42"]) == .Run { target = .PullRequest { reference = "42" }, options = CliOptions {} }
-  assert parse_args(["pr"]) is .BadArgs { .. }
-  assert parse_args(["--completions", "zsh"]) == .Completions { shell = "zsh" }
-  assert parse_args(["--completions=bash"]) == .Completions { shell = "bash" }
-  assert parse_args(["--completions", "fish"]) == .Completions { shell = "fish" }
-  assert parse_args(["--completions"]) is .BadArgs { .. }
-  assert parse_args(["--completions="]) is .BadArgs { .. }
-  assert parse_args(["--git-cli", "HEAD~1..HEAD"])
+  assert parse_args(["--tracked"], "pdiff") == .Run { target = .WorkingTreeTracked, options = CliOptions {} }
+  assert parse_args(["-uno"], "pdiff") == .Run { target = .WorkingTreeTracked, options = CliOptions {} }
+  assert parse_args(["pr", "42"], "pdiff") == .Run { target = .PullRequest { reference = "42" }, options = CliOptions {} }
+  assert parse_args(["pr"], "pdiff") is .BadArgs { .. }
+  assert parse_args(["--completions", "zsh"], "pdiff") == .Completions { shell = "zsh" }
+  assert parse_args(["--completions=bash"], "pdiff") == .Completions { shell = "bash" }
+  assert parse_args(["--completions", "fish"], "pdiff") == .Completions { shell = "fish" }
+  assert parse_args(["--completions"], "pdiff") is .BadArgs { .. }
+  assert parse_args(["--completions="], "pdiff") is .BadArgs { .. }
+  assert parse_args(["--git-cli", "HEAD~1..HEAD"], "pdiff")
     == .Run { target = .Range { from = "HEAD~1", to = "HEAD" }, options = CliOptions { git_cli = true } }
   case generate_completions("zsh") of
     .Some(s) ->
@@ -447,27 +446,27 @@ test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cl
     watch = true,
     diff_opts = DiffOpts { space = SpaceMode.IgnoreAll, algo = AlgoMode.Minimal },
   }
-  assert parse_args([]) == .Run { target = .WorkingTree, options = def_opts.clone() }
-  assert parse_args(["--help"]) == .Help
-  assert parse_args(["-V"]) == .Version
-  assert parse_args(["--list-themes"]) == .ListThemes
-  assert parse_args(["--theme", "pierre-light"]) == .Run { target = .WorkingTree, options = CliOptions { theme_arg = "pierre-light" } }
-  assert parse_args(["-T", "github-dark", "--split"]) == .Run { target = .WorkingTree, options = CliOptions { view_mode = .Split, theme_arg = "github-dark" } }
-  assert parse_args(["--theme=/tmp/custom.json", "HEAD"]) == .Run { target = .Commit { rev = "HEAD" }, options = CliOptions { theme_arg = "/tmp/custom.json" } }
-  assert parse_args(["--theme"]) is .BadArgs
-  assert parse_args(["--theme="]) is .BadArgs
-  assert parse_args(["--staged"]) == .Run { target = .Staged, options = def_opts.clone() }
-  assert parse_args(["--cached"]) == .Run { target = .Staged, options = def_opts.clone() }
-  assert parse_args(["-s", "-w", "HEAD~3..HEAD"]) == .Run { target = .Range { from = "HEAD~3", to = "HEAD" }, options = split_wrap }
-  assert parse_args(["main...feature"]) == .Run { target = .MergeBase { from = "main", to = "feature" }, options = def_opts.clone() }
-  assert parse_args(["-"]) == .Run { target = .PatchStdin, options = def_opts.clone() }
-  assert parse_args(["-W", "-b", "--minimal", "a.diff"]) == .Run { target = .PatchFile { path = "a.diff" }, options = watch_ws_min }
-  assert parse_args(["old.mbl", "new.mbl", "--split"]) == .Run {
+  assert parse_args([], "pdiff") == .Run { target = .WorkingTree, options = def_opts.clone() }
+  assert parse_args(["--help"], "pdiff") == .Help
+  assert parse_args(["-V"], "pdiff") == .Version
+  assert parse_args(["--list-themes"], "pdiff") == .ListThemes
+  assert parse_args(["--theme", "pierre-light"], "pdiff") == .Run { target = .WorkingTree, options = CliOptions { theme_arg = "pierre-light" } }
+  assert parse_args(["-T", "github-dark", "--split"], "pdiff") == .Run { target = .WorkingTree, options = CliOptions { view_mode = .Split, theme_arg = "github-dark" } }
+  assert parse_args(["--theme=/tmp/custom.json", "HEAD"], "pdiff") == .Run { target = .Commit { rev = "HEAD" }, options = CliOptions { theme_arg = "/tmp/custom.json" } }
+  assert parse_args(["--theme"], "pdiff") is .BadArgs
+  assert parse_args(["--theme="], "pdiff") is .BadArgs
+  assert parse_args(["--staged"], "pdiff") == .Run { target = .Staged, options = def_opts.clone() }
+  assert parse_args(["--cached"], "pdiff") == .Run { target = .Staged, options = def_opts.clone() }
+  assert parse_args(["-s", "-w", "HEAD~3..HEAD"], "pdiff") == .Run { target = .Range { from = "HEAD~3", to = "HEAD" }, options = split_wrap }
+  assert parse_args(["main...feature"], "pdiff") == .Run { target = .MergeBase { from = "main", to = "feature" }, options = def_opts.clone() }
+  assert parse_args(["-"], "pdiff") == .Run { target = .PatchStdin, options = def_opts.clone() }
+  assert parse_args(["-W", "-b", "--minimal", "a.diff"], "pdiff") == .Run { target = .PatchFile { path = "a.diff" }, options = watch_ws_min }
+  assert parse_args(["old.mbl", "new.mbl", "--split"], "pdiff") == .Run {
     target = .FilePair { old_path = "old.mbl", new_path = "new.mbl" },
     options = CliOptions { view_mode = .Split },
   }
-  assert parse_args(["--bogus"]) is .BadArgs
-  case parse_args(["--staged", "foo"]) of
+  assert parse_args(["--bogus"], "pdiff") is .BadArgs
+  case parse_args(["--staged", "foo"], "pdiff") of
     .BadArgs { message } -> assert message.contains("unexpected argument after --staged: foo")
     _ -> assert false
   let list_text = format_themes_list()
@@ -769,7 +768,7 @@ test "v0.0.9 visual selection V+y copy, ranged note, help modal, resizable sideb
   let _ = app.draw \(mut v) -> draw_with_vlist(mut s, mut vl, kb, mut v)
   assert lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
   assert audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
-  assert app.contains("pdiff v0.0.9 · Keybindings")
+  assert app.contains("pdiff v${VERSION} · Keybindings")
   assert app.contains("[unviewed]")
   let _ = send_key(mut s, mut kb, 63, 0)
   assert s.overlay == Overlay.None

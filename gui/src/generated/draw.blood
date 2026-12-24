@@ -7,17 +7,13 @@ pub const FONT_MAX: f32 = 22.0
 
 pub const FONT_DEFAULT: f32 = 13.0
 
-priv const TOOLBAR_H: f32 = 42.0
+pub const TOOLBAR_H: f32 = 42.0
 
-priv const STICKY_H: f32 = 28.0
+pub const STICKY_H: f32 = 28.0
 
-priv const STATUS_H: f32 = 24.0
-
-priv const SIDEBAR_W: f32 = 264.0
+pub const STATUS_H: f32 = 24.0
 
 priv const SIDEBAR_ROW_H: f32 = 26.0
-
-priv const SPLIT_MIN_W: f32 = 760.0
 
 /// GUI-only presentation preferences (zoom level and sub-pixel scroll offset).
 @derive(Copy, Eq, Show)
@@ -29,6 +25,16 @@ pub struct ViewPrefs {
 /// Line height in points derived comfortably from the active monospace font size.
 pub fn ViewPrefs.row_height(p: ViewPrefs) -> f32 {
     p.font_size * 1.55
+}
+
+/// Computes `(sidebar_visible, sidebar_w_pt, diff_pane_w_pt)` for a given window width.
+pub fn pane_widths(vp_w: f32, sidebar_open: bool, sidebar_width: u16) -> (bool, f32, f32) {
+    let show_sidebar = sidebar_open && vp_w >= 540.0
+    let max_sb = if vp_w > 400.0 { vp_w * 0.42 } else { 180.0 }
+    let raw_sb = sidebar_width.to_f32() * 8.8
+    let sb_w: f32 = if raw_sb > max_sb { max_sb } else if raw_sb < 180.0 { 180.0 } else { raw_sb }
+    let diff_pane_w = if show_sidebar { vp_w - sb_w - 1.0 } else { vp_w };
+    (show_sidebar, sb_w, diff_pane_w)
 }
 
 priv fn c(v: u32) -> ui.Color {
@@ -43,20 +49,16 @@ priv fn press_tint(base: ui.Color, light: bool) -> ui.Color {
     ui.Color.over_srgb(base, if light { ui.Color.srgb(0, 0, 0, 1.0) } else { ui.Color.srgb(255, 255, 255, 1.0) }, 0.16)
 }
 
-/// Draws the complete native GPU `pdiff` v0.0.8 window from `AppState` and `ViewPrefs`.
-pub fn draw(s: pdiff_core.state.AppState, prefs: ViewPrefs, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
-    pdiff_gui.keys.register_keys(s, mut v)
+/// Draws the complete native GPU `pdiff` window from `AppState`, `ViewPrefs`, and active chord prefix.
+pub fn draw(s: pdiff_core.state.AppState, prefs: ViewPrefs, chord: u8, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
+    pdiff_gui.keys.register_keys(s, chord, mut v)
     let vp = v.vp()
     let th = s.theme
     let bg = c(th.bg)
     let border = c(th.border)
     let root_st = v.style(ui.Style { bg: .Some(bg) })
     let div_st = v.style(ui.Style { bg: .Some(border) })
-    let show_sidebar = s.sidebar_open && vp.w >= 540.0
-    let max_sb = if vp.w > 400.0 { vp.w * 0.42 } else { 180.0 }
-    let raw_sb = s.sidebar_width.to_f32() * 8.8
-    let sb_w: f32 = if raw_sb > max_sb { max_sb } else if raw_sb < 180.0 { 180.0 } else { raw_sb }
-    let diff_pane_w = if show_sidebar { vp.w - sb_w - 1.0 } else { vp.w }
+    let (show_sidebar, sb_w, diff_pane_w) = pane_widths(vp.w, s.sidebar_open, s.sidebar_width)
     let body_h = if vp.h > TOOLBAR_H + STATUS_H + 2.0 { vp.h - TOOLBAR_H - STATUS_H - 2.0 } else { 200.0 }
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
         v.col("chrome", ui.Box { w: .Fill, h: .Fill }, { mut v =>
@@ -70,7 +72,7 @@ pub fn draw(s: pdiff_core.state.AppState, prefs: ViewPrefs, mut v: ui.View<pdiff
                 draw_diff_pane(s, prefs, diff_pane_w, body_h, mut v)
             })
             v.rect("div_bot", ui.Box { w: .Fill, h: .fixed(1.0), style: div_st })
-            draw_status_bar(s, prefs, mut v)
+            draw_status_bar(s, prefs, chord, mut v)
         })
         draw_overlay(s, vp.w, vp.h, mut v)
     })
@@ -117,109 +119,91 @@ priv fn draw_toolbar(s: pdiff_core.state.AppState, vp_w: f32, mut v: ui.View<pdi
     let del_pill = v.style(ui.Style { bg: .Some(c(th.del_bg)), radius: 4.0, pad: ui.Insets.xy(5.0, 1.0), color: .Some(c(th.status_deleted)), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) })
     let hunk_st = v.style(ui.Style { color: .Some(c(th.hunk_fg)), font: ui.Font.sized(11.5, ui.FACE_MONO) })
     let viewed_st = v.style(ui.Style { color: .Some(c(th.viewed_fg)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
-    let note_st = v.style(ui.Style { color: .Some(c(th.note_border)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
-    let v_cnt = pdiff_core.state.viewed_count(s)
-    let file_n = s.session.files.len()
     v.row("toolbar", ui.Box { w: .Fill, h: .fixed(TOOLBAR_H), gap: 8.0, align: .Center, style: bar_st }, { mut v =>
         v.text("brand", "pdiff", brand_pill)
-        v.text("ver", "v0.0.9", ver_st)
-        if vp_w >= 1120.0 && !s.session.title.is_empty() {
-            v.text("title", "· ${ui.tokens.fit(s.session.title, 20, .Right)}", ver_st)
-        }
+        v.text("ver", "v${pdiff_core.model.VERSION}", ver_st)
         match pdiff_core.state.selected_summary(s) {
             .Some(sm) => {
-                let disp = match sm.old_path {
-                    .Some(op) => {
-                        let sim = if sm.similarity > 0 { " (${sm.similarity}%)" } else { "" }
-                        "${ui.tokens.fit(op, 20, .Left)} → ${ui.tokens.fit(sm.path, 24, .Left)}${sim}"
-                    }
-                    .None => ui.tokens.fit(sm.path, if vp_w >= 1200.0 { 42 } else { 28 }, .Left),
-                }
-                v.text("path", disp, path_st)
+                let path_max: u64 = if vp_w > 1050.0 { 44 } else if vp_w > 780.0 { 28 } else { 18 }
+                v.text("path", ui.tokens.fit(sm.path, path_max, .Left), path_st)
                 v.text("add", "+${sm.added}", add_pill)
                 v.text("del", "-${sm.deleted}", del_pill)
                 let h_tot = pdiff_core.state.hunk_count(s)
-                if h_tot > 0 && vp_w >= 1040.0 {
+                if h_tot > 0 && vp_w >= 860.0 {
                     v.text("hunk", "hunk ${(pdiff_core.state.current_hunk_index(s) ?? 0) + 1}/${h_tot}", hunk_st)
+                }
+                let vc = pdiff_core.state.viewed_count(s)
+                if vc > 0 && vp_w >= 960.0 {
+                    v.text("viewed", "✓ ${vc}/${s.session.files.len()}", viewed_st)
                 }
             }
             .None => {
                 v.text("empty", "0 files", ver_st)
             }
         }
-        if v_cnt > 0 { v.text("viewed_cnt", "✓ ${v_cnt}/${file_n}", viewed_st) }
-        if !s.notes.is_empty() { v.text("notes_cnt", "notes:${s.notes.len()}", note_st) }
         v.space()
         draw_view_segment(s, mut v)
         draw_pill_btn(mut v, "btn_wrap", "Wrap", s.wrap_lines, th, .Act { action: .ToggleWrap })
-        draw_pill_btn(mut v, "btn_files", "Files", s.sidebar_open, th, .Act { action: .ToggleSidebar })
+        draw_pill_btn(mut v, "btn_unv", "Unviewed", s.filter_unviewed, th, .Act { action: .ToggleUnviewedFilter })
+        draw_pill_btn(mut v, "btn_theme", if th.name.is_empty() { "Theme" } else { th.name }, false, th, .Act { action: .CycleTheme })
         if vp_w >= 920.0 {
-            draw_pill_btn(mut v, "btn_unviewed", "Unviewed", s.filter_unviewed, th, .Act { action: .ToggleUnviewedFilter })
-            draw_pill_btn(mut v, "btn_theme", th.name, false, th, .Act { action: .CycleTheme })
-            draw_pill_btn(mut v, "btn_jump", "Jump", false, th, .Act { action: .OpenFilePicker })
-            draw_pill_btn(mut v, "btn_search", "Search", !s.search_query.is_empty(), th, .Act { action: .OpenSearch })
+            draw_pill_btn(mut v, "btn_jump", "Files ⌘P", false, th, .Act { action: .OpenFilePicker })
+            draw_pill_btn(mut v, "btn_search", "Find /", !s.search_query.is_empty(), th, .Act { action: .OpenSearch })
+            draw_pill_btn(mut v, "btn_help", "?", s.overlay == .Help, th, .Act { action: .OpenHelp })
+            draw_pill_btn(mut v, "btn_reload", "↻", false, th, .Act { action: .Reload })
         }
-        if vp_w >= 1140.0 {
-            draw_pill_btn(mut v, "btn_cmds", "Cmds", false, th, .Act { action: .OpenCommandPalette })
-        }
-        draw_pill_btn(mut v, "btn_help", "?", s.overlay == .Help, th, .Act { action: .OpenHelp })
     })
 }
 
 priv fn draw_sidebar(s: pdiff_core.state.AppState, sb_w: f32, body_h: f32, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
     let th = s.theme
-    let surface = c(th.surface)
-    let surface_alt = c(th.surface_alt)
+    let surf = c(th.surface)
+    let surf_alt = c(th.surface_alt)
     let sel_bg = c(th.selection_bg)
-    let fg = c(th.fg)
-    let muted = c(th.fg_muted)
-    let dir_fg = c(th.tree_dir_fg)
-    let viewed_fg = c(th.viewed_fg)
+    let sb_st = v.style(ui.Style { bg: .Some(surf), clip_children: true })
+    let hdr_st = v.style(ui.Style { bg: .Some(surf_alt), pad: ui.Insets.xy(10.0, 0.0) })
+    let hdr_lbl = v.style(ui.Style { color: .Some(c(th.fg_muted)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let add_st = v.style(ui.Style { color: .Some(c(th.status_added)), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
+    let del_st = v.style(ui.Style { color: .Some(c(th.status_deleted)), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
+    let dir_st = v.style(ui.Style { color: .Some(c(th.tree_dir_fg)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let viewed_st = v.style(ui.Style { color: .Some(c(th.viewed_fg)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let sel_lbl = v.style(ui.Style { color: .Some(c(th.fg)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let idle_lbl = v.style(ui.Style { color: .Some(c(th.fg_muted)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let note_st = v.style(ui.Style { color: .Some(c(th.note_border)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     let file_n = s.session.files.len()
     let vis_n = s.tree.visible_len()
-    let avail_h = if body_h > 32.0 { body_h - 32.0 } else { SIDEBAR_ROW_H }
-    let list_rows_u = (avail_h / SIDEBAR_ROW_H).to_u64()
-    let list_rows: u64 = if list_rows_u > 0 { list_rows_u } else { 1 }
+    let rows_avail = if body_h > STICKY_H { ((body_h - STICKY_H) / SIDEBAR_ROW_H).to_u64() + 1 } else { 16 }
+    let list_rows: u64 = if rows_avail < 8 { 8 } else if rows_avail > 80 { 80 } else { rows_avail }
     let win_start: u64 = if vis_n <= list_rows { 0 } else {
         let max_start = vis_n - list_rows
         if s.tree_scroll > max_start { max_start } else { s.tree_scroll }
     }
     let win_end: u64 = if win_start + list_rows < vis_n { win_start + list_rows } else { vis_n }
-    let hint = if win_start > 0 && win_end < vis_n { " ↑↓" } else if win_start > 0 { " ↑" } else if win_end < vis_n { " ↓" } else { "" }
-    let side_st = v.style(ui.Style { bg: .Some(surface), clip_children: true })
-    let hdr_st = v.style(ui.Style { bg: .Some(surface_alt), pad: ui.Insets.xy(10.0, 0.0) })
-    let hdr_lbl = v.style(ui.Style { color: .Some(muted), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
-    let add_st = v.style(ui.Style { color: .Some(c(th.status_added)), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
-    let del_st = v.style(ui.Style { color: .Some(c(th.status_deleted)), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
-    let note_st = v.style(ui.Style { color: .Some(c(th.note_border)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
-    let row_normal_st = v.style(ui.Style { bg: .Some(surface), hover_bg: .Some(hover_tint(surface, th.is_light)), pressed_bg: .Some(press_tint(surface, th.is_light)), pad: ui.Insets.xy(8.0, 0.0), clip_children: true })
-    let row_sel_st = v.style(ui.Style { bg: .Some(sel_bg), hover_bg: .Some(hover_tint(sel_bg, th.is_light)), pressed_bg: .Some(press_tint(sel_bg, th.is_light)), pad: ui.Insets.xy(8.0, 0.0), clip_children: true })
-    let dir_lbl_st = v.style(ui.Style { color: .Some(dir_fg), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let dir_chev_st = v.style(ui.Style { color: .Some(dir_fg), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
-    let file_sel_st = v.style(ui.Style { color: .Some(fg), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
-    let file_muted_st = v.style(ui.Style { color: .Some(muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let file_viewed_st = v.style(ui.Style { color: .Some(viewed_fg), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let filter_tag = if s.filter_unviewed { " [unviewed]" } else { "" }
-    v.col("sidebar", ui.Box { w: .fixed(sb_w), h: .Fill, style: side_st }, { mut v =>
-        v.row("sidebar_hdr", ui.Box { w: .Fill, h: .fixed(28.0), gap: 6.0, align: .Center, style: hdr_st }, { mut v =>
-            v.text("lbl", "FILES (${file_n})${filter_tag}${hint}", hdr_lbl)
+    let scroll_ind = if win_start > 0 && win_end < vis_n { " ↑↓" } else if win_start > 0 { " ↑" } else if win_end < vis_n { " ↓" } else { "" }
+    let filter_ind = if s.filter_unviewed { " [unviewed]" } else { "" }
+    let sb_chars: u64 = if sb_w > 120.0 { ((sb_w - 86.0) / 7.2).to_u64() } else { 12 }
+    v.col("sidebar", ui.Box { w: .fixed(sb_w), h: .Fill, style: sb_st }, { mut v =>
+        v.row("sb_hdr", ui.Box { w: .Fill, h: .fixed(STICKY_H), gap: 6.0, align: .Center, style: hdr_st }, { mut v =>
+            v.text("lbl", "FILES (${file_n})${filter_ind}${scroll_ind}", hdr_lbl)
             v.space()
             if file_n > 0 {
-                v.text("tot_add", "+${s.session.total_added()}", add_st)
-                v.text("tot_del", "-${s.session.total_deleted()}", del_st)
+                v.text("ta", "+${s.total_added}", add_st)
+                v.text("td", "-${s.total_deleted}", del_st)
             }
         })
         if vis_n == 0 {
-            let emp = v.style(ui.Style { color: .Some(muted), pad: ui.Insets.xy(12.0, 10.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-            v.text("empty", if s.filter_unviewed && file_n > 0 { "All files viewed (U)" } else { "No changed files" }, emp)
+            let empty_lbl = if s.filter_unviewed && file_n > 0 { "All files viewed (U)" } else { "No changed files" }
+            v.row("sb_empty", ui.Box { w: .Fill, h: .fixed(SIDEBAR_ROW_H), align: .Center, style: hdr_st }, { mut v =>
+                v.text("e", empty_lbl, idle_lbl)
+            })
         } else {
             let vrow = win_start
             while vrow < win_end {
                 let node_idx = s.tree.visible[vrow]
                 let is_dir = s.tree.is_dir[node_idx]
                 let depth = s.tree.depth[node_idx].to_u64()
-                let indent_pt: f32 = (if depth > 6 { 6 } else { depth }).to_f32() * 14.0
-                let is_sel = !is_dir && s.tree.file_idx[node_idx] == .Some(s.selected_file)
+                let indent: f32 = (if depth > 5 { 5 } else { depth }).to_f32() * 12.0 + 8.0
+                let is_selected = !is_dir && s.tree.file_idx[node_idx] == .Some(s.selected_file)
                 let is_viewed = match s.tree.file_idx[node_idx] {
                     .Some(fi) => fi < file_n && s.session.files[fi].viewed,
                     .None => false,
@@ -228,26 +212,28 @@ priv fn draw_sidebar(s: pdiff_core.state.AppState, sb_w: f32, body_h: f32, mut v
                     .Some(fi) => if fi < file_n { pdiff_core.state.notes_count_for_file(s, s.session.files[fi].path) } else { 0 },
                     .None => 0,
                 } }
+                let rbg = if is_selected { sel_bg } else { surf }
+                let row_st = v.style(ui.Style { bg: .Some(rbg), hover_bg: .Some(hover_tint(rbg, th.is_light)), pressed_bg: .Some(press_tint(rbg, th.is_light)), pad: ui.Insets { left: indent, top: 0.0, right: 8.0, bottom: 0.0, specified: true } })
                 let n_add = s.tree.added[node_idx]
                 let n_del = s.tree.deleted[node_idx]
-                v.row_ix(vrow, ui.Box { w: .Fill, h: .fixed(SIDEBAR_ROW_H), gap: 6.0, align: .Center, style: if is_sel { row_sel_st } else { row_normal_st } }, { mut v =>
-                    if is_dir { v.on_click(.Act { action: .ToggleTreeNode { node_idx } }) } else { match s.tree.file_idx[node_idx] {
-                        .Some(fidx) => v.on_click(.PickFile { idx: fidx }),
-                        .None => (),
-                    } }
-                    if indent_pt > 0.0 { v.spacer("ind", .fixed(indent_pt), .fixed(1.0)) }
+                let max_ch = if sb_chars > depth * 2 { sb_chars - depth * 2 } else { 8 }
+                v.row_ix(vrow, ui.Box { w: .Fill, h: .fixed(SIDEBAR_ROW_H), gap: 6.0, align: .Center, style: row_st }, { mut v =>
                     if is_dir {
-                        v.text("chev", if s.tree.collapsed[node_idx] { "▸" } else { "▾" }, dir_chev_st)
-                        v.text("name", ui.tokens.fit(s.tree.label[node_idx], 22, .Right), dir_lbl_st)
+                        v.on_click(.Act { action: .ToggleTreeNode { node_idx } })
+                        v.text("chv", if s.tree.collapsed[node_idx] { "▸" } else { "▾" }, dir_st)
+                        v.text("name", ui.tokens.fit(s.tree.label[node_idx], max_ch, .Right), dir_st)
                     } else {
+                        match s.tree.file_idx[node_idx] {
+                            .Some(fidx) => v.on_click(.Act { action: .SelectFile { idx: fidx } }),
+                            .None => (),
+                        }
                         let st = s.tree.status[node_idx]
-                        let b_fg = if is_viewed { viewed_fg } else { c(pdiff_core.highlight.status_color(st, th)) }
-                        let b_st = v.style(ui.Style { color: .Some(b_fg), font: ui.Font.sized(11.0, ui.FACE_MONO) })
-                        v.text("badge", if is_viewed { "✓" } else { st.badge() }, b_st)
-                        v.text("name", ui.tokens.fit(s.tree.label[node_idx], 20, .Left), if is_sel { file_sel_st } else if is_viewed { file_viewed_st } else { file_muted_st })
+                        let badge_st = v.style(ui.Style { color: .Some(if is_viewed { c(th.viewed_fg) } else { c(pdiff_core.highlight.status_color(st, th)) }), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+                        v.text("bdg", if is_viewed { "✓" } else { st.badge() }, badge_st)
+                        v.text("name", ui.tokens.fit(s.tree.label[node_idx], max_ch, .Left), if is_selected { sel_lbl } else if is_viewed { viewed_st } else { idle_lbl })
                     }
                     v.space()
-                    if file_notes > 0 { v.text("n", "·${file_notes}", note_st) }
+                    if file_notes > 0 { v.text("nt", "·${file_notes}", note_st) }
                     if n_add > 0 { v.text("a", "+${n_add}", add_st) }
                     if n_del > 0 { v.text("d", "-${n_del}", del_st) }
                 })
@@ -265,17 +251,27 @@ priv fn draw_sidebar(s: pdiff_core.state.AppState, sb_w: f32, body_h: f32, mut v
 
 priv fn draw_sticky_bar(s: pdiff_core.state.AppState, lang_name: str, narrow_fallback: bool, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
     let th = s.theme
-    let sbg = c(th.sticky_bg)
-    let bar_st = v.style(ui.Style { bg: .Some(sbg), pad: ui.Insets.xy(12.0, 0.0) })
-    let hunk_st = v.style(ui.Style { color: .Some(c(th.hunk_fg)), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let bar_st = v.style(ui.Style { bg: .Some(c(th.sticky_bg)), pad: ui.Insets.xy(12.0, 0.0) })
+    let path_st = v.style(ui.Style { color: .Some(c(th.fg)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let hunk_st = v.style(ui.Style { color: .Some(c(th.hunk_fg)), font: ui.Font.sized(11.5, ui.FACE_MONO) })
     let muted_st = v.style(ui.Style { color: .Some(c(th.fg_muted)), font: ui.Font.sized(11.0, ui.FACE_MONO) })
     let accent_st = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     let warn_st = v.style(ui.Style { color: .Some(c(th.status_modified)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     let match_st = v.style(ui.Style { color: .Some(c(th.search_active_bg)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let watch_st = v.style(ui.Style { color: .Some(c(th.status_added)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     v.row("sticky", ui.Box { w: .Fill, h: .fixed(STICKY_H), gap: 8.0, align: .Center, style: bar_st }, { mut v =>
+        match pdiff_core.state.selected_summary(s) {
+            .Some(sm) => {
+                match sm.old_path {
+                    .Some(op) => v.text("p", "${op} → ${sm.path}", path_st),
+                    .None => v.text("p", sm.path, path_st),
+                }
+            }
+            .None => v.text("p", "No file selected", muted_st),
+        }
         if pdiff_core.state.sticky_hunk_needed(s) {
             match pdiff_core.state.active_hunk_header(s) {
-                .Some(hdr) => v.text("hdr", ui.tokens.fit(hdr, 68, .Right), hunk_st),
+                .Some(hdr) => v.text("hdr", ui.tokens.fit(hdr, 64, .Right), hunk_st),
                 .None => (),
             }
         }
@@ -284,8 +280,7 @@ priv fn draw_sticky_bar(s: pdiff_core.state.AppState, lang_name: str, narrow_fal
             .Some((lo, hi)) => v.text("b_vis", "[VISUAL ${hi - lo + 1} lines]", accent_st),
             .None => (),
         }
-        if s.is_patch_mode { v.text("b_patch", "[patch]", accent_st) }
-        if s.watching { v.text("b_watch", "[watch]", v.style(ui.Style { color: .Some(c(th.status_added)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })) }
+        if s.watching { v.text("b_watch", "[watch]", watch_st) }
         if s.diff_opts.space == .IgnoreAll { v.text("b_ws", "[ignore-ws]", warn_st) }
         if s.diff_opts.algo == .Minimal { v.text("b_min", "[minimal]", accent_st) }
         if !lang_name.is_empty() && lang_name != "plain" { v.text("b_lang", "[${lang_name}]", hunk_st) }
@@ -298,29 +293,60 @@ priv fn draw_sticky_bar(s: pdiff_core.state.AppState, lang_name: str, narrow_fal
     })
 }
 
+priv fn wrap_cols_for_width(avail_pt: f32, font_size: f32) -> u64 {
+    let char_w = font_size * 0.62
+    if avail_pt <= char_w * 8.0 { 8 } else { (avail_pt / char_w).to_u64() }
+}
+
+priv fn row_wrapped_lines(diff: pdiff_core.model.LoadedFileDiff, row_opt: Option<u64>, cols: u64) -> u64 {
+    match row_opt {
+        .Some(i) if i < diff.rows.len() => {
+            let r = diff.rows[i]
+            if r.kind is .HunkHeader | .Notice | .ConflictMarker { 1 } else {
+                let disp = if r.text.contains("\t") { pdiff_core.view_helpers.expand_tabs_slice(r.text, 0, r.text.len()) } else { r.text.clone() }
+                pdiff_core.view_helpers.wrap_line_segments(disp, cols).len()
+            }
+        }
+        _ => 1,
+    }
+}
+
+priv fn wrapped_end(diff: pdiff_core.model.LoadedFileDiff, split: bool, start: u64, total: u64, budget: u64, cols: u64) -> u64 {
+    let used: u64 = 0
+    let i = start
+    while i < total && used < budget {
+        used += if !split { row_wrapped_lines(diff, .Some(i), cols) } else { match diff.split_rows[i] {
+            .Full { row_idx } => row_wrapped_lines(diff, .Some(row_idx), cols),
+            .Pair { left, right } => {
+                let l = row_wrapped_lines(diff, left, cols)
+                let r = row_wrapped_lines(diff, right, cols)
+                if l > r { l } else { r }
+            }
+        } }
+        i += 1
+    }
+    if i == start && start < total { start + 1 } else { i }
+}
+
 priv fn draw_diff_pane(s: pdiff_core.state.AppState, prefs: ViewPrefs, diff_pane_w: f32, body_h: f32, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
     let th = s.theme
     let bg = c(th.bg)
     let pane_st = v.style(ui.Style { bg: .Some(bg), clip_children: true })
     let clip_st = v.style(ui.Style { clip_children: true })
-    let want_split = s.view_mode == .Split
-    let narrow_fallback = want_split && diff_pane_w < SPLIT_MIN_W
-    let lang_name = if s.selected_file < s.diffs.len() {
-        match s.diffs[s.selected_file] {
-            .Some(d) => d.lang_name,
-            .None => "",
-        }
-    } else { "" }
+    let eff_mode = pdiff_core.state.effective_view_mode(s)
+    let lang_name = match pdiff_core.state.active_diff(s) {
+        .Some(d) => d.lang_name,
+        .None => "",
+    }
     let row_h = prefs.row_height()
     let rows_h = if body_h > STICKY_H { body_h - STICKY_H } else { row_h * 6.0 }
     let raw_vis = (rows_h / row_h).to_u64() + 2
     let vp_rows: u64 = if raw_vis < 8 { 8 } else if raw_vis > 82 { 82 } else { raw_vis }
+    let narrow_fallback = s.view_mode == .Split && eff_mode == .Unified
     v.col("diff_pane", ui.Box { w: .Fill, h: .Fill, style: pane_st }, { mut v =>
         draw_sticky_bar(s, lang_name, narrow_fallback, mut v)
         let empty_st = v.style(ui.Style { color: .Some(c(th.fg_muted)), pad: ui.Insets.xy(16.0, 12.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
-        if s.selected_file >= s.diffs.len() {
-            v.text("empty", if s.session.files.is_empty() { "No changes to display." } else { "Loading diff…" }, empty_st)
-        } else { match s.diffs[s.selected_file] {
+        match pdiff_core.state.active_diff(s) {
             .None => {
                 v.text("empty", if s.session.files.is_empty() { "No changes to display." } else { "Loading diff…" }, empty_st)
             }
@@ -328,22 +354,22 @@ priv fn draw_diff_pane(s: pdiff_core.state.AppState, prefs: ViewPrefs, diff_pane
                 if diff.rows.is_empty() {
                     v.text("empty", "Empty diff.", empty_st)
                 } else {
-                    let effective_split = want_split && !narrow_fallback && !diff.split_rows.is_empty()
+                    let effective_split = eff_mode == .Split && !diff.split_rows.is_empty()
                     let total = if effective_split { diff.split_rows.len() } else { diff.rows.len() }
-                    let start = if effective_split {
-                        if s.scroll_y < total { s.scroll_y } else { 0 }
+                    let start = if s.scroll_y < total { s.scroll_y } else { 0 }
+                    let wrap_cols = if effective_split {
+                        wrap_cols_for_width((diff_pane_w - 1.0) * 0.5 - (prefs.font_size * 4.2 + 28.0), prefs.font_size)
                     } else {
-                        let u = if want_split && !diff.split_rows.is_empty() { split_scroll_to_unified(diff, s.scroll_y) } else { s.scroll_y }
-                        if u < total { u } else { 0 }
+                        wrap_cols_for_width(diff_pane_w - (prefs.font_size * 7.8 + 38.0), prefs.font_size)
                     }
-                    let end_row = if start + vp_rows < total { start + vp_rows } else { total }
+                    let end_row = if s.wrap_lines { wrapped_end(diff, effective_split, start, total, vp_rows, wrap_cols) } else if start + vp_rows < total { start + vp_rows } else { total }
                     let list_at = ui.ListAt { first: start, end: end_row, anchor: start, top: -prefs.sub_scroll_y, sticky: .None, count: total }
                     v.list("diff_rows", ui.Box { w: .Fill, h: .Fill, style: clip_st }, list_at, { mut v =>
-                        if effective_split { draw_split_rows(s, diff, prefs, diff_pane_w, start, end_row, clip_st, mut v) } else { draw_unified_rows(s, diff, prefs, diff_pane_w, start, end_row, clip_st, mut v) }
+                        if effective_split { draw_split_rows(s, diff, prefs, diff_pane_w, start, end_row, wrap_cols, clip_st, mut v) } else { draw_unified_rows(s, diff, prefs, start, end_row, wrap_cols, clip_st, mut v) }
                     })
                 }
             }
-        } }
+        }
     })
     v.on_input({ move e =>
         match e.kind {
@@ -360,42 +386,26 @@ priv fn active_file_path(s: pdiff_core.state.AppState) -> str {
     }
 }
 
-priv fn split_scroll_to_unified(d: pdiff_core.model.LoadedFileDiff, split_y: u64) -> u64 {
-    if split_y >= d.split_rows.len() { if d.rows.is_empty() { 0 } else { d.rows.len() - 1 } } else { match d.split_rows[split_y] {
-        .Full { row_idx } => row_idx,
-        .Pair { left, right } => left ?? right ?? 0,
-    } }
-}
-
-priv fn wrap_cols_for_width(avail_pt: f32, font_size: f32) -> u64 {
-    let char_w = font_size * 0.62
-    if avail_pt <= char_w * 8.0 { 8 } else { (avail_pt / char_w).to_u64() }
-}
-
-priv fn compute_wrap_segs(text: str, max_cols: u64) -> Vec<(u64, u64)> {
-    let segs: Vec<(u64, u64)> = []
-    let n = text.len()
-    let cols = if max_cols > 0 { max_cols } else { 1 }
-    if n == 0 {
-        segs.push((0, 0))
-        return segs
+priv fn prepare_wrapped_line(row: pdiff_core.model.DiffRow, row_idx: u64, s: pdiff_core.state.AppState, wrap_cols: u64) -> (str, Vec<pdiff_core.model.StyledSpan>, Vec<(u64, u64)>) {
+    let text = row.text
+    if text.is_empty() { return ("", [], [(0, 0)]) }
+    let (m_lo, m_hi) = if s.search_matches.is_empty() { (0u64, 0u64) } else { pdiff_core.diff_view.row_matches_range(s.search_matches, row_idx) }
+    let base_spans = if m_lo < m_hi {
+        pdiff_core.view_helpers.overlay_search_spans(row.spans, text.len(), s.search_matches, m_lo, m_hi, s.active_match, s.theme)
+    } else { row.spans.clone() }
+    if text.contains("\t") {
+        let (exp, mapped) = pdiff_core.view_helpers.expand_tabs_with_spans(text, base_spans)
+        let segs = pdiff_core.view_helpers.wrap_line_segments(exp, wrap_cols);
+        (move exp, move mapped, move segs)
+    } else {
+        let segs = pdiff_core.view_helpers.wrap_line_segments(text, wrap_cols);
+        (text.clone(), move base_spans, move segs)
     }
-    let pos: u64 = 0
-    while pos < n {
-        let br = ui.tokens.wrap_break_with(text, pos, n, cols, ui.tokens.WidthMethod.Unicode)
-        segs.push((pos, br.end))
-        if br.next <= pos { break }
-        pos = br.next
-    }
-    if segs.is_empty() { segs.push((0, 0)) }
-    segs
 }
 
-priv fn draw_unified_rows(s: pdiff_core.state.AppState, diff: pdiff_core.model.LoadedFileDiff, prefs: ViewPrefs, diff_pane_w: f32, start_row: u64, end_row: u64, clip_st: ui.StyleId, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
+priv fn draw_unified_rows(s: pdiff_core.state.AppState, diff: pdiff_core.model.LoadedFileDiff, prefs: ViewPrefs, start_row: u64, end_row: u64, wrap_cols: u64, clip_st: ui.StyleId, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
     let path = active_file_path(s)
     let has_notes = !s.notes.is_empty() && pdiff_core.state.notes_count_for_file(s, path) > 0
-    let gutter_pt = prefs.font_size * 7.8 + 38.0
-    let wrap_cols = wrap_cols_for_width(diff_pane_w - gutter_pt, prefs.font_size)
     let idx = start_row
     while idx < end_row {
         draw_unified_row(diff.rows[idx], idx, idx, diff, s, prefs, wrap_cols, s.scroll_x, clip_st, mut v)
@@ -409,13 +419,11 @@ priv fn draw_unified_rows(s: pdiff_core.state.AppState, diff: pdiff_core.model.L
     }
 }
 
-priv fn draw_split_rows(s: pdiff_core.state.AppState, diff: pdiff_core.model.LoadedFileDiff, prefs: ViewPrefs, diff_pane_w: f32, start_row: u64, end_row: u64, clip_st: ui.StyleId, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
+priv fn draw_split_rows(s: pdiff_core.state.AppState, diff: pdiff_core.model.LoadedFileDiff, prefs: ViewPrefs, diff_pane_w: f32, start_row: u64, end_row: u64, side_cols: u64, clip_st: ui.StyleId, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
     let path = active_file_path(s)
     let has_notes = !s.notes.is_empty() && pdiff_core.state.notes_count_for_file(s, path) > 0
     let div_st = v.style(ui.Style { bg: .Some(c(s.theme.border)) })
     let row_h = prefs.row_height()
-    let half_w = (diff_pane_w - 1.0) * 0.5
-    let side_cols = wrap_cols_for_width(half_w - (prefs.font_size * 4.2 + 28.0), prefs.font_size)
     let full_cols = wrap_cols_for_width(diff_pane_w - (prefs.font_size * 7.8 + 38.0), prefs.font_size)
     let si = start_row
     while si < end_row {
@@ -432,24 +440,32 @@ priv fn draw_split_rows(s: pdiff_core.state.AppState, diff: pdiff_core.model.Loa
                 }
             }
             .Pair { left, right } => {
-                let pair_lines: u64 = if !s.wrap_lines { 1 } else {
-                    let ll = match left {
-                        .Some(li) if li < diff.rows.len() => compute_wrap_segs(expand_tabs_str(diff.rows[li].text), side_cols).len(),
-                        _ => 1,
+                if s.wrap_lines {
+                    let (lt, lsp, lsegs): (str, Vec<pdiff_core.model.StyledSpan>, Vec<(u64, u64)>) = match left {
+                        .Some(li) if li < diff.rows.len() => prepare_wrapped_line(diff.rows[li], li, s, side_cols),
+                        _ => ("", [], [(0, 0)]),
                     }
-                    let rl = match right {
-                        .Some(ri) if ri < diff.rows.len() => compute_wrap_segs(expand_tabs_str(diff.rows[ri].text), side_cols).len(),
-                        _ => 1,
+                    let (rt, rsp, rsegs): (str, Vec<pdiff_core.model.StyledSpan>, Vec<(u64, u64)>) = match right {
+                        .Some(ri) if ri < diff.rows.len() => prepare_wrapped_line(diff.rows[ri], ri, s, side_cols),
+                        _ => ("", [], [(0, 0)]),
                     }
-                    if ll >= rl { ll } else { rl }
+                    let ll = if lsegs.len() > 0 { lsegs.len() } else { 1 }
+                    let rl = if rsegs.len() > 0 { rsegs.len() } else { 1 }
+                    let pair_h = row_h * (if ll >= rl { ll } else { rl }).to_f32()
+                    v.row_ix(si, ui.Box { w: .Fill, h: .fixed(pair_h) }, { mut v =>
+                        v.on_click(.Act { action: .ClickDiffRow { display_row: si } })
+                        draw_split_side_wrapped(diff, left, true, si, s, prefs, lt, lsp, lsegs, clip_st, mut v)
+                        v.rect("sep", ui.Box { w: .fixed(1.0), h: .Fill, style: div_st })
+                        draw_split_side_wrapped(diff, right, false, si, s, prefs, rt, rsp, rsegs, clip_st, mut v)
+                    })
+                } else {
+                    v.row_ix(si, ui.Box { w: .Fill, h: .fixed(row_h) }, { mut v =>
+                        v.on_click(.Act { action: .ClickDiffRow { display_row: si } })
+                        draw_split_side(diff, left, true, si, s, prefs, clip_st, mut v)
+                        v.rect("sep", ui.Box { w: .fixed(1.0), h: .Fill, style: div_st })
+                        draw_split_side(diff, right, false, si, s, prefs, clip_st, mut v)
+                    })
                 }
-                let pair_h = row_h * (if pair_lines > 0 { pair_lines } else { 1 }).to_f32()
-                v.row_ix(si, ui.Box { w: .Fill, h: .fixed(pair_h) }, { mut v =>
-                    v.on_click(.Act { action: .ClickDiffRow { display_row: si } })
-                    draw_split_side(diff, left, true, si, s, prefs, side_cols, clip_st, mut v)
-                    v.rect("sep", ui.Box { w: .fixed(1.0), h: .Fill, style: div_st })
-                    draw_split_side(diff, right, false, si, s, prefs, side_cols, clip_st, mut v)
-                })
                 if has_notes {
                     let n_opt: Option<pdiff_core.model.ReviewNote> = match left {
                         .Some(li) => match pdiff_core.state.note_at_row(s, path, li) {
@@ -476,15 +492,7 @@ priv fn draw_split_rows(s: pdiff_core.state.AppState, diff: pdiff_core.model.Loa
 }
 
 priv fn row_colors(kind: pdiff_core.model.DiffRowKind, th: pdiff_core.highlight.Theme) -> (ui.Color, ui.Color, ui.Color) {
-    let bg = c(match kind {
-        .Added => th.add_bg,
-        .Deleted => th.del_bg,
-        .HunkHeader => th.hunk_bg,
-        .ConflictMarker => th.conflict_marker_bg,
-        .ConflictOurs => th.conflict_ours_bg,
-        .ConflictTheirs => th.conflict_theirs_bg,
-        _ => th.bg,
-    })
+    let bg = c(pdiff_core.view_helpers.row_bg_color(kind, th))
     let fg = c(match kind {
         .HunkHeader => th.hunk_fg,
         .ConflictMarker => th.status_conflict,
@@ -501,18 +509,6 @@ priv fn row_colors(kind: pdiff_core.model.DiffRowKind, th: pdiff_core.highlight.
         _ => th.fg_muted,
     });
     (bg, fg, gfg)
-}
-
-priv fn row_sign(kind: pdiff_core.model.DiffRowKind) -> str {
-    match kind {
-        .Added => "+",
-        .Deleted => "-",
-        .ConflictOurs => "<",
-        .ConflictTheirs => ">",
-        .HunkHeader => "⋮",
-        .ConflictMarker => "!",
-        _ => " ",
-    }
 }
 
 priv fn fmt_line(opt: Option<u64>) -> str {
@@ -541,9 +537,11 @@ priv fn draw_unified_row(row: pdiff_core.model.DiffRow, row_idx: u64, disp_row: 
     let (base_bg, default_fg, gutter_fg) = row_colors(row.kind, th)
     let (row_bg, is_cursor) = eff_row_bg(row.kind, disp_row, s, base_bg)
     let wrap_active = s.wrap_lines && !(row.kind is .HunkHeader | .Notice | .ConflictMarker)
+    let (w_text, w_spans, w_segs): (str, Vec<pdiff_core.model.StyledSpan>, Vec<(u64, u64)>) = {
+        if wrap_active { prepare_wrapped_line(row, row_idx, s, wrap_cols) } else { ("", [], []) }
+    }
     let total_h: f32 = if wrap_active {
-        let segs = compute_wrap_segs(expand_tabs_str(row.text), wrap_cols)
-        row_h * (if segs.len() > 0 { segs.len() } else { 1 }).to_f32()
+        row_h * (if w_segs.len() > 0 { w_segs.len() } else { 1 }).to_f32()
     } else { row_h }
     let row_st = v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0, specified: true }, clip_children: true })
     let bar_st = v.style(ui.Style { bg: .Some(if is_cursor { c(th.cursor_gutter_fg) } else { row_bg }) })
@@ -559,8 +557,8 @@ priv fn draw_unified_row(row: pdiff_core.model.DiffRow, row_idx: u64, disp_row: 
         }
         v.rect("cur", ui.Box { w: .fixed(3.0), h: .Fill, style: bar_st })
         if row.kind is .HunkHeader | .Notice | .ConflictMarker {
-            v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
-            draw_code_tokens(row, row_idx, s, fs, default_fg, 0, false, wrap_cols, row_h, clip_st, mut v)
+            v.text_box("sign", pdiff_core.view_helpers.row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
+            draw_code_unwrapped(row, row_idx, s, fs, default_fg, 0, false, row_h, clip_st, mut v)
             match row.gap_idx {
                 .Some(g) if g < diff.gaps.len() => {
                     let hidden = diff.gaps[g].hidden_lines()
@@ -569,7 +567,7 @@ priv fn draw_unified_row(row: pdiff_core.model.DiffRow, row_idx: u64, disp_row: 
                         let exp_bg = c(th.surface_alt)
                         let exp_st = v.style(ui.Style { bg: .Some(exp_bg), hover_bg: .Some(hover_tint(exp_bg, th.is_light)), pressed_bg: .Some(press_tint(exp_bg, th.is_light)), border: .Some(c(th.border)), border_w: 1.0, color: .Some(c(th.expand_fg)), radius: 5.0, pad: ui.Insets.xy(7.0, 1.0), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
                         v.row("exp", ui.Box { w: .Hug, h: .Hug, style: exp_st }, { mut v =>
-                            v.on_click(.ExpandGap { gap_idx: g })
+                            v.on_click(.Act { action: .ExpandGap { gap_idx: g } })
                             v.text("lbl", lbl, exp_st)
                         })
                     }
@@ -586,24 +584,36 @@ priv fn draw_unified_row(row: pdiff_core.model.DiffRow, row_idx: u64, disp_row: 
                     }
                 }
             }
-        } else {
-            if wrap_active {
-                v.row("gut", ui.Box { w: .Hug, h: .fixed(row_h), gap: 6.0, align: .Center }, { mut v =>
-                    v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
-                    v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
-                    v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
-                })
-            } else {
+        } else if wrap_active {
+            v.row("gut", ui.Box { w: .Hug, h: .fixed(row_h), gap: 6.0, align: .Center }, { mut v =>
                 v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
                 v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
-                v.text_box("sign", row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
-            }
-            draw_code_tokens(row, row_idx, s, fs, default_fg, scroll_x, wrap_active, wrap_cols, row_h, clip_st, mut v)
+                v.text_box("sign", pdiff_core.view_helpers.row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
+            })
+            draw_code_wrapped(w_text, w_spans, w_segs, fs, default_fg, row_h, clip_st, mut v)
+        } else {
+            v.text_box("old", fmt_line(row.old_line), .fixed(num_w), .Hug, gut_st)
+            v.text_box("new", fmt_line(row.new_line), .fixed(num_w), .Hug, gut_st)
+            v.text_box("sign", pdiff_core.view_helpers.row_sign(row.kind), .fixed(sign_w), .Hug, sign_st)
+            draw_code_unwrapped(row, row_idx, s, fs, default_fg, scroll_x, false, row_h, clip_st, mut v)
         }
     })
 }
 
-priv fn draw_split_side(diff: pdiff_core.model.LoadedFileDiff, row_opt: Option<u64>, is_left: bool, disp_row: u64, s: pdiff_core.state.AppState, prefs: ViewPrefs, wrap_cols: u64, clip_st: ui.StyleId, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
+priv fn draw_split_filler(key: str, is_left: bool, is_cursor: bool, in_visual: bool, th: pdiff_core.highlight.Theme, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
+    let fil_bg = if in_visual { c(th.visual_bg) } else { c(th.filler_bg) }
+    let fil_st = v.style(ui.Style { bg: .Some(fil_bg) })
+    if is_left && is_cursor {
+        let bar_st = v.style(ui.Style { bg: .Some(c(th.cursor_gutter_fg)) })
+        v.row(key, ui.Box { w: .Fill, h: .Fill, style: fil_st }, { mut v =>
+            v.rect("cur", ui.Box { w: .fixed(3.0), h: .Fill, style: bar_st })
+        })
+    } else {
+        v.rect(key, ui.Box { w: .Fill, h: .Fill, style: fil_st })
+    }
+}
+
+priv fn draw_split_side(diff: pdiff_core.model.LoadedFileDiff, row_opt: Option<u64>, is_left: bool, disp_row: u64, s: pdiff_core.state.AppState, prefs: ViewPrefs, clip_st: ui.StyleId, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
     let th = s.theme
     let fs = prefs.font_size
     let row_h = prefs.row_height()
@@ -622,32 +632,46 @@ priv fn draw_split_side(diff: pdiff_core.model.LoadedFileDiff, row_opt: Option<u
             let bar_st = v.style(ui.Style { bg: .Some(if is_left && is_cursor { c(th.cursor_gutter_fg) } else { row_bg }) })
             let gut_st = v.style(ui.Style { color: .Some(gutter_fg), font: ui.Font.sized(fs - 1.0, ui.FACE_TABULAR_MONO) })
             let sign_st = v.style(ui.Style { color: .Some(gutter_fg), font: ui.Font.sized(fs, ui.FACE_MONO) })
-            v.row(key, ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: if s.wrap_lines { .Start } else { .Center }, style: row_st }, { mut v =>
+            v.row(key, ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Center, style: row_st }, { mut v =>
                 if is_left { v.rect("cur", ui.Box { w: .fixed(3.0), h: .Fill, style: bar_st }) } else { v.spacer("sp", .fixed(4.0), .fixed(1.0)) }
-                if s.wrap_lines {
-                    v.row("gut", ui.Box { w: .Hug, h: .fixed(row_h), gap: 5.0, align: .Center }, { mut v =>
-                        v.text_box("ln", fmt_line(if is_left { row.old_line } else { row.new_line }), .fixed(fs * 3.0), .Hug, gut_st)
-                        v.text_box("sg", row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
-                    })
-                } else {
-                    v.text_box("ln", fmt_line(if is_left { row.old_line } else { row.new_line }), .fixed(fs * 3.0), .Hug, gut_st)
-                    v.text_box("sg", row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
-                }
-                draw_code_tokens(row, ri, s, fs, default_fg, s.scroll_x, s.wrap_lines, wrap_cols, row_h, clip_st, mut v)
+                v.text_box("ln", fmt_line(if is_left { row.old_line } else { row.new_line }), .fixed(fs * 3.0), .Hug, gut_st)
+                v.text_box("sg", pdiff_core.view_helpers.row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
+                draw_code_unwrapped(row, ri, s, fs, default_fg, s.scroll_x, false, row_h, clip_st, mut v)
             })
         }
-        _ => {
-            let fil_bg = if in_visual { c(th.visual_bg) } else { c(th.filler_bg) }
-            let fil_st = v.style(ui.Style { bg: .Some(fil_bg) })
-            if is_left && is_cursor {
-                let bar_st = v.style(ui.Style { bg: .Some(c(th.cursor_gutter_fg)) })
-                v.row(key, ui.Box { w: .Fill, h: .Fill, style: fil_st }, { mut v =>
-                    v.rect("cur", ui.Box { w: .fixed(3.0), h: .Fill, style: bar_st })
+        _ => draw_split_filler(key, is_left, is_cursor, in_visual, th, mut v),
+    }
+}
+
+priv fn draw_split_side_wrapped(diff: pdiff_core.model.LoadedFileDiff, row_opt: Option<u64>, is_left: bool, disp_row: u64, s: pdiff_core.state.AppState, prefs: ViewPrefs, w_text: str, w_spans: Vec<pdiff_core.model.StyledSpan>, w_segs: Vec<(u64, u64)>, clip_st: ui.StyleId, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
+    let th = s.theme
+    let fs = prefs.font_size
+    let row_h = prefs.row_height()
+    let key = if is_left { "left" } else { "right" }
+    let in_visual = match pdiff_core.state.visual_range(s) {
+        .Some((lo, hi)) => disp_row >= lo && disp_row <= hi,
+        .None => false,
+    }
+    let is_cursor = disp_row == s.cursor_row
+    match row_opt {
+        .Some(ri) if ri < diff.rows.len() => {
+            let row = diff.rows[ri]
+            let (base_bg, default_fg, gutter_fg) = row_colors(row.kind, th)
+            let (row_bg, _) = eff_row_bg(row.kind, disp_row, s, base_bg)
+            let row_st = v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true }, clip_children: true })
+            let bar_st = v.style(ui.Style { bg: .Some(if is_left && is_cursor { c(th.cursor_gutter_fg) } else { row_bg }) })
+            let gut_st = v.style(ui.Style { color: .Some(gutter_fg), font: ui.Font.sized(fs - 1.0, ui.FACE_TABULAR_MONO) })
+            let sign_st = v.style(ui.Style { color: .Some(gutter_fg), font: ui.Font.sized(fs, ui.FACE_MONO) })
+            v.row(key, ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Start, style: row_st }, { mut v =>
+                if is_left { v.rect("cur", ui.Box { w: .fixed(3.0), h: .Fill, style: bar_st }) } else { v.spacer("sp", .fixed(4.0), .fixed(1.0)) }
+                v.row("gut", ui.Box { w: .Hug, h: .fixed(row_h), gap: 5.0, align: .Center }, { mut v =>
+                    v.text_box("ln", fmt_line(if is_left { row.old_line } else { row.new_line }), .fixed(fs * 3.0), .Hug, gut_st)
+                    v.text_box("sg", pdiff_core.view_helpers.row_sign(row.kind), .fixed(fs * 1.0), .Hug, sign_st)
                 })
-            } else {
-                v.rect(key, ui.Box { w: .Fill, h: .Fill, style: fil_st })
-            }
+                draw_code_wrapped(w_text, w_spans, w_segs, fs, default_fg, row_h, clip_st, mut v)
+            })
         }
+        _ => draw_split_filler(key, is_left, is_cursor, in_visual, th, mut v),
     }
 }
 
@@ -672,113 +696,55 @@ priv fn draw_inline_note(note: pdiff_core.model.ReviewNote, idx: u64, th: pdiff_
     })
 }
 
-priv fn overlay_search_spans(base_spans: Vec<pdiff_core.model.StyledSpan>, text_len: u64, matches: Vec<pdiff_core.model.SearchMatch>, m_idxs: Vec<u64>, active_match: Option<u64>, th: pdiff_core.highlight.Theme) -> Vec<pdiff_core.model.StyledSpan> {
-    let cover: Vec<pdiff_core.model.StyledSpan> = Vec.with_capacity<pdiff_core.model.StyledSpan>(base_spans.len() + m_idxs.len() * 2 + 2)
-    let plain_st = pdiff_core.model.SpanStyle { fg: th.plain }
-    let cur: u64 = 0
-    for sp in base_spans {
-        if sp.end <= sp.start || sp.start >= text_len { continue }
-        let s0 = if sp.start > cur { sp.start } else { cur }
-        let e0 = if sp.end <= text_len { sp.end } else { text_len }
-        if s0 > cur { cover.push(pdiff_core.model.StyledSpan { start: cur, end: s0, style: plain_st }) }
-        if e0 > s0 {
-            cover.push(pdiff_core.model.StyledSpan { start: s0, end: e0, style: sp.style })
-            cur = e0
-        }
-    }
-    if cur < text_len { cover.push(pdiff_core.model.StyledSpan { start: cur, end: text_len, style: plain_st }) }
-    let out: Vec<pdiff_core.model.StyledSpan> = Vec.with_capacity<pdiff_core.model.StyledSpan>(cover.len() + m_idxs.len() * 2)
-    let mi: u64 = 0
-    for sp in cover {
-        let pos = sp.start
-        while mi < m_idxs.len() && matches[m_idxs[mi]].end <= pos {
-            mi += 1
-        }
-        let k = mi
-        while k < m_idxs.len() && pos < sp.end {
-            let midx = m_idxs[k]
-            let m = matches[midx]
-            if m.start >= sp.end { break }
-            let ms = if m.start > pos { m.start } else { pos }
-            let me = if m.end < sp.end { m.end } else { sp.end }
-            if ms > pos { out.push(pdiff_core.model.StyledSpan { start: pos, end: ms, style: sp.style }) }
-            if me > ms {
-                let mst = if active_match == .Some(midx) {
-                    pdiff_core.model.SpanStyle { fg: th.search_active_fg, bg: th.search_active_bg, bold: true, italic: sp.style.italic }
-                } else {
-                    pdiff_core.model.SpanStyle { fg: sp.style.fg, bg: th.search_match_bg, bold: sp.style.bold, dim: sp.style.dim, italic: sp.style.italic }
-                }
-                out.push(pdiff_core.model.StyledSpan { start: ms, end: me, style: mst })
-                pos = me
-            }
-            if m.end <= sp.end { k += 1 } else { break }
-        }
-        if pos < sp.end { out.push(pdiff_core.model.StyledSpan { start: pos, end: sp.end, style: sp.style }) }
-    }
-    out
-}
-
-priv fn expand_tabs_slice(s: str, start_b: u64, end_b: u64) -> str {
-    let out = std.text.with_capacity(end_b - start_b + 16)
-    let run = start_b
-    let i = start_b
-    while i < end_b {
-        if s.byte(i) == 9 {
-            if i > run { out.push(s[run..i]) }
-            out.push("    ")
-            run = i + 1
-        }
-        i += 1
-    }
-    if run < end_b { out.push(s[run..end_b]) }
-    out
-}
-
-priv fn expand_tabs_str(s: str) -> str {
-    if !s.contains("\t") { s.clone() } else { expand_tabs_slice(s, 0, s.len()) }
-}
-
-/// Renders monospace syntax/intraline/search token spans inside a GPU-clipped container
-/// with an unconstrained inner row (`16000pt`) or stacked wrapped sub-lines when `wrap_active`.
-priv fn draw_code_tokens(row: pdiff_core.model.DiffRow, row_idx: u64, s: pdiff_core.state.AppState, font_size: f32, default_fg: ui.Color, scroll_x: u64, wrap_active: bool, wrap_cols: u64, row_h: f32, clip_st: ui.StyleId, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
-    let text = row.text
+priv fn draw_code_wrapped(text: str, spans_ref: Vec<pdiff_core.model.StyledSpan>, segs: Vec<(u64, u64)>, font_size: f32, default_fg: ui.Color, row_h: f32, clip_st: ui.StyleId, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
     if text.is_empty() { return }
-    let m_idxs = if s.search_matches.is_empty() { [] } else { pdiff_core.diff_view.row_matches(s.search_matches, row_idx) }
-    let has_tab = text.contains("\t")
-    let eff_spans: Vec<pdiff_core.model.StyledSpan> = if m_idxs.is_empty() { [] } else { overlay_search_spans(row.spans, text.len(), s.search_matches, m_idxs, s.active_match, s.theme) }
-    let spans_ref = if m_idxs.is_empty() { row.spans } else { eff_spans }
     let mono = ui.Font.sized(font_size, ui.FACE_MONO)
     let base_st = v.style(ui.Style { color: .Some(default_fg), font: mono })
-    if wrap_active {
-        let disp = expand_tabs_str(text)
-        let segs = compute_wrap_segs(disp, wrap_cols)
-        if segs.len() > 1 {
-            v.col("code_wrap", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.Start, style: clip_st }, { mut v =>
-                let k: u64 = 0
-                while k < segs.len() {
-                    let (sb, eb) = segs[k]
-                    v.row_ix(k, ui.Box { w: .fixed(16000.0), h: .fixed(row_h), gap: 0.0, align: .Center }, { mut v =>
-                        if has_tab || spans_ref.is_empty() {
-                            if disp.is_char_boundary(sb) && disp.is_char_boundary(eb) {
-                                let sub = disp[sb..eb]
-                                v.text_box("w0", sub, .Hug, .Hug, base_st)
-                            }
-                        } else {
-                            emit_token_range(text, spans_ref, sb, eb, false, default_fg, mono, base_st, mut v)
-                        }
-                    })
-                    k += 1
-                }
+    if segs.len() > 1 {
+        v.col("code_wrap", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.Start, style: clip_st }, { mut v =>
+            let k: u64 = 0
+            while k < segs.len() {
+                let (sb, eb) = segs[k]
+                v.row_ix(k, ui.Box { w: .fixed(16000.0), h: .fixed(row_h), gap: 0.0, align: .Center }, { mut v =>
+                    emit_token_range(text, spans_ref, sb, eb, false, default_fg, mono, base_st, mut v)
+                })
+                k += 1
+            }
+        })
+    } else {
+        v.col("code_clip", ui.Box { w: .Fill, h: .fixed(row_h), justify: ui.Justify.Center, style: clip_st }, { mut v =>
+            v.row("code", ui.Box { w: .fixed(16000.0), h: .Hug, gap: 0.0, align: .Center }, { mut v =>
+                emit_token_range(text, spans_ref, 0, text.len(), false, default_fg, mono, base_st, mut v)
             })
-            return
-        }
+        })
     }
-    v.col("code_clip", ui.Box { w: .Fill, h: if wrap_active { .fixed(row_h) } else { .Fill }, justify: ui.Justify.Center, style: clip_st }, { mut v =>
+}
+
+priv fn draw_code_unwrapped(row: pdiff_core.model.DiffRow, row_idx: u64, s: pdiff_core.state.AppState, font_size: f32, default_fg: ui.Color, scroll_x: u64, top_fixed: bool, row_h: f32, clip_st: ui.StyleId, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
+    let text = row.text
+    if text.is_empty() { return }
+    let (m_lo, m_hi) = if s.search_matches.is_empty() { (0u64, 0u64) } else { pdiff_core.diff_view.row_matches_range(s.search_matches, row_idx) }
+    let has_tab = text.contains("\t")
+    let eff_spans: Vec<pdiff_core.model.StyledSpan> = if m_lo < m_hi {
+        pdiff_core.view_helpers.overlay_search_spans(row.spans, text.len(), s.search_matches, m_lo, m_hi, s.active_match, s.theme)
+    } else { [] }
+    let spans_ref = if m_lo < m_hi { eff_spans } else { row.spans }
+    let mono = ui.Font.sized(font_size, ui.FACE_MONO)
+    let base_st = v.style(ui.Style { color: .Some(default_fg), font: mono })
+    v.col("code_clip", ui.Box { w: .Fill, h: if top_fixed { .fixed(row_h) } else { .Fill }, justify: ui.Justify.Center, style: clip_st }, { mut v =>
         v.row("code", ui.Box { w: .fixed(16000.0), h: .Hug, gap: 0.0, align: .Center }, { mut v =>
-            let n = text.len()
-            let start_b = if scroll_x < n && text.is_char_boundary(scroll_x) { scroll_x } else if scroll_x >= n { n } else { 0 }
-            if start_b >= n { return }
-            emit_token_range(text, spans_ref, start_b, n, has_tab, default_fg, mono, base_st, mut v)
+            if has_tab && scroll_x > 0 {
+                let (exp, mapped) = pdiff_core.view_helpers.expand_tabs_with_spans(text, spans_ref)
+                let (start_b, _) = pdiff_core.view_helpers.col_skip_byte(exp, scroll_x)
+                if start_b < exp.len() {
+                    emit_token_range(exp, mapped, start_b, exp.len(), false, default_fg, mono, base_st, mut v)
+                }
+            } else {
+                let (start_b, _) = pdiff_core.view_helpers.col_skip_byte(text, scroll_x)
+                if start_b < text.len() {
+                    emit_token_range(text, spans_ref, start_b, text.len(), has_tab, default_fg, mono, base_st, mut v)
+                }
+            }
         })
     })
 }
@@ -787,7 +753,7 @@ priv fn emit_token_range(text: str, spans_ref: Vec<pdiff_core.model.StyledSpan>,
     if start_b >= end_b { return }
     if spans_ref.is_empty() {
         if text.is_char_boundary(start_b) && text.is_char_boundary(end_b) {
-            if has_tab { v.text_box("t0", expand_tabs_slice(text, start_b, end_b), .Hug, .Hug, base_st) } else { v.text_box("t0", text[start_b..end_b], .Hug, .Hug, base_st) }
+            if has_tab { v.text_box("t0", pdiff_core.view_helpers.expand_tabs_slice(text, start_b, end_b), .Hug, .Hug, base_st) } else { v.text_box("t0", text[start_b..end_b], .Hug, .Hug, base_st) }
         }
         return
     }
@@ -798,32 +764,37 @@ priv fn emit_token_range(text: str, spans_ref: Vec<pdiff_core.model.StyledSpan>,
         if sp.start >= end_b { break }
         let s0 = if sp.start > pos { sp.start } else { pos }
         let e0 = if sp.end < end_b { sp.end } else { end_b }
+        if sp.style.bg == 0 && s0 > pos && text.is_char_boundary(pos) && text.is_char_boundary(s0) && text[pos..s0].trim().is_empty() {
+            s0 = pos
+        }
         if s0 > pos && text.is_char_boundary(pos) && text.is_char_boundary(s0) {
-            if has_tab { v.text_box("g${tok_i}", expand_tabs_slice(text, pos, s0), .Hug, .Hug, base_st) } else { v.text_box("g${tok_i}", text[pos..s0], .Hug, .Hug, base_st) }
+            if has_tab { v.text_box("g${tok_i}", pdiff_core.view_helpers.expand_tabs_slice(text, pos, s0), .Hug, .Hug, base_st) } else { v.text_box("g${tok_i}", text[pos..s0], .Hug, .Hug, base_st) }
             tok_i += 1
         }
         if e0 > s0 && text.is_char_boundary(s0) && text.is_char_boundary(e0) {
             let fg = if sp.style.fg == 0 { default_fg } else { c(sp.style.fg) }
             let bg_opt: Option<ui.Color> = if sp.style.bg == 0 { .None } else { .Some(c(sp.style.bg)) }
             let st = v.style(ui.Style { color: .Some(fg), bg: bg_opt, radius: if sp.style.bg == 0 { 0.0 } else { 3.0 }, font: mono })
-            if has_tab { v.text_box("t${tok_i}", expand_tabs_slice(text, s0, e0), .Hug, .Hug, st) } else { v.text_box("t${tok_i}", text[s0..e0], .Hug, .Hug, st) }
+            if has_tab { v.text_box("t${tok_i}", pdiff_core.view_helpers.expand_tabs_slice(text, s0, e0), .Hug, .Hug, st) } else { v.text_box("t${tok_i}", text[s0..e0], .Hug, .Hug, st) }
             tok_i += 1
             pos = e0
         }
     }
     if pos < end_b && text.is_char_boundary(pos) && text.is_char_boundary(end_b) {
-        if has_tab { v.text_box("tail", expand_tabs_slice(text, pos, end_b), .Hug, .Hug, base_st) } else { v.text_box("tail", text[pos..end_b], .Hug, .Hug, base_st) }
+        if has_tab { v.text_box("tail", pdiff_core.view_helpers.expand_tabs_slice(text, pos, end_b), .Hug, .Hug, base_st) } else { v.text_box("tail", text[pos..end_b], .Hug, .Hug, base_st) }
     }
 }
 
-priv fn draw_status_bar(s: pdiff_core.state.AppState, prefs: ViewPrefs, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
+priv fn draw_status_bar(s: pdiff_core.state.AppState, prefs: ViewPrefs, chord: u8, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
     let th = s.theme
     let bar_st = v.style(ui.Style { bg: .Some(c(th.header_bg)), pad: ui.Insets.xy(12.0, 0.0) })
     let hint_st = v.style(ui.Style { color: .Some(c(th.fg_muted)), font: ui.Font.sized(11.0, ui.FACE_MONO) })
     let msg_st = v.style(ui.Style { color: .Some(c(th.status_modified)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let accent_st = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     v.row("status", ui.Box { w: .Fill, h: .fixed(STATUS_H), gap: 10.0, align: .Center, style: bar_st }, { mut v =>
-        v.text("hints", "scroll/j/k · n/N hunk · s split · t theme · ⌘+/- zoom · ⌘P files · Space cmds · / search · v viewed · c note · q quit", hint_st)
+        v.text("hints", "scroll/j/k · ]c/[c hunk · ]f/[f file · s split · t theme · ⌘+/- zoom · ⌘P files · Space cmds · / search · v viewed · c note · ? help · q quit", hint_st)
         v.space()
+        if chord == ']' { v.text("ch", "]…", accent_st) } else if chord == '[' { v.text("ch", "[…", accent_st) }
         if prefs.font_size != FONT_DEFAULT {
             v.text("zoom", "${prefs.font_size.to_u64()}pt", hint_st)
         }
@@ -839,90 +810,86 @@ priv fn draw_status_bar(s: pdiff_core.state.AppState, prefs: ViewPrefs, mut v: u
     })
 }
 
+priv fn modal_card_style(th: pdiff_core.highlight.Theme, border_col: u32, pad_pt: f32, mut v: ui.View<pdiff_gui.keys.UiMsg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(c(th.overlay_bg)), border: .Some(c(border_col)), border_w: 1.0, radius: 10.0, pad: ui.Insets.r#all(pad_pt), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.38, fade_enter: true, transition: ui.Transition.Curve(ui.motion.SETTLE.enter) })
+}
+
 priv fn draw_overlay(s: pdiff_core.state.AppState, vp_w: f32, vp_h: f32, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
     match s.overlay {
         .None => (),
-        .FilePicker { query, cursor, hits } => {
-            draw_picker_overlay(s, vp_w, vp_h, true, query, cursor, hits, mut v)
-        }
-        .CommandPalette { query, cursor, hits } => {
-            draw_picker_overlay(s, vp_w, vp_h, false, query, cursor, hits, mut v)
-        }
-        .Search { query } => {
-            draw_search_overlay(s, vp_w, query, mut v)
-        }
-        .NoteEditor { row_idx, end_row_idx, body } => {
-            draw_note_overlay(s, vp_w, row_idx, end_row_idx, body, mut v)
-        }
-        .Help => {
-            draw_help_overlay(s, vp_w, mut v)
-        }
+        .Search { query } => draw_search_overlay(s, vp_w, query, mut v),
+        _ => draw_modal_overlay(s, vp_w, vp_h, mut v),
     }
 }
 
-priv fn draw_help_overlay(s: pdiff_core.state.AppState, vp_w: f32, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
+priv fn draw_modal_overlay(s: pdiff_core.state.AppState, vp_w: f32, vp_h: f32, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
     let th = s.theme
+    let (bg_key, card_key, card_w, top_pad, border_col, pad_pt): (str, str, f32, f32, u32, f32) = match s.overlay {
+        .Help => ("help_bg", "help_card", if vp_w > 740.0 { 680.0 } else { 360.0 }, 72.0, th.overlay_border, 16.0),
+        .Picker { kind, .. } => {
+            let w: f32 = if vp_w > 640.0 { 580.0 } else if vp_w > 120.0 { vp_w - 48.0 } else { 280.0 };
+            ("modal_bg", if kind == .Files { "file_picker" } else { "cmd_palette" }, w, 72.0, th.overlay_border, 14.0)
+        }
+        .NoteEditor { .. } => {
+            ("note_bg", "note_editor", if vp_w > 600.0 { 520.0 } else { 300.0 }, 96.0, th.note_border, 14.0)
+        }
+        _ => return,
+    }
     let overlay_wrap = v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true })
     let scrim_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.45)) })
-    let center_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 72.0, right: 0.0, bottom: 24.0, specified: true } })
-    let card_w: f32 = if vp_w > 740.0 { 680.0 } else { 360.0 }
-    let card_st = v.style(ui.Style { bg: .Some(c(th.overlay_bg)), border: .Some(c(th.overlay_border)), border_w: 1.0, radius: 10.0, pad: ui.Insets.r#all(16.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.38, fade_enter: true, transition: ui.Transition.Curve(ui.motion.SETTLE.enter) })
-    let title_st = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
-    let key_st = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(12.0, ui.FACE_MONO) })
-    let desc_st = v.style(ui.Style { color: .Some(c(th.fg)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let rows: Vec<(str, str, str, str)> = [("j / k, ↑ / ↓", "Move diff cursor", "V / y / Esc", "Visual select / copy / clear"), ("d / u, PgDn/Up", "Half-page scroll", "v / U", "Mark viewed / unviewed only"), ("g / G", "Jump top / bottom", "c / M", "Inline note / export Markdown"), ("n / N", "Next / prev hunk or match", "a / x", "Stage / unstage current hunk"), ("] / [", "Next / prev file", "⌘P / f", "Fuzzy file picker"), ("s / w", "Split view / soft wrap", "Space / ⌘K", "Command palette"), ("b / < / >", "Toggle / resize sidebar", "/ / ⌘F", "Search inside diff"), ("⌘+ / ⌘- / ⌘0", "Zoom font in / out / reset", "t / r / ? / q", "Theme / reload / help / quit")]
-    v.stack("help_bg", ui.Box { w: .Fill, h: .Fill, style: overlay_wrap }, { mut v =>
+    let center_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: top_pad, right: 0.0, bottom: 24.0, specified: true } })
+    let card_st = modal_card_style(th, border_col, pad_pt, mut v)
+    v.stack(bg_key, ui.Box { w: .Fill, h: .Fill, style: overlay_wrap }, { mut v =>
         v.rect("scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st })
-        v.on_click(.CloseModal)
+        v.on_click(.Act { action: .CloseOverlay })
         v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, style: center_st }, { mut v =>
-            v.col("help_card", ui.Box { w: .fixed(card_w), h: .Hug, gap: 10.0, style: card_st }, { mut v =>
-                v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, { mut v =>
-                    v.text("t", "pdiff-gui v0.0.9 · Keybindings", title_st)
-                    v.space()
-                    draw_pill_btn(mut v, "close", "Esc", false, th, .CloseModal)
-                })
-                let i: u64 = 0
-                while i < rows.len() {
-                    let (lk, ld, rk, rd) = rows[i]
-                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center }, { mut v =>
-                        v.row("l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
-                            v.text_box("k", lk, .fixed(110.0), .Hug, key_st)
-                            v.text("d", ld, desc_st)
-                        })
-                        v.row("r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
-                            v.text_box("k", rk, .fixed(104.0), .Hug, key_st)
-                            v.text("d", rd, desc_st)
-                        })
-                    })
-                    i += 1
+            v.col(card_key, ui.Box { w: .fixed(card_w), h: .Hug, gap: 10.0, style: card_st }, { mut v =>
+                match s.overlay {
+                    .Help => draw_help_body(s, mut v),
+                    .Picker { kind, query, cursor, hits } => draw_picker_body(s, vp_h, kind == .Files, query, cursor, hits, mut v),
+                    .NoteEditor { old_line, new_line, end_line, body } => draw_note_body(s, old_line, new_line, end_line, body, mut v),
+                    _ => (),
                 }
             })
         })
     })
 }
 
-priv fn modal_window(count: u64, cursor: u64, max_rows: u64) -> (u64, u64) {
-    if count == 0 || max_rows == 0 { (0, 0) } else if count <= max_rows { (0, count) } else {
-        let half = max_rows / 2
-        let start = if cursor > half { cursor - half } else { 0 }
-        let max_start = count - max_rows
-        let clamped = if start > max_start { max_start } else { start };
-        (clamped, clamped + max_rows)
+priv fn draw_help_body(s: pdiff_core.state.AppState, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
+    let th = s.theme
+    let title_st = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    let key_st = v.style(ui.Style { color: .Some(c(th.accent)), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let desc_st = v.style(ui.Style { color: .Some(c(th.fg)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let rows: Vec<(str, str, str, str)> = [("j / k, ↑ / ↓", "Move diff cursor", "V / y / Esc", "Visual select / copy / clear"), ("d / u, PgDn/Up", "Half-page scroll", "v / ]v / U", "Viewed / next / unviewed only"), ("g / G", "Jump top / bottom", "c / M", "Inline note / export Markdown"), ("]c / [c, n / N", "Next / prev hunk or match", "a / x", "Stage / unstage current hunk"), ("]f / [f, } / {", "Next / prev file", "1 / 2 / 3", "Conflict: ours / theirs / both"), ("s / w", "Split view / soft wrap", "⌘P / f", "Fuzzy file picker"), ("b / < / >", "Toggle / resize sidebar", "Space / ⌘K", "Command palette"), ("⌘+ / ⌘- / ⌘0", "Zoom font in / out / reset", "/ / t / r / ? / q", "Search / theme / reload / help / quit")]
+    v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, { mut v =>
+        v.text("t", "pdiff-gui v${pdiff_core.model.VERSION} · Keybindings", title_st)
+        v.space()
+        draw_pill_btn(mut v, "close", "Esc", false, th, .Act { action: .CloseOverlay })
+    })
+    let i: u64 = 0
+    while i < rows.len() {
+        let (lk, ld, rk, rd) = rows[i]
+        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center }, { mut v =>
+            v.row("l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
+                v.text_box("k", lk, .fixed(114.0), .Hug, key_st)
+                v.text("d", ld, desc_st)
+            })
+            v.row("r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
+                v.text_box("k", rk, .fixed(112.0), .Hug, key_st)
+                v.text("d", rd, desc_st)
+            })
+        })
+        i += 1
     }
 }
 
-priv fn draw_picker_overlay(s: pdiff_core.state.AppState, vp_w: f32, vp_h: f32, is_files: bool, query: str, cursor: u64, hits: Vec<pdiff_core.model.FuzzyHit>, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
+priv fn draw_picker_body(s: pdiff_core.state.AppState, vp_h: f32, is_files: bool, query: str, cursor: u64, hits: Vec<pdiff_core.model.FuzzyHit>, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
     let th = s.theme
     let ov_bg = c(th.overlay_bg)
     let sel_bg = c(th.selection_bg)
     let fg = c(th.fg)
     let muted = c(th.fg_muted)
     let accent = c(th.accent)
-    let overlay_wrap = v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true })
-    let scrim_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.45)) })
-    let center_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 72.0, right: 0.0, bottom: 24.0, specified: true } })
-    let card_w: f32 = if vp_w > 640.0 { 580.0 } else if vp_w > 120.0 { vp_w - 48.0 } else { 280.0 }
-    let card_st = v.style(ui.Style { bg: .Some(ov_bg), border: .Some(c(th.overlay_border)), border_w: 1.0, radius: 10.0, pad: ui.Insets.r#all(14.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.38, fade_enter: true, transition: ui.Transition.Curve(ui.motion.SETTLE.enter) })
     let field_st = v.style(ui.Style { bg: .Some(c(th.surface)), border: .Some(c(th.border)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(fg), font: ui.Font.sized(13.0, ui.FACE_MONO) })
     let title_st = v.style(ui.Style { color: .Some(accent), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
     let muted_st = v.style(ui.Style { color: .Some(muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
@@ -930,59 +897,51 @@ priv fn draw_picker_overlay(s: pdiff_core.state.AppState, vp_w: f32, vp_h: f32, 
     let del_st = v.style(ui.Style { color: .Some(c(th.status_deleted)), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
     let max_rows: u64 = if vp_h > 460.0 { 10 } else { 6 }
     let hit_n = hits.len()
-    v.stack("modal_bg", ui.Box { w: .Fill, h: .Fill, style: overlay_wrap }, { mut v =>
-        v.rect("scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st })
-        v.on_click(.CloseModal)
-        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, style: center_st }, { mut v =>
-            v.col(if is_files { "file_picker" } else { "cmd_palette" }, ui.Box { w: .fixed(card_w), h: .Hug, gap: 10.0, style: card_st }, { mut v =>
-                v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, { mut v =>
-                    v.text("t", if is_files { "Go to File" } else { "Command Palette" }, title_st)
-                    v.space()
-                    v.text("n", if is_files { "${hit_n}/${s.session.files.len()}" } else { "${hit_n} commands" }, muted_st)
-                    draw_pill_btn(mut v, "close", "Esc", false, th, .CloseModal)
-                })
-                v.field("query", if is_files { "Filter files…" } else { "Run command…" }, query, ui.FieldSpec { style: field_st }, { move text =>
-                    pdiff_gui.keys.UiMsg.OverlayText { text }
-                })
-                if hit_n == 0 {
-                    v.text("empty", if is_files { "No matching files" } else { "No matching commands" }, muted_st)
-                } else {
-                    let (ws, we) = modal_window(hit_n, cursor, max_rows)
-                    let i = ws
-                    while i < we {
-                        let idx = hits[i].idx
-                        let is_cur = i == cursor
-                        let rbg = if is_cur { sel_bg } else { ov_bg }
-                        let rst = v.style(ui.Style { bg: .Some(rbg), hover_bg: .Some(hover_tint(rbg, th.is_light)), pressed_bg: .Some(press_tint(rbg, th.is_light)), radius: 6.0, pad: ui.Insets.xy(8.0, 5.0) })
-                        let lst = v.style(ui.Style { color: .Some(if is_cur { fg } else { muted }), font: ui.Font.sized(12.0, if is_cur { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }) })
-                        if is_files && idx < s.session.files.len() {
-                            let f = s.session.files[idx]
-                            let bst = v.style(ui.Style { color: .Some(c(pdiff_core.highlight.status_color(f.status, th))), font: ui.Font.sized(11.0, ui.FACE_MONO) })
-                            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rst }, { mut v =>
-                                v.on_click(.PickFile { idx })
-                                v.text("b", f.status.badge(), bst)
-                                v.text("p", ui.tokens.fit(f.path, 52, .Left), lst)
-                                v.space()
-                                if f.added > 0 { v.text("a", "+${f.added}", add_st) }
-                                if f.deleted > 0 { v.text("d", "-${f.deleted}", del_st) }
-                            })
-                        } else if !is_files && idx < s.commands.len() {
-                            let cmd = s.commands[idx]
-                            let sc_st = v.style(ui.Style { color: .Some(accent), font: ui.Font.sized(11.0, ui.FACE_MONO) })
-                            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rst }, { mut v =>
-                                v.on_click(.RunCmd { action: cmd.action })
-                                v.text("t", cmd.title, lst)
-                                v.text("c", cmd.category, muted_st)
-                                v.space()
-                                if !cmd.shortcut.is_empty() { v.text("k", cmd.shortcut, sc_st) }
-                            })
-                        }
-                        i += 1
-                    }
-                }
-            })
-        })
+    v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, { mut v =>
+        v.text("t", if is_files { "Go to File" } else { "Command Palette" }, title_st)
+        v.space()
+        v.text("n", if is_files { "${hit_n}/${s.session.files.len()}" } else { "${hit_n} commands" }, muted_st)
+        draw_pill_btn(mut v, "close", "Esc", false, th, .Act { action: .CloseOverlay })
     })
+    v.field("query", if is_files { "Filter files…" } else { "Run command…" }, query, ui.FieldSpec { style: field_st }, { move text =>
+        pdiff_gui.keys.UiMsg.Act { action: .SetOverlayText { text } }
+    })
+    if hit_n == 0 {
+        v.text("empty", if is_files { "No matching files" } else { "No matching commands" }, muted_st)
+    } else {
+        let (ws, we) = pdiff_core.view_helpers.window_range(hit_n, cursor, max_rows)
+        let i = ws
+        while i < we {
+            let idx = hits[i].idx
+            let is_cur = i == cursor
+            let rbg = if is_cur { sel_bg } else { ov_bg }
+            let rst = v.style(ui.Style { bg: .Some(rbg), hover_bg: .Some(hover_tint(rbg, th.is_light)), pressed_bg: .Some(press_tint(rbg, th.is_light)), radius: 6.0, pad: ui.Insets.xy(8.0, 5.0) })
+            let lst = v.style(ui.Style { color: .Some(if is_cur { fg } else { muted }), font: ui.Font.sized(12.0, if is_cur { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }) })
+            if is_files && idx < s.session.files.len() {
+                let f = s.session.files[idx]
+                let bst = v.style(ui.Style { color: .Some(c(pdiff_core.highlight.status_color(f.status, th))), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rst }, { mut v =>
+                    v.on_click(.PickOverlay { action: .SelectFile { idx } })
+                    v.text("b", f.status.badge(), bst)
+                    v.text("p", ui.tokens.fit(f.path, 52, .Left), lst)
+                    v.space()
+                    if f.added > 0 { v.text("a", "+${f.added}", add_st) }
+                    if f.deleted > 0 { v.text("d", "-${f.deleted}", del_st) }
+                })
+            } else if !is_files && idx < s.commands.len() {
+                let cmd = s.commands[idx]
+                let sc_st = v.style(ui.Style { color: .Some(accent), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rst }, { mut v =>
+                    v.on_click(.PickOverlay { action: cmd.action })
+                    v.text("t", cmd.title, lst)
+                    v.text("c", cmd.category, muted_st)
+                    v.space()
+                    if !cmd.shortcut.is_empty() { v.text("k", cmd.shortcut, sc_st) }
+                })
+            }
+            i += 1
+        }
+    }
 }
 
 priv fn draw_search_overlay(s: pdiff_core.state.AppState, vp_w: f32, query: str, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
@@ -995,7 +954,7 @@ priv fn draw_search_overlay(s: pdiff_core.state.AppState, vp_w: f32, query: str,
     v.col("search_wrap", ui.Box { w: .Fill, h: .Fill, align: .End, style: wrap_st }, { mut v =>
         v.row("search_bar", ui.Box { w: .fixed(bar_w), h: .Hug, gap: 6.0, align: .Center, style: card_st }, { mut v =>
             v.field("search_q", "Search diff…", query, ui.FieldSpec { h: .fixed(28.0), style: field_st }, { move text =>
-                pdiff_gui.keys.UiMsg.OverlayText { text }
+                pdiff_gui.keys.UiMsg.Act { action: .SetOverlayText { text } }
             })
             if !query.is_empty() {
                 let tot = s.search_matches.len()
@@ -1004,42 +963,34 @@ priv fn draw_search_overlay(s: pdiff_core.state.AppState, vp_w: f32, query: str,
             draw_pill_btn(mut v, "prev", "↑", false, th, .Act { action: .PrevMatch })
             draw_pill_btn(mut v, "next", "↓", false, th, .Act { action: .NextMatch })
             draw_pill_btn(mut v, "clr", "Clear", false, th, .Act { action: .ClearSearch })
-            draw_pill_btn(mut v, "cls", "×", false, th, .CloseModal)
+            draw_pill_btn(mut v, "cls", "×", false, th, .Act { action: .CloseOverlay })
         })
     })
 }
 
-priv fn draw_note_overlay(s: pdiff_core.state.AppState, vp_w: f32, row_idx: u64, end_row_idx: Option<u64>, body: str, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
+priv fn draw_note_body(s: pdiff_core.state.AppState, old_line: Option<u64>, new_line: Option<u64>, end_line: Option<u64>, body: str, mut v: ui.View<pdiff_gui.keys.UiMsg>) {
     let th = s.theme
-    let overlay_wrap = v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true })
-    let scrim_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.45)) })
-    let center_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 96.0, right: 0.0, bottom: 24.0, specified: true } })
-    let card_w: f32 = if vp_w > 600.0 { 520.0 } else { 300.0 }
-    let card_st = v.style(ui.Style { bg: .Some(c(th.overlay_bg)), border: .Some(c(th.note_border)), border_w: 1.0, radius: 10.0, pad: ui.Insets.r#all(14.0), shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.38, fade_enter: true, transition: ui.Transition.Curve(ui.motion.SETTLE.enter) })
     let field_st = v.style(ui.Style { bg: .Some(c(th.surface)), border: .Some(c(th.border)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(c(th.fg)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
     let title_st = v.style(ui.Style { color: .Some(c(th.note_border)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
     let path = match pdiff_core.state.selected_summary(s) {
         .Some(sm) => sm.path,
         .None => "file",
     }
-    let range_lbl = match end_row_idx {
-        .Some(er) if er != row_idx => "rows ${row_idx + 1}–${er + 1}",
-        _ => "row ${row_idx + 1}",
+    let start_line: Option<u64> = match new_line {
+        .Some(n) => .Some(n),
+        .None => old_line,
     }
-    v.stack("note_bg", ui.Box { w: .Fill, h: .Fill, style: overlay_wrap }, { mut v =>
-        v.rect("scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st })
-        v.on_click(.CloseModal)
-        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, style: center_st }, { mut v =>
-            v.col("note_editor", ui.Box { w: .fixed(card_w), h: .Hug, gap: 10.0, style: card_st }, { mut v =>
-                v.text("hdr", "Review Note · ${path} (${range_lbl})", title_st)
-                v.field("note_body", "Write review note (empty deletes)…", body, ui.FieldSpec { style: field_st }, { move text =>
-                    pdiff_gui.keys.UiMsg.OverlayText { text }
-                })
-                v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: ui.Justify.End }, { mut v =>
-                    draw_pill_btn(mut v, "cancel", "Cancel", false, th, .CloseModal)
-                    draw_pill_btn(mut v, "save", "Save", true, th, .Act { action: .OverlayConfirm })
-                })
-            })
-        })
+    let range_lbl = match (start_line, end_line) {
+        (.Some(sl), .Some(el)) if el != sl => "L${sl}–L${el}",
+        (.Some(sl), _) => "L${sl}",
+        _ => "file",
+    }
+    v.text("hdr", "Review Note · ${path} (${range_lbl})", title_st)
+    v.field("note_body", "Write review note (empty deletes)…", body, ui.FieldSpec { style: field_st }, { move text =>
+        pdiff_gui.keys.UiMsg.Act { action: .SetOverlayText { text } }
+    })
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: ui.Justify.End }, { mut v =>
+        draw_pill_btn(mut v, "cancel", "Cancel", false, th, .Act { action: .CloseOverlay })
+        draw_pill_btn(mut v, "save", "Save", true, th, .Act { action: .OverlayConfirm })
     })
 }

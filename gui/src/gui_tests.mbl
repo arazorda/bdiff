@@ -4,29 +4,29 @@ module pdiff_gui.gui_tests
 import pdiff_core.diff_view (build_file_diff)
 import pdiff_core.highlight (Theme)
 import pdiff_core.model (DiffRow, DiffSession, FileSummary, LoadedFileDiff, ViewMode)
-import pdiff_core.state (AppState, Overlay, apply_loaded_diff, set_theme, sticky_hunk_needed, update)
+import pdiff_core.state (AppState, Effect, Overlay, apply_loaded_diff, effective_view_mode, set_theme, sticky_hunk_needed, update)
 
 import pdiff_gui (
-  CliOptions,
   GuiState,
-  VERSION,
-  apply_overlay_text,
   apply_wheel_diff,
   apply_wheel_sidebar,
   apply_zoom,
-  parse_args,
-  should_watch_reload,
+  check_watch_tick,
+  compute_viewport,
+  handle_msg,
+  sync_viewport,
 )
 
 import pdiff_gui.draw (FONT_DEFAULT, FONT_MAX, FONT_MIN, ViewPrefs, draw)
 import pdiff_gui.keys (UiMsg)
-import std.sys (Fs, MemFs, write_text)
-import ui (Cmds, FakeShell, OutlineText, Scene, View)
+import pdiff_shell.cli (CliOptions, parse_args)
+import std.sys (Fs, MemFs, SystemProcess, write_text)
+import ui (FakeShell, OutlineText, Scene, View)
 
-def draw_default(s : AppState, mut v : View UiMsg) =
-  draw(s, ViewPrefs {}, mut v)
+def draw_state(st : GuiState, mut v : View UiMsg) =
+  draw(st.app, st.prefs, st.chord, mut v)
 
-def multi_file_state() -> AppState =
+def multi_file_state() -> GuiState =
   let old_lines : Vec str = []
   let new_lines : Vec str = []
   let i : u64 = 1
@@ -43,7 +43,7 @@ def multi_file_state() -> AppState =
     i += 1
   let d0 = build_file_diff("src/app.mbl", "${std.text.join(old_lines, "\n")}\n", "${std.text.join(new_lines, "\n")}\n", 2)
   let d1 = build_file_diff("src/modal.rs", "fn old() {}\n", "fn next() -> u64 { 42 }\n", 2)
-  AppState.from_patch(
+  let app = AppState.from_patch(
     DiffSession {
       title = "Working tree",
       repo_root = "/repo",
@@ -55,101 +55,120 @@ def multi_file_state() -> AppState =
     },
     [move d0, move d1],
   )
-
-def apply_test_msg(mut app : AppState, move msg : UiMsg, move cmds : Cmds UiMsg) -> Cmds UiMsg =
-  case move msg of
-    .Quit -> cmds.quit()
-    .CloseModal -> let _ = update(mut app, .CloseOverlay)
-    .OverlayText { text } -> apply_overlay_text(mut app, move text)
-    .PickFile { idx } ->
-      let _ = update(mut app, .CloseOverlay)
-      let _ = update(mut app, .SelectFile { idx })
-    .RunCmd { action } ->
-      let _ = update(mut app, .CloseOverlay)
-      let _ = update(mut app, action)
-    .ExpandGap { gap_idx } ->
-      let _ = update(mut app, .ExpandGap { gap_idx })
-    .Act { action } ->
-      let _ = update(mut app, action)
-    _ -> ()
-  move cmds
+  let st = GuiState { cwd = "/repo", app }
+  sync_viewport(mut st)
+  st
 
 test "gui renders dark and light themes and clicking sidebar file switches selection" =
-  assert VERSION == "0.0.9"
-  assert parse_args(["--split", "--staged"]) == .Run { target = .Staged, options = CliOptions { view_mode = .Split } }
-  assert parse_args(["--tracked", "-W"]) == .Run { target = .WorkingTreeTracked, options = CliOptions { watch = true } }
-  assert parse_args(["pr", "42"]) == .Run { target = .PullRequest { reference = "42" }, options = CliOptions {} }
-  let app = multi_file_state()
-  assert not sticky_hunk_needed(app)
-  let scene = Scene.open @UiMsg(256, 1280.0, 820.0)
-  let sh = FakeShell {}
-  let _ = scene.step_with(app, mut sh, OutlineText {}, draw_default)
-  assert scene.node_count() > 15
-  assert app.selected_file == 0
-  set_theme(mut app, Theme.pierre_light())
-  scene.invalidate()
-  let _ = scene.step_with(app, mut sh, OutlineText {}, draw_default)
-  assert app.theme.is_light
-  let file1 = ui.key("root").child("chrome").child("body").child("sidebar").index(2u64)
-  scene.input_with(mut app, .Activate { id = file1 }, draw_default, apply_test_msg)
-  assert app.selected_file == 1
+  assert parse_args(["--split", "--staged"], "pdiff-gui") == .Run { target = .Staged, options = CliOptions { view_mode = .Split } }
+  assert parse_args(["--tracked", "-W"], "pdiff-gui") == .Run { target = .WorkingTreeTracked, options = CliOptions { watch = true } }
+  assert parse_args(["pr", "42"], "pdiff-gui") == .Run { target = .PullRequest { reference = "42" }, options = CliOptions {} }
+  provide MemFs, SystemProcess
+    let st = multi_file_state()
+    assert not sticky_hunk_needed(st.app)
+    let scene = Scene.open @UiMsg(256, 1280.0, 820.0)
+    let sh = FakeShell {}
+    let _ = scene.step_with(st, mut sh, OutlineText {}, draw_state)
+    assert scene.node_count() > 15
+    assert st.app.selected_file == 0
+    set_theme(mut st.app, Theme.pierre_light())
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, OutlineText {}, draw_state)
+    assert st.app.theme.is_light
+    let file1 = ui.key("root").child("chrome").child("body").child("sidebar").index(2u64)
+    scene.input_with(mut st, .Activate { id = file1 }, draw_state) \(mut s, move msg, move cmds) ->
+      handle_msg(mut s, move msg, mut cmds)
+      move cmds
+    assert st.app.selected_file == 1
 
 test "gui clicking Split toggle and hunk gap expander updates state cleanly" =
-  let app = multi_file_state()
-  let scene = Scene.open @UiMsg(256, 1280.0, 820.0)
-  let sh = FakeShell {}
-  let _ = scene.step_with(app, mut sh, OutlineText {}, draw_default)
-  let before_rows = case app.diffs[0] of
-    .Some(d) -> d.rows.len()
-    .None    -> 0
-  let exp_btn = ui.key("root").child("chrome").child("body").child("diff_pane").child("diff_rows").index(0u64).child("exp")
-  scene.input_with(mut app, .Activate { id = exp_btn }, draw_default, apply_test_msg)
-  let after_rows = case app.diffs[0] of
-    .Some(d) -> d.rows.len()
-    .None    -> 0
-  assert after_rows > before_rows
-  let split_btn = ui.key("root").child("chrome").child("toolbar").child("seg_mode").child("btn_split")
-  scene.input_with(mut app, .Activate { id = split_btn }, draw_default, apply_test_msg)
-  assert app.view_mode == ViewMode.Split
-  let _ = scene.step_with(app, mut sh, OutlineText {}, draw_default)
-  assert scene.node_count() > 15
+  provide MemFs, SystemProcess
+    let st = multi_file_state()
+    let scene = Scene.open @UiMsg(256, 1280.0, 820.0)
+    let sh = FakeShell {}
+    let _ = scene.step_with(st, mut sh, OutlineText {}, draw_state)
+    let before_rows = case st.app.diffs[0] of
+      .Some(d) -> d.rows.len()
+      .None    -> 0
+    let exp_btn = ui.key("root").child("chrome").child("body").child("diff_pane").child("diff_rows").index(0u64).child("exp")
+    scene.input_with(mut st, .Activate { id = exp_btn }, draw_state) \(mut s, move msg, move cmds) ->
+      handle_msg(mut s, move msg, mut cmds)
+      move cmds
+    let after_rows = case st.app.diffs[0] of
+      .Some(d) -> d.rows.len()
+      .None    -> 0
+    assert after_rows > before_rows
+    let split_btn = ui.key("root").child("chrome").child("toolbar").child("seg_mode").child("btn_split")
+    scene.input_with(mut st, .Activate { id = split_btn }, draw_state) \(mut s, move msg, move cmds) ->
+      handle_msg(mut s, move msg, mut cmds)
+      move cmds
+    assert st.app.view_mode == ViewMode.Split
+    let _ = scene.step_with(st, mut sh, OutlineText {}, draw_state)
+    assert scene.node_count() > 15
 
-test "gui file picker overlay filters via OverlayText and clicking result switches file" =
-  let app = multi_file_state()
-  let scene = Scene.open @UiMsg(256, 1280.0, 820.0)
-  scene.prefer(.Instant)
-  let sh = FakeShell {}
-  let _ = scene.step_with(app, mut sh, OutlineText {}, draw_default)
-  let jump_btn = ui.key("root").child("chrome").child("toolbar").child("btn_jump")
-  scene.input_with(mut app, .Activate { id = jump_btn }, draw_default, apply_test_msg)
-  assert app.overlay is Overlay.FilePicker { .. }
-  apply_overlay_text(mut app, "modal")
-  case app.overlay of
-    .FilePicker { hits, .. } ->
-      assert hits.len() == 1
-      assert hits[0].idx == 1
-    _ -> assert false
-  scene.invalidate()
-  let _ = scene.step_with(app, mut sh, OutlineText {}, draw_default)
-  let first_hit = ui.key("root").child("modal_bg").child("center").child("file_picker").index(0u64)
-  scene.input_with(mut app, .Activate { id = first_hit }, draw_default, apply_test_msg)
-  assert app.overlay == Overlay.None
-  assert app.selected_file == 1
+test "gui file picker overlay filters via SetOverlayText and clicking result switches file" =
+  provide MemFs, SystemProcess
+    let st = multi_file_state()
+    let scene = Scene.open @UiMsg(256, 1280.0, 820.0)
+    scene.prefer(.Instant)
+    let sh = FakeShell {}
+    let _ = scene.step_with(st, mut sh, OutlineText {}, draw_state)
+    let jump_btn = ui.key("root").child("chrome").child("toolbar").child("btn_jump")
+    scene.input_with(mut st, .Activate { id = jump_btn }, draw_state) \(mut s, move msg, move cmds) ->
+      handle_msg(mut s, move msg, mut cmds)
+      move cmds
+    assert st.app.overlay is Overlay.Picker { kind = .Files, .. }
+    let _ = update(mut st.app, .SetOverlayText { text = "modal" })
+    case st.app.overlay of
+      .Picker { hits, .. } ->
+        assert hits.len() == 1
+        assert hits[0].idx == 1
+      _ -> assert false
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, OutlineText {}, draw_state)
+    let first_hit = ui.key("root").child("modal_bg").child("center").child("file_picker").index(0u64)
+    scene.input_with(mut st, .Activate { id = first_hit }, draw_state) \(mut s, move msg, move cmds) ->
+      handle_msg(mut s, move msg, mut cmds)
+      move cmds
+    assert st.app.overlay == Overlay.None
+    assert st.app.selected_file == 1
 
-test "gui wheel scrolling, sidebar wheel, font zoom bounds, and 10k-row v.list virtualization" =
+test "gui SetViewport tracks launch, resize, zoom, and narrow split fallback cleanly" =
+  let st = multi_file_state()
+  let (r0, c0) = compute_viewport(1280.0, 820.0, ViewPrefs {}, true, 30)
+  assert r0 > 30 and c0 > 100
+  assert st.app.viewport_rows == r0 and st.app.viewport_cols == c0
+  -- Zooming in reduces visible rows and columns cleanly.
+  apply_zoom(mut st, 6.0, false)
+  assert st.app.viewport_rows < r0 and st.app.viewport_cols < c0
+  apply_zoom(mut st, 0.0, true)
+  assert st.app.viewport_rows == r0 and st.app.viewport_cols == c0
+  -- Resizing to a narrow window switches effective_view_mode from Split -> Unified cleanly.
+  let _ = update(mut st.app, .SetViewMode { mode = .Split })
+  assert effective_view_mode(st.app) == ViewMode.Split
+  st.win_w = 560.0
+  st.win_h = 500.0
+  sync_viewport(mut st)
+  assert st.app.viewport_cols < 80
+  assert effective_view_mode(st.app) == ViewMode.Unified
+
+test "gui wheel scrolling, sidebar wheel, font zoom bounds, and 10k split+wrap stays under 1100 nodes" =
   let files : Vec FileSummary = []
   let fi : u64 = 0
   while fi < 40
     files.push(FileSummary { path = "dir/file_${fi}.mbl", status = .Modified, added = 1, deleted = 0 })
     fi += 1
   let rows : Vec DiffRow = Vec.with_capacity @DiffRow(10000)
+  let split_rows : Vec pdiff_core.model.SplitRow = Vec.with_capacity @pdiff_core.model.SplitRow(10000)
   let i : u64 = 0
   while i < 10000
-    rows.push(DiffRow.context(i + 1, i + 1, "    let item_${i} = ${i}"))
+    rows.push(DiffRow.context(i + 1, i + 1, "    let item_${i} = compute_long_wrapped_expression(alpha, beta, gamma, delta, epsilon, zeta, eta)"))
+    split_rows.push(.Pair { left = .Some(i), right = .Some(i) })
     i += 1
   let app = AppState.new(DiffSession { title = "Huge", repo_root = "/repo", target = .WorkingTree, files })
-  apply_loaded_diff(mut app, 0, LoadedFileDiff { path = "dir/file_0.mbl", added = 1, deleted = 0, rows })
+  apply_loaded_diff(mut app, 0, LoadedFileDiff { path = "dir/file_0.mbl", added = 1, deleted = 0, rows, split_rows })
   let st = GuiState { cwd = "/repo", app }
+  sync_viewport(mut st)
   -- Sub-pixel precise wheel accumulates smoothly across row boundaries and scrolls horizontally.
   apply_wheel_diff(mut st, 24.0, 50.0, true)
   assert st.app.scroll_y >= 2
@@ -165,55 +184,58 @@ test "gui wheel scrolling, sidebar wheel, font zoom bounds, and 10k-row v.list v
   assert st.prefs.font_size == FONT_MIN
   apply_zoom(mut st, 0.0, true)
   assert st.prefs.font_size == FONT_DEFAULT
-  -- 10,000-row diff via `v.list` + GPU-clipped `code_clip` stays tightly bounded in node count.
+  -- 10,000-row split + soft-wrap diff stays tightly bounded (< 1,100 nodes via wrapped_end + whitespace folding).
   st.app.scroll_y = 5000
-  let scene = Scene.open @UiMsg(1024, 1280.0, 820.0)
-  let sh = FakeShell {}
-  let _ = scene.step_with(st, mut sh, OutlineText {}) \(gs, mut v) -> draw(gs.app, gs.prefs, mut v)
-  assert scene.node_count() < 900
-  -- Verify soft-wrap, visual selection, Help modal, and unviewed filter render cleanly in GUI.
+  let _ = update(mut st.app, .SetViewMode { mode = .Split })
   let _ = update(mut st.app, .ToggleWrap)
+  let scene = Scene.open @UiMsg(1536, 1280.0, 820.0)
+  let sh = FakeShell {}
+  let _ = scene.step_with(st, mut sh, OutlineText {}, draw_state)
+  assert scene.node_count() < 1100
+  -- Verify visual selection and Help modal render cleanly.
   let _ = update(mut st.app, .ToggleVisual)
   let _ = update(mut st.app, .OpenHelp)
   scene.invalidate()
-  let _ = scene.step_with(st, mut sh, OutlineText {}) \(gs, mut v) -> draw(gs.app, gs.prefs, mut v)
+  let _ = scene.step_with(st, mut sh, OutlineText {}, draw_state)
   assert st.app.overlay == Overlay.Help
   assert scene.node_count() > 20
 
-test "gui watch tick skips idle ticks, modals, and visual mode, and reloads only on disk change" =
+test "gui watch tick skips idle ticks, defers under modal/visual via request_reload, and supports linked worktrees" =
   provide MemFs
-    let _ = try Fs.make_dir_all("/repo/.git")
     let _ = try Fs.make_dir_all("/repo/src")
-    let _ = try write_text("/repo/.git/index", "idx-v1")
-    let _ = try write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")
+    let _ = try Fs.make_dir_all("/worktree_git")
+    let _ = try write_text("/repo/.git", "gitdir: /worktree_git\n")
+    let _ = try write_text("/worktree_git/index", "idx-v1")
+    let _ = try write_text("/worktree_git/HEAD", "ref: refs/heads/main\n")
     let _ = try write_text("/repo/src/app.mbl", "let x = 1\n")
-    let app = multi_file_state()
-    app.status_msg = "keep me"
-    let st = GuiState { cwd = "/repo", app, watching = true }
-    -- First tick seeds baseline fingerprint without reloading or wiping status/cache.
-    assert not should_watch_reload(mut st)
+    let st = multi_file_state()
+    st.watching = true
+    st.app.status_msg = "keep me"
+    -- First tick seeds baseline fingerprint without reloading.
+    assert check_watch_tick(mut st) == Effect.None
     assert st.watch_fp != 0
     assert st.app.status_msg == "keep me"
     -- Idle tick with no on-disk edits is a no-op.
-    assert not should_watch_reload(mut st)
-    -- Modify active file on disk while Help modal is open: reload must be deferred.
-    let _ = try write_text("/repo/src/app.mbl", "let x = 2 -- modified content\n")
+    assert check_watch_tick(mut st) == Effect.None
+    -- Modify linked gitdir index while Help modal is open: reload defers into pending_reload!
+    let _ = try write_text("/worktree_git/index", "idx-v2-changed")
     let _ = update(mut st.app, .OpenHelp)
-    assert not should_watch_reload(mut st)
+    assert check_watch_tick(mut st) == Effect.None
+    assert st.app.pending_reload
     assert st.app.overlay == Overlay.Help
-    -- Close Help modal, enter Visual selection: reload must still be deferred.
-    let _ = update(mut st.app, .CloseOverlay)
+    -- Closing modal immediately flushes the deferred `.Reload`!
+    assert update(mut st.app, .CloseOverlay) == Effect.Reload
+    assert not st.app.pending_reload
+    -- Modify file on disk while Visual mode is active: defers again and flushes on ClearVisual.
+    let _ = try write_text("/repo/src/app.mbl", "let x = 2 -- edited\n")
     let _ = update(mut st.app, .ToggleVisual)
-    assert not should_watch_reload(mut st)
-    assert st.app.visual_anchor is .Some(_)
-    -- Clear Visual selection: pending disk change now triggers exactly one reload.
-    let _ = update(mut st.app, .ClearVisual)
-    assert should_watch_reload(mut st)
-    assert not should_watch_reload(mut st)
+    assert check_watch_tick(mut st) == Effect.None
+    assert st.app.pending_reload
+    assert update(mut st.app, .ClearVisual) == Effect.Reload
 
 test "gui split view keeps cursor bar on added-only filler row and top-aligns wrapped rows" =
   let old_txt = "short line\n"
-  let new_txt = "short line\nlet very_long_added_line = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
+  let new_txt = "short line\n\tlet very_long_added_line = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
   let d = build_file_diff("src/wrap.mbl", old_txt, new_txt, 2)
   let app = AppState.from_patch(
     DiffSession {
@@ -224,13 +246,15 @@ test "gui split view keeps cursor bar on added-only filler row and top-aligns wr
     },
     [move d],
   )
-  let _ = update(mut app, .SetViewMode { mode = .Split })
-  let _ = update(mut app, .ToggleWrap)
+  let st = GuiState { cwd = "/repo", app }
+  sync_viewport(mut st)
+  let _ = update(mut st.app, .SetViewMode { mode = .Split })
+  let _ = update(mut st.app, .ToggleWrap)
   -- Move cursor onto the Added-only split row (`left = .None, right = .Some(_)`).
-  app.cursor_row = 2
+  st.app.cursor_row = 2
   let scene = Scene.open @UiMsg(256, 1280.0, 600.0)
   let sh = FakeShell {}
-  let _ = scene.step_with(app, mut sh, OutlineText {}, draw_default)
+  let _ = scene.step_with(st, mut sh, OutlineText {}, draw_state)
   assert scene.node_count() > 15
   let row2 = ui.key("root").child("chrome").child("body").child("diff_pane").child("diff_rows").index(2u64)
   -- Cursor bar (`cur`) must be present inside the left filler cell spanning full wrapped row height.

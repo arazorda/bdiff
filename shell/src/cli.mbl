@@ -1,6 +1,283 @@
---- Shared CLI argument parsing and theme resolution for `pdiff` and `pdiff-gui`.
+--- Shared CLI argument parsing, help formatting, and theme resolution for `pdiff` and `pdiff-gui`.
 module pdiff_shell.cli
 
-import pdiff_core.model (VERSION)
+import pdiff_core.highlight (Theme, ThemeError, builtin_theme, builtin_theme_names, parse_vscode_theme)
+import pdiff_core.model (DiffOpts, DiffTarget, VERSION, ViewMode)
+import std.num (parse_u64)
+import std.sys (Env, Fs, IoError)
+import std.text (ascii_lower_str, eq_ignore_ascii_case)
 
+--- Display, theme, and diff options parsed from CLI flags.
+pub record CliOptions
+  pub view_mode  : ViewMode = .Unified
+  pub wrap_lines : bool = false
+  pub watch      : bool = false
+  pub git_cli    : bool = false
+  pub diff_opts  : DiffOpts = DiffOpts {}
+  pub theme_arg  : str = ""
+  deriving Eq, Show
+
+--- Parsed CLI command shared by both frontends.
+pub data CliCmd
+  = Help
+  | Version
+  | ListThemes
+  | Completions { shell : str }
+  | Run { target : DiffTarget, options : CliOptions }
+  | BadArgs { message : str }
+  deriving Eq, Show
+
+--- Reload strategy for an active diff session.
+pub data ReloadBackend
+  = Native
+  | GitCli { target : DiffTarget }
+  | StaticPatch
+  deriving Eq, Show
+
+--- Returns `<bin_name> <VERSION>`.
 pub def version_string(bin_name : str) -> str = "${bin_name} ${VERSION}"
+
+--- Parses command-line arguments (excluding `argv[0]`) into a `CliCmd`.
+pub def parse_args(args : Vec str, bin_name : str) -> CliCmd =
+  let opts = CliOptions {}
+  let staged = false
+  let tracked_only = false
+  let stop_flags = false
+  let positionals : Vec str = []
+  let i : u64 = 0
+  while i < args.len()
+    let a = args[i]
+    i += 1
+    if not stop_flags then
+      case a of
+        "--" ->
+          stop_flags = true
+          continue
+        "-h" | "--help"    -> return .Help
+        "-V" | "--version" -> return .Version
+        "--list-themes"    -> return .ListThemes
+        "--staged" | "--cached" ->
+          staged = true
+          continue
+        "--tracked" | "-uno" ->
+          tracked_only = true
+          continue
+        "-s" | "--split" ->
+          opts.view_mode = .Split
+          continue
+        "-u" | "--unified" ->
+          opts.view_mode = .Unified
+          continue
+        "-w" | "--wrap" ->
+          opts.wrap_lines = true
+          continue
+        "-W" | "--watch" ->
+          opts.watch = true
+          continue
+        "-b" | "--ignore-space" ->
+          opts.diff_opts.space = .IgnoreAll
+          continue
+        "--minimal" ->
+          opts.diff_opts.algo = .Minimal
+          continue
+        "--git-cli" ->
+          opts.git_cli = true
+          continue
+        "--completions" ->
+          if i >= args.len() then
+            return .BadArgs { message = "--completions requires a shell name (zsh, bash, or fish)" }
+          return .Completions { shell = args[i].clone() }
+        "-T" | "--theme" ->
+          if i >= args.len() then
+            return .BadArgs { message = "${a} requires a theme name or path (run `${bin_name} --list-themes`)" }
+          opts.theme_arg = args[i].clone()
+          i += 1
+          continue
+        "-" ->
+          positionals.push("-")
+          continue
+        _ ->
+          if a.starts_with("--completions=") then
+            let val = a[14..a.len()]
+            if val.is_empty() then
+              return .BadArgs { message = "--completions= requires a shell name (zsh, bash, or fish)" }
+            return .Completions { shell = val.clone() }
+          if a.starts_with("--theme=") then
+            let val = a[8..a.len()]
+            if val.is_empty() then
+              return .BadArgs { message = "--theme= requires a non-empty theme name or path" }
+            opts.theme_arg = val.clone()
+            continue
+          if a.starts_with("-") then
+            return .BadArgs { message = "unknown option: ${a} (run `${bin_name} --help` for usage)" }
+    positionals.push(a.clone())
+  if staged then
+    if not positionals.is_empty() then
+      return .BadArgs { message = "unexpected argument after --staged: ${positionals[0]} (run `${bin_name} --help` for usage)" }
+    return .Run { target = .Staged, options = opts }
+  if positionals.len() == 2 and positionals[0] == "pr" then
+    return .Run { target = .PullRequest { reference = positionals[1].clone() }, options = opts }
+  if positionals.len() == 1 and positionals[0] == "pr" then
+    return .BadArgs { message = "`pr` requires a pull request number or URL (e.g. `${bin_name} pr 42`)" }
+  case positionals.len() of
+    0 -> .Run { target = if tracked_only then .WorkingTreeTracked else .WorkingTree, options = opts }
+    1 -> parse_single_target(positionals[0], move opts)
+    2 -> .Run { target = .FilePair { old_path = positionals[0].clone(), new_path = positionals[1].clone() }, options = opts }
+    _ -> .BadArgs { message = "too many arguments (run `${bin_name} --help` for usage)" }
+
+def split_rev_pair(arg, sep : str) -> Option (str, str) =
+  let pos : Option u64 =
+    try .Some(arg.find(sep)?)
+    catch
+      NotFound { .. } -> .None
+  case pos of
+    .None -> .None
+    .Some(idx) ->
+      let rf = arg[0..idx]
+      let rt = arg[idx + sep.len()..arg.len()]
+      .Some((if rf.is_empty() then "HEAD" else rf.clone(), if rt.is_empty() then "HEAD" else rt.clone()))
+
+def parse_single_target(arg : str, move options : CliOptions) -> CliCmd =
+  if arg == "-" then return .Run { target = .PatchStdin, options }
+  case split_rev_pair(arg, "...") of
+    .Some((from, to)) -> return .Run { target = .MergeBase { from, to }, options }
+    .None -> ()
+  case split_rev_pair(arg, "..") of
+    .Some((from, to)) -> return .Run { target = .Range { from, to }, options }
+    .None -> ()
+  let low = ascii_lower_str(arg)
+  if low.ends_with(".patch") or low.ends_with(".diff") then
+    return .Run { target = .PatchFile { path = arg.clone() }, options }
+  .Run { target = .Commit { rev = arg.clone() }, options }
+
+--- Formats `--help` usage text for either `pdiff` (TUI) or `pdiff-gui` (native GPU window).
+pub def format_help(bin_name : str, is_gui : bool) -> str =
+  let subtitle = if is_gui then "native GPU diff viewer" else "terminal diff viewer"
+  let out = std.text.with_capacity(2048)
+  out.push("  ${bin_name} — ${subtitle} (v${VERSION})\n\n")
+  out.push("  usage:\n")
+  out.push("    ${bin_name} [OPTIONS]                   diff working tree (tracked instant, untracked async)\n")
+  out.push("    ${bin_name} [OPTIONS] --tracked         diff tracked changes only (alias: -uno)\n")
+  out.push("    ${bin_name} [OPTIONS] --staged          diff staged changes against HEAD (alias: --cached)\n")
+  out.push("    ${bin_name} [OPTIONS] pr <num|url>      review a GitHub pull request via `gh` CLI\n")
+  out.push("    ${bin_name} [OPTIONS] <rev>             show diff introduced by commit <rev>\n")
+  out.push("    ${bin_name} [OPTIONS] <from>..<to>      diff tree <from> to tree <to>\n")
+  out.push("    ${bin_name} [OPTIONS] <from>...<to>     diff merge-base(from, to) to <to>\n")
+  out.push("    ${bin_name} [OPTIONS] <file.patch>      open a unified or git patch file\n")
+  out.push("    ${bin_name} [OPTIONS] -                 read a unified or git patch from stdin\n")
+  out.push("    ${bin_name} [OPTIONS] <fileA> <fileB>   diff two local files directly\n")
+  out.push("    ${bin_name} --list-themes               list built-in color themes\n")
+  if not is_gui then
+    out.push("    ${bin_name} --completions <shell>       print shell completions (zsh, bash, fish)\n")
+  out.push("    ${bin_name} -h | --help                 print this help\n")
+  out.push("    ${bin_name} -V | --version              print version\n\n")
+  out.push("  options:\n")
+  out.push("    -T, --theme <name|path> color theme (built-in, `auto`, or VS Code JSON/JSONC path)\n")
+  out.push("    --list-themes           list available built-in themes and exit\n")
+  if not is_gui then
+    out.push("    --completions <shell>   print shell completion script (zsh, bash, fish) and exit\n")
+  out.push("    --tracked, -uno         skip untracked files for fast monorepo startup\n")
+  out.push("    -s, --split             start in side-by-side split view\n")
+  out.push("    -u, --unified           start in unified diff view (default)\n")
+  out.push("    -w, --wrap              enable soft line wrapping\n")
+  out.push("    -W, --watch             live-reload working tree / git diffs on file changes\n")
+  out.push("    -b, --ignore-space      ignore all whitespace changes\n")
+  out.push("    --minimal               use minimal diff algorithm\n")
+  out.push("    --git-cli               force git CLI diff backend (also automatic for reftable/unsupported repos)\n\n")
+  out.push("  environment:\n")
+  out.push("    PDIFF_THEME             default theme name or VS Code JSON/JSONC path when --theme is unset\n")
+  if not is_gui then
+    out.push("\n  keys:\n")
+    out.push("    ?                       floating keybinding help cheat sheet\n")
+    out.push("    Ctrl-p / f              fuzzy file picker\n")
+    out.push("    Space / :               command palette\n")
+    out.push("    /                       search inside active diff (n / N jump, Esc clears)\n")
+    out.push("    t                       cycle color theme (pierre-dark/light, github-dark, catppuccin-mocha)\n")
+    out.push("    V / y / Esc             visual line-range select / copy lines (or file path) / clear\n")
+    out.push("    v / ]v / U              toggle file viewed / next unviewed / unviewed-only filter\n")
+    out.push("    c / M                   add/edit inline review note (single or visual range) / export Markdown\n")
+    out.push("    a / x                   stage current hunk (working tree) / unstage hunk (--staged)\n")
+    out.push("    1 / 2 / 3               resolve active merge conflict (ours / theirs / both)\n")
+    out.push("    Y                       copy current hunk (OSC 52)\n")
+    out.push("    j / k, Down / Up        move diff cursor (or cursor in file tree); click any diff line\n")
+    out.push("    h / l, Left / Right     horizontal scroll (when wrap is off); 0 resets\n")
+    out.push("    d / u, Ctrl-d / Ctrl-u  half-page down / up (also PageDown / PageUp)\n")
+    out.push("    gg / G, Home / End      jump to top / bottom\n")
+    out.push("    ]c / [c                 next / previous hunk (n / N when not searching)\n")
+    out.push("    ]f / [f, } / {          next / previous file\n")
+    out.push("    s / w                   toggle split view / soft line wrapping\n")
+    out.push("    W / A                   toggle ignore whitespace / minimal diff algorithm\n")
+    out.push("    e / E                   expand nearest hidden context gap / expand all\n")
+    out.push("    Tab / Enter             switch focus / open file or toggle folder\n")
+    out.push("    b / < / >               toggle sidebar / shrink or widen sidebar\n")
+    out.push("    r                       reload diff\n")
+    out.push("    q / Ctrl-c              quit\n")
+  out
+
+--- Formats `--list-themes` output listing built-in themes and VS Code JSONC support.
+pub def format_themes_list() -> str =
+  let out = std.text.with_capacity(320)
+  out.push("Built-in themes:\n")
+  for name in builtin_theme_names()
+    let desc = case name of
+      "pierre-dark" -> "default dark"
+      "pierre-light" -> "crisp light"
+      "github-dark" -> "GitHub dark"
+      "catppuccin-mocha" -> "Catppuccin Mocha"
+      _ -> "built-in"
+    out.push("  ${name}  (${desc})\n")
+  out.push("  auto  (follow terminal light/dark background)\n\n")
+  out.push("Or pass any VS Code / TextMate JSON/JSONC theme path via --theme <path.json> or PDIFF_THEME.\n")
+  out
+
+--- Detects whether `COLORFGBG` (e.g. `"0;15"` or `"0;7"`) indicates a light terminal background.
+pub def is_light_colorfgbg(val : str) -> bool =
+  let parts = val.split(";")
+  if parts.len() < 2 then return false
+  let bg_opt : Option u64 =
+    try .Some(parse_u64(parts[parts.len() - 1].trim())?)
+    catch
+      Malformed { .. }    -> .None
+      std.Overflow { .. } -> .None
+  case bg_opt of
+    .Some(bg) -> bg == 7 or bg == 15 or (bg > 8 and bg < 16)
+    .None     -> false
+
+def theme_fallback_name(path : str) -> str =
+  let start : u64 = 0
+  let i : u64 = 0
+  while i < path.len()
+    let b = path.byte(i)
+    if b == 47 or b == 92 then start = i + 1
+    i += 1
+  let base = path[start..path.len()]
+  let low = ascii_lower_str(path)
+  if low.ends_with(".jsonc") and base.len() > 6 then base[0..base.len() - 6].clone()
+  else if low.ends_with(".json") and base.len() > 5 then base[0..base.len() - 5].clone()
+  else if base.is_empty() then "custom"
+  else base.clone()
+
+--- Resolves `--theme` / `PDIFF_THEME` / `auto` into `(Theme, is_auto)`.
+pub def resolve_theme_spec(cli_theme : str) -> Result (Theme, bool) str
+  needs Fs, Env =
+  let env_theme = Env.var("PDIFF_THEME") ?? ""
+  let spec = (if not cli_theme.is_empty() then cli_theme.clone() else env_theme).trim()
+  if spec.is_empty() or eq_ignore_ascii_case(spec, "auto") then
+    let light = case Env.var("COLORFGBG") of
+      .Some(v) -> is_light_colorfgbg(v)
+      .None    -> false
+    return .Ok((if light then Theme.pierre_light() else Theme.pierre_dark(), true))
+  case builtin_theme(spec) of
+    .Some(t) -> return .Ok((move t, false))
+    .None    -> ()
+  let text =
+    try Fs.read_text(spec)?
+    catch
+      IoError { kind, path } -> return .Err("cannot read theme '${path}': ${kind.message()}")
+      Malformed { .. }       -> return .Err("theme file '${spec}' is not valid UTF-8")
+  let parsed =
+    try parse_vscode_theme(text, theme_fallback_name(spec))?
+    catch
+      ThemeError.InvalidJson { message } -> return .Err("invalid theme '${spec}': ${message}")
+      ThemeError.EmptyTheme -> return .Err("invalid theme '${spec}': theme has no color entries")
+  .Ok((move parsed, false))

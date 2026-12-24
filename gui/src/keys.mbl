@@ -8,18 +8,16 @@ import ui (Color, KeyIn, Mods, View)
 --- Messages dispatched by `pdiff_gui` views and key bindings into the `ui` event loop.
 pub data UiMsg
   = Act { action : Action }
-  | OverlayText { text : str }
-  | PickFile { idx : u64 }
-  | RunCmd { action : Action }
-  | ExpandGap { gap_idx : u64 }
+  | PickOverlay { action : Action }
+  | Chord { prefix : u8 }
   | WheelDiff { dx : f32, dy : f32, precise : bool }
   | WheelSidebar { dy : f32, precise : bool }
   | ZoomIn
   | ZoomOut
   | ZoomReset
+  | WindowResized { w : f32, h : f32 }
+  | LoadUntracked
   | WatchTick
-  | CloseModal
-  | Quit
   deriving Eq, Show
 
 --- Converts a packed sRGB `0xRRGGBBAA` color from `pdiff_core` into a linear sRGB `ui.Color`.
@@ -27,14 +25,26 @@ pub def rgba_to_ui(c : u32) -> Color =
   if c == 0u32 then Color.clear()
   else Color.srgb(rgba_r(c), rgba_g(c), rgba_b(c), rgba_a(c).to_f32() / 255.0f32)
 
---- Registers frame keyboard shortcuts. When an overlay is open, only modal navigation keys are
---- bound so focused `v.field` inputs receive all typing and editing shortcuts uninterrupted.
-pub def register_keys(s : AppState, mut v : View UiMsg) =
+--- Registers frame keyboard shortcuts, including 2-key `]c`/`[c`/`]f`/`[f`/`]v` chords and `1`/`2`/`3` conflict resolution.
+pub def register_keys(s : AppState, chord : u8, mut v : View UiMsg) =
   let none = Mods {}
   let cmd = Mods { cmd = true }
   let cmd_shift = Mods { cmd = true, shift = true }
   case s.overlay of
     .None ->
+      if chord == ']' then
+        bind_char(mut v, 'c', none, .Act { action = .NextHunk })
+        bind_char(mut v, 'f', none, .Act { action = .NextFile })
+        bind_char(mut v, 'v', none, .Act { action = .NextUnviewedFile })
+        bind_char(mut v, ']', none, .Act { action = .NextFile })
+        v.key(.Escape, none, .Chord { prefix = 0 })
+        return
+      if chord == '[' then
+        bind_char(mut v, 'c', none, .Act { action = .PrevHunk })
+        bind_char(mut v, 'f', none, .Act { action = .PrevFile })
+        bind_char(mut v, '[', none, .Act { action = .PrevFile })
+        v.key(.Escape, none, .Chord { prefix = 0 })
+        return
       bind_char(mut v, 'j', none, .Act { action = .MoveCursor { delta = 1 } })
       bind_char(mut v, 'k', none, .Act { action = .MoveCursor { delta = -1 } })
       v.key(.Down, none, .Act { action = .MoveCursor { delta = 1 } })
@@ -57,8 +67,13 @@ pub def register_keys(s : AppState, mut v : View UiMsg) =
       else
         bind_char(mut v, 'n', none, .Act { action = .NextHunk })
         bind_shifted(mut v, 'N', .Act { action = .PrevHunk })
-      bind_char(mut v, ']', none, .Act { action = .NextFile })
-      bind_char(mut v, '[', none, .Act { action = .PrevFile })
+      bind_char(mut v, ']', none, .Chord { prefix = ']' })
+      bind_char(mut v, '[', none, .Chord { prefix = '[' })
+      bind_shifted(mut v, '}', .Act { action = .NextFile })
+      bind_shifted(mut v, '{', .Act { action = .PrevFile })
+      bind_char(mut v, '1', none, .Act { action = .ResolveActiveConflict { choice = .Ours } })
+      bind_char(mut v, '2', none, .Act { action = .ResolveActiveConflict { choice = .Theirs } })
+      bind_char(mut v, '3', none, .Act { action = .ResolveActiveConflict { choice = .Both } })
       bind_char(mut v, 's', none, .Act { action = .ToggleViewMode })
       bind_char(mut v, 'w', none, .Act { action = .ToggleWrap })
       bind_char(mut v, 'h', none, .Act { action = .ScrollX { delta = -4 } })
@@ -104,22 +119,22 @@ pub def register_keys(s : AppState, mut v : View UiMsg) =
       bind_char(mut v, '+', cmd_shift, .ZoomIn)
       bind_char(mut v, '-', cmd, .ZoomOut)
       bind_char(mut v, '0', cmd, .ZoomReset)
-      bind_char(mut v, 'q', none, .Quit)
-      bind_char(mut v, 'w', cmd, .Quit)
-      bind_char(mut v, 'q', cmd, .Quit)
-    .FilePicker { .. } | .CommandPalette { .. } ->
-      v.key(.Escape, none, .CloseModal)
+      bind_char(mut v, 'q', none, .Act { action = .Quit })
+      bind_char(mut v, 'w', cmd, .Act { action = .Quit })
+      bind_char(mut v, 'q', cmd, .Act { action = .Quit })
+    .Picker { .. } ->
+      v.key(.Escape, none, .Act { action = .CloseOverlay })
       v.key(.Enter, none, .Act { action = .OverlayConfirm })
       v.key(.Down, none, .Act { action = .OverlayDown })
       v.key(.Up, none, .Act { action = .OverlayUp })
     .Search { .. } | .NoteEditor { .. } ->
-      v.key(.Escape, none, .CloseModal)
+      v.key(.Escape, none, .Act { action = .CloseOverlay })
       v.key(.Enter, none, .Act { action = .OverlayConfirm })
     .Help ->
-      v.key(.Escape, none, .CloseModal)
-      v.key(.Enter, none, .CloseModal)
-      bind_char(mut v, 'q', none, .CloseModal)
-      bind_shifted(mut v, '?', .CloseModal)
+      v.key(.Escape, none, .Act { action = .CloseOverlay })
+      v.key(.Enter, none, .Act { action = .CloseOverlay })
+      bind_char(mut v, 'q', none, .Act { action = .CloseOverlay })
+      bind_shifted(mut v, '?', .Act { action = .CloseOverlay })
 
 def bind_char(mut v : View UiMsg, ch : u8, mods : Mods, move msg : UiMsg) =
   v.key(KeyIn.Char { ch = ch.to_u32() }, mods, move msg)

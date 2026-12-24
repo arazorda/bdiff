@@ -63,7 +63,7 @@ test "clean render passes lint_layout, audit_frame, and audit_focus" {
     assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
     assert tui.audit_focus(app.rt).is_empty()
     let screen = app.text()
-    assert screen.contains("pdiff v0.0.9")
+    assert (screen.contains("pdiff v${pdiff_core.model.VERSION}"))
     assert screen.contains("src/greet.mbl")
     assert screen.contains("+3")
     assert screen.contains("-1")
@@ -110,7 +110,7 @@ test "fuzzy file picker modal opens with Ctrl+P, filters live, and jumps on Ente
     let kb = pdiff_tui.keys.KeyBuffer {}
     let app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(110u16, 22u16)
     let _ = send_key(mut s, mut kb, 112, terminal.MOD_CTRL)
-    assert (s.overlay is pdiff_core.state.Overlay.FilePicker { .. })
+    assert (s.overlay is pdiff_core.state.Overlay.Picker { kind: .Files, .. })
     let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
     assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
     assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
@@ -136,7 +136,7 @@ test "command palette modal opens with Space, filters, and executes ToggleSplit"
     let app = tui.TestApp.new<pdiff_tui.draw.UiMsg>(110u16, 22u16)
     assert s.view_mode == pdiff_core.model.ViewMode.Unified
     let _ = send_key(mut s, mut kb, 32, 0)
-    assert (s.overlay is pdiff_core.state.Overlay.CommandPalette { .. })
+    assert (s.overlay is pdiff_core.state.Overlay.Picker { kind: .Commands, .. })
     for ch in [115u32, 112u32, 108u32, 105u32, 116u32] {
         let _ = send_key(mut s, mut kb, ch, 0)
     }
@@ -269,7 +269,7 @@ test "horizontal scroll and soft wrap render cleanly with variable-height VList"
     assert app.contains("END_MARKER")
     assert vl.vl.total_rows() > vl.vl.len().to_i64()
     assert pdiff_tui.draw.wrapped_line_count(long_line, 20) >= 4
-    assert pdiff_tui.draw.col_skip_byte("abcdef", 3) == (3, 0)
+    assert pdiff_core.view_helpers.col_skip_byte("abcdef", 3) == (3, 0)
     let _ = pdiff_core.state.update(mut s, .ToggleViewMode)
     let wide_wrap = tui.TestApp.new<pdiff_tui.draw.UiMsg>(92u16, 14u16)
     let _ = wide_wrap.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
@@ -312,17 +312,16 @@ test "terminal hazard escapes are sanitized across unified, split, scrolled, wra
 }
 
 test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cli, theme, patch/pipe, and merge-base targets" {
-    assert pdiff_tui.VERSION == "0.0.9"
-    assert (pdiff_tui.parse_args(["--tracked"]) == .Run { target: .WorkingTreeTracked, options: pdiff_tui.CliOptions {} })
-    assert (pdiff_tui.parse_args(["-uno"]) == .Run { target: .WorkingTreeTracked, options: pdiff_tui.CliOptions {} })
-    assert (pdiff_tui.parse_args(["pr", "42"]) == .Run { target: .PullRequest { reference: "42" }, options: pdiff_tui.CliOptions {} })
-    assert (pdiff_tui.parse_args(["pr"]) is .BadArgs { .. })
-    assert (pdiff_tui.parse_args(["--completions", "zsh"]) == .Completions { shell: "zsh" })
-    assert (pdiff_tui.parse_args(["--completions=bash"]) == .Completions { shell: "bash" })
-    assert (pdiff_tui.parse_args(["--completions", "fish"]) == .Completions { shell: "fish" })
-    assert (pdiff_tui.parse_args(["--completions"]) is .BadArgs { .. })
-    assert (pdiff_tui.parse_args(["--completions="]) is .BadArgs { .. })
-    assert (pdiff_tui.parse_args(["--git-cli", "HEAD~1..HEAD"]) == .Run { target: .Range { from: "HEAD~1", to: "HEAD" }, options: pdiff_tui.CliOptions { git_cli: true } })
+    assert (pdiff_shell.cli.parse_args(["--tracked"], "pdiff") == .Run { target: .WorkingTreeTracked, options: pdiff_shell.cli.CliOptions {} })
+    assert (pdiff_shell.cli.parse_args(["-uno"], "pdiff") == .Run { target: .WorkingTreeTracked, options: pdiff_shell.cli.CliOptions {} })
+    assert (pdiff_shell.cli.parse_args(["pr", "42"], "pdiff") == .Run { target: .PullRequest { reference: "42" }, options: pdiff_shell.cli.CliOptions {} })
+    assert (pdiff_shell.cli.parse_args(["pr"], "pdiff") is .BadArgs { .. })
+    assert (pdiff_shell.cli.parse_args(["--completions", "zsh"], "pdiff") == .Completions { shell: "zsh" })
+    assert (pdiff_shell.cli.parse_args(["--completions=bash"], "pdiff") == .Completions { shell: "bash" })
+    assert (pdiff_shell.cli.parse_args(["--completions", "fish"], "pdiff") == .Completions { shell: "fish" })
+    assert (pdiff_shell.cli.parse_args(["--completions"], "pdiff") is .BadArgs { .. })
+    assert (pdiff_shell.cli.parse_args(["--completions="], "pdiff") is .BadArgs { .. })
+    assert (pdiff_shell.cli.parse_args(["--git-cli", "HEAD~1..HEAD"], "pdiff") == .Run { target: .Range { from: "HEAD~1", to: "HEAD" }, options: pdiff_shell.cli.CliOptions { git_cli: true } })
     match pdiff_tui.completions.generate("zsh") {
         .Some(s) => {
             assert s.contains("#compdef pdiff")
@@ -349,33 +348,33 @@ test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cl
         .None => { assert false }
     }
     assert pdiff_tui.completions.generate("powershell") is .None
-    let def_opts = pdiff_tui.CliOptions {}
-    let split_wrap = pdiff_tui.CliOptions { view_mode: .Split, wrap_lines: true }
-    let watch_ws_min = pdiff_tui.CliOptions { watch: true, diff_opts: pdiff_core.model.DiffOpts { space: pdiff_core.model.SpaceMode.IgnoreAll, algo: pdiff_core.model.AlgoMode.Minimal } }
-    assert (pdiff_tui.parse_args([]) == .Run { target: .WorkingTree, options: def_opts.clone() })
-    assert pdiff_tui.parse_args(["--help"]) == .Help
-    assert pdiff_tui.parse_args(["-V"]) == .Version
-    assert pdiff_tui.parse_args(["--list-themes"]) == .ListThemes
-    assert (pdiff_tui.parse_args(["--theme", "pierre-light"]) == .Run { target: .WorkingTree, options: pdiff_tui.CliOptions { theme_arg: "pierre-light" } })
-    assert (pdiff_tui.parse_args(["-T", "github-dark", "--split"]) == .Run { target: .WorkingTree, options: pdiff_tui.CliOptions { view_mode: .Split, theme_arg: "github-dark" } })
-    assert (pdiff_tui.parse_args(["--theme=/tmp/custom.json", "HEAD"]) == .Run { target: .Commit { rev: "HEAD" }, options: pdiff_tui.CliOptions { theme_arg: "/tmp/custom.json" } })
-    assert pdiff_tui.parse_args(["--theme"]) is .BadArgs
-    assert pdiff_tui.parse_args(["--theme="]) is .BadArgs
-    assert (pdiff_tui.parse_args(["--staged"]) == .Run { target: .Staged, options: def_opts.clone() })
-    assert (pdiff_tui.parse_args(["--cached"]) == .Run { target: .Staged, options: def_opts.clone() })
-    assert (pdiff_tui.parse_args(["-s", "-w", "HEAD~3..HEAD"]) == .Run { target: .Range { from: "HEAD~3", to: "HEAD" }, options: split_wrap })
-    assert (pdiff_tui.parse_args(["main...feature"]) == .Run { target: .MergeBase { from: "main", to: "feature" }, options: def_opts.clone() })
-    assert (pdiff_tui.parse_args(["-"]) == .Run { target: .PatchStdin, options: def_opts.clone() })
-    assert (pdiff_tui.parse_args(["-W", "-b", "--minimal", "a.diff"]) == .Run { target: .PatchFile { path: "a.diff" }, options: watch_ws_min })
-    assert (pdiff_tui.parse_args(["old.mbl", "new.mbl", "--split"]) == .Run { target: .FilePair { old_path: "old.mbl", new_path: "new.mbl" }, options: pdiff_tui.CliOptions { view_mode: .Split } })
-    assert pdiff_tui.parse_args(["--bogus"]) is .BadArgs
-    match pdiff_tui.parse_args(["--staged", "foo"]) {
+    let def_opts = pdiff_shell.cli.CliOptions {}
+    let split_wrap = pdiff_shell.cli.CliOptions { view_mode: .Split, wrap_lines: true }
+    let watch_ws_min = pdiff_shell.cli.CliOptions { watch: true, diff_opts: pdiff_core.model.DiffOpts { space: pdiff_core.model.SpaceMode.IgnoreAll, algo: pdiff_core.model.AlgoMode.Minimal } }
+    assert (pdiff_shell.cli.parse_args([], "pdiff") == .Run { target: .WorkingTree, options: def_opts.clone() })
+    assert pdiff_shell.cli.parse_args(["--help"], "pdiff") == .Help
+    assert pdiff_shell.cli.parse_args(["-V"], "pdiff") == .Version
+    assert pdiff_shell.cli.parse_args(["--list-themes"], "pdiff") == .ListThemes
+    assert (pdiff_shell.cli.parse_args(["--theme", "pierre-light"], "pdiff") == .Run { target: .WorkingTree, options: pdiff_shell.cli.CliOptions { theme_arg: "pierre-light" } })
+    assert (pdiff_shell.cli.parse_args(["-T", "github-dark", "--split"], "pdiff") == .Run { target: .WorkingTree, options: pdiff_shell.cli.CliOptions { view_mode: .Split, theme_arg: "github-dark" } })
+    assert (pdiff_shell.cli.parse_args(["--theme=/tmp/custom.json", "HEAD"], "pdiff") == .Run { target: .Commit { rev: "HEAD" }, options: pdiff_shell.cli.CliOptions { theme_arg: "/tmp/custom.json" } })
+    assert pdiff_shell.cli.parse_args(["--theme"], "pdiff") is .BadArgs
+    assert pdiff_shell.cli.parse_args(["--theme="], "pdiff") is .BadArgs
+    assert (pdiff_shell.cli.parse_args(["--staged"], "pdiff") == .Run { target: .Staged, options: def_opts.clone() })
+    assert (pdiff_shell.cli.parse_args(["--cached"], "pdiff") == .Run { target: .Staged, options: def_opts.clone() })
+    assert (pdiff_shell.cli.parse_args(["-s", "-w", "HEAD~3..HEAD"], "pdiff") == .Run { target: .Range { from: "HEAD~3", to: "HEAD" }, options: split_wrap })
+    assert (pdiff_shell.cli.parse_args(["main...feature"], "pdiff") == .Run { target: .MergeBase { from: "main", to: "feature" }, options: def_opts.clone() })
+    assert (pdiff_shell.cli.parse_args(["-"], "pdiff") == .Run { target: .PatchStdin, options: def_opts.clone() })
+    assert (pdiff_shell.cli.parse_args(["-W", "-b", "--minimal", "a.diff"], "pdiff") == .Run { target: .PatchFile { path: "a.diff" }, options: watch_ws_min })
+    assert (pdiff_shell.cli.parse_args(["old.mbl", "new.mbl", "--split"], "pdiff") == .Run { target: .FilePair { old_path: "old.mbl", new_path: "new.mbl" }, options: pdiff_shell.cli.CliOptions { view_mode: .Split } })
+    assert pdiff_shell.cli.parse_args(["--bogus"], "pdiff") is .BadArgs
+    match pdiff_shell.cli.parse_args(["--staged", "foo"], "pdiff") {
         .BadArgs { message } => { assert message.contains("unexpected argument after --staged: foo") }
         _ => { assert false }
     }
-    let list_text = pdiff_tui.format_themes_list()
+    let list_text = pdiff_shell.cli.format_themes_list()
     assert list_text.contains("pierre-dark") && list_text.contains("catppuccin-mocha")
-    assert pdiff_tui.is_light_colorfgbg("0;15") && pdiff_tui.is_light_colorfgbg("0;7") && !pdiff_tui.is_light_colorfgbg("15;0")
+    assert pdiff_shell.cli.is_light_colorfgbg("0;15") && pdiff_shell.cli.is_light_colorfgbg("0;7") && !pdiff_shell.cli.is_light_colorfgbg("15;0")
 }
 
 test "theme resolver loads built-ins, VS Code JSONC files, and rejects invalid themes" {
@@ -396,16 +395,16 @@ test "theme resolver loads built-ins, VS Code JSONC files, and rejects invalid t
       """
         let assert .Ok(_) = try std.sys.write_text("solar.json", custom_json)
         let assert .Ok(_) = try std.sys.write_text("broken.json", "{ not valid json")
-        match pdiff_tui.resolve_theme_spec("pierre-light") {
+        match pdiff_shell.cli.resolve_theme_spec("pierre-light") {
             .Ok((t, auto)) => { assert t.name == "pierre-light" && t.is_light && !auto }
             .Err(_) => { assert false }
         }
-        match pdiff_tui.resolve_theme_spec("solar.json") {
+        match pdiff_shell.cli.resolve_theme_spec("solar.json") {
             .Ok((t, auto)) => { assert t.name == "Solar Custom" && t.bg == 0x102030ff && t.keyword == 0xff5588ff && !auto }
             .Err(_) => { assert false }
         }
-        assert pdiff_tui.resolve_theme_spec("missing.json") is .Err
-        assert pdiff_tui.resolve_theme_spec("broken.json") is .Err
+        assert pdiff_shell.cli.resolve_theme_spec("missing.json") is .Err
+        assert pdiff_shell.cli.resolve_theme_spec("broken.json") is .Err
     }
 }
 
@@ -647,7 +646,7 @@ test "v0.0.9 visual selection V+y copy, ranged note, help modal, resizable sideb
     let _ = app.draw({ mut v => pdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
     assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
     assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
-    assert app.contains("pdiff v0.0.9 · Keybindings")
+    assert (app.contains("pdiff v${pdiff_core.model.VERSION} · Keybindings"))
     assert app.contains("[unviewed]")
     let _ = send_key(mut s, mut kb, 63, 0)
     assert s.overlay == pdiff_core.state.Overlay.None
