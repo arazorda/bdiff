@@ -76,10 +76,12 @@ def status_from_delta(kind : gdiff.DeltaKind) -> FileStatus =
     gdiff.DeltaKind.Modified    -> .Modified
     gdiff.DeltaKind.TypeChanged -> .TypeChanged
 
-def stat_optional(path : str) -> Option Stat
+def stat_optional(path : str, follow : bool = false) -> Option Stat
   needs Fs
   fails IoError =
-  try .Some(Fs.lstat(path)?)
+  try
+    let st = Fs.lstat(path)?
+    if follow and st.kind is .Symlink then .Some(Fs.lstat(Fs.resolve(path)?)?) else .Some(st)
   catch
     IoError { kind = IoKind.NotFound, .. } | IoError { kind = IoKind.NotDir, .. } -> .None
     e -> fail e
@@ -350,8 +352,8 @@ def load_file_pair_session(cwd, old_path, new_path : str) -> DiffSession
   let old_null = is_null_device(old_path)
   let new_null = is_null_device(new_path)
   if old_null and new_null then fail SourceError.Io { message = "neither file exists: ${old_path}, ${new_path}" }
-  let old_st : Option Stat = if old_null then .None else stat_optional(resolve_local_path(cwd, old_path))?
-  let new_st : Option Stat = if new_null then .None else stat_optional(resolve_local_path(cwd, new_path))?
+  let old_st : Option Stat = if old_null then .None else stat_optional(resolve_local_path(cwd, old_path), true)?
+  let new_st : Option Stat = if new_null then .None else stat_optional(resolve_local_path(cwd, new_path), true)?
   if old_st is .Some(ost) and ost.kind is FileKind.Dir then fail SourceError.Io { message = "${old_path}: is a directory" }
   if new_st is .Some(nst) and nst.kind is FileKind.Dir then fail SourceError.Io { message = "${new_path}: is a directory" }
   let status : FileStatus = case (old_st, new_st) of
@@ -370,6 +372,24 @@ def load_file_pair_session(cwd, old_path, new_path : str) -> DiffSession
     files = [FileSummary { path = display_path, status }],
   }
 
+--- Both Git backends report the link itself, including dangling links.
+pub def untracked_summary(root, path : str) -> FileSummary
+  needs Fs =
+  let f = FileSummary { path = path.clone(), status = .Untracked }
+  case try Fs.lstat(join_in(host_flavor(), root, path)) of
+    .Err(err) ->
+      f.notice_kind = .Unreadable
+      f.notice = io_err(err).describe()
+    .Ok(st) ->
+      case st.kind of
+        .Dir ->
+          f.notice_kind = .NestedRepo
+          f.notice = "Nested repository or directory: ${path}"
+        .Symlink -> f.new_mode = 0o120000
+        .File -> f.new_mode = if (st.mode & 0o100u16) != 0 then 0o100755u32 else 0o100644u32
+        .Other -> ()
+  f
+
 def load_untracked_from_repo(repo : grepo.Repo) -> Vec FileSummary
   needs Fs
   fails grepo.Error, IoError =
@@ -377,7 +397,7 @@ def load_untracked_from_repo(repo : grepo.Repo) -> Vec FileSummary
   let out : Vec FileSummary = []
   for se in gstatus.status(repo, gstatus.Options.default())?
     if se.worktree is gstatus.WorktreeState.Untracked and se.index is gstatus.IndexState.Unchanged then
-      out.push(FileSummary { path = se.path.clone(), status = .Untracked })
+      out.push(untracked_summary(repo.root, se.path))
   out.sort_by \(a, b : FileSummary) : std.Ordering -> a.path.cmp(b.path)
   out
 
@@ -561,10 +581,10 @@ def read_object_bytes(mut store : gobj.Store, oid_opt : Option grepo.Oid, mode :
         return buf.into_vec()
       store.read_blob(oid)?
 
-def read_disk_file(path : str, required : bool = false) -> Result (Vec u8) str
+def read_disk_file(path : str, required : bool = false, follow : bool = false) -> Result (Vec u8) str
   needs Fs
   fails IoError =
-  case stat_optional(path)? of
+  case stat_optional(path, follow)? of
     .None -> if required then .Err("file not found: ${path}") else .Ok([])
     .Some(st) ->
       case st.kind of
@@ -623,19 +643,19 @@ def load_file_input_inner(session : DiffSession, summary : FileSummary, interact
       let old_bytes : Vec u8 =
         if is_null_device(old_path) then []
         else
-          case read_disk_file(resolve_local_path(session.repo_root, old_path), not interactive)? of
+          case read_disk_file(resolve_local_path(session.repo_root, old_path), not interactive, true)? of
             .Err(msg)  -> fail SourceError.Io { message = msg }
             .Ok(bytes) -> bytes
       let new_bytes : Vec u8 =
         if is_null_device(new_path) then []
         else
-          case read_disk_file(resolve_local_path(session.repo_root, new_path), not interactive)? of
+          case read_disk_file(resolve_local_path(session.repo_root, new_path), not interactive, true)? of
             .Err(msg)  -> fail SourceError.Io { message = msg }
             .Ok(bytes) -> bytes
       .Blobs { old = old_bytes, new = new_bytes }
     .WorkingTree | .WorkingTreeTracked ->
-      if summary.path.len() > 0 and summary.path.byte(summary.path.len() - 1) == '/' then
-        return .Display { loaded = LoadedFileDiff.notice(summary.path, "Nested repository or directory: ${summary.path}") }
+      if not summary.notice.is_empty() then
+        return .Display { loaded = LoadedFileDiff.notice(summary.path, summary.notice, summary.notice_kind) }
       if summary.status == .Untracked then
         let path = join_in(host_flavor(), session.repo_root, summary.path)
         return case read_disk_file(path, true)? of
@@ -654,7 +674,7 @@ def load_file_input_inner(session : DiffSession, summary : FileSummary, interact
         if summary.status is .Deleted then []
         else if repo.bare then read_object_bytes(mut store, summary.new_oid, summary.new_mode)?
         else
-          case read_disk_file(join_in(host_flavor(), repo.root, summary.path))? of
+          case read_disk_file(join_in(host_flavor(), repo.root, summary.path), not interactive)? of
             .Err(msg)  -> fail SourceError.Io { message = msg }
             .Ok(bytes) -> bytes
       .Blobs { old = old_bytes, new = new_bytes }

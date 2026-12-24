@@ -119,6 +119,13 @@ pub fn load_prefs(path: str) -> Result<UserPrefs, str> needs { std.sys.Fs } {
     }
 }
 
+priv fn saved_file(value: str) -> str needs { std.sys.Fs } {
+    if !value.is_empty() && !std.path.is_abs_in(std.path.host_flavor(), value) {
+        if ((try std.sys.Fs.resolve(value)) is .Ok(path)) && ((try std.sys.Fs.lstat(path)) is .Ok(st)) && (st.kind is .File) { return path }
+    }
+    value.clone()
+}
+
 pub fn save_prefs(path: str, p: UserPrefs) -> Result<(), str> needs { std.sys.Fs } {
     if path.is_empty() { return .Err("No config path available. Set BDIFF_CONFIG or HOME") }
     let parent: Option<str> = {
@@ -128,7 +135,10 @@ pub fn save_prefs(path: str, p: UserPrefs) -> Result<(), str> needs { std.sys.Fs
     }
     try {
         if (parent is .Some(dir)) && !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
-        std.sys.Fs.write_atomic(path, prefs_json(p))?;
+        let saved = p.clone()
+        if p.theme != "auto" && bdiff_core.highlight.builtin_theme(p.theme).is_none() { saved.theme = saved_file(p.theme) }
+        saved.font_family = saved_file(p.font_family)
+        std.sys.Fs.write_atomic(path, prefs_json(saved))?;
         .Ok(())
     } catch {
         std.sys.IoError { kind, .. } => .Err("cannot save config '${path}': ${kind.message()}"),

@@ -161,6 +161,7 @@ pub struct AppState {
     pub search_matches: Vec<bdiff_core.model.SearchMatch> = []
     pub active_match: Option<u64> = .None
     pub notes: Vec<bdiff_core.model.ReviewNote> = []
+    pub review_draft: Option<(bdiff_core.review.PrReviewEvent, str)> = .None
     pub viewed_files: Vec<bdiff_core.review_store.ViewedEntry> = []
     pub review_dirty: bool = false
     priv saved_pos: Vec<(u64, u64)> = []
@@ -219,20 +220,29 @@ pub fn AppState.from_patch_reloadable(move session: bdiff_core.model.DiffSession
     s
 }
 
-/// Restore both eager patch diffs and lazy native sessions. A later file load
-/// checks its saved fingerprint before retaining the provisional viewed mark.
+/// Eager patch diffs are checked here. Native hosts verify uncached files
+/// before displaying the tree, without materializing their diff rows.
 pub fn apply_persisted_review(mut s: AppState, move review: bdiff_core.review_store.PersistedReview, pending_untracked: bool = false) {
     s.notes = move review.notes
     s.viewed_files = move review.viewed_files
     s.diff_rev += 1
-    for slot in s.diffs {
-        if slot is .Some(d) {
+    for i in 0u64..s.diffs.len() {
+        if s.diffs[i] is .Some(d) {
             if bdiff_core.review_store.reconcile_notes(mut s.notes, d) { s.review_dirty = true }
-            if bdiff_core.review_store.reconcile_viewed(mut s.viewed_files, d) { s.review_dirty = true }
+            if bdiff_core.review_store.reconcile_viewed(mut s.viewed_files, d, bdiff_core.review_store.mark_prefix(s.session.files[i])) { s.review_dirty = true }
         }
     }
     restore_marks(mut s)
     if !pending_untracked { reconcile_missing_paths(mut s) }
+    recount_totals(mut s)
+    if s.filter_unviewed { rebuild_tree(mut s) }
+}
+
+pub fn invalidate_marks(mut s: AppState, stale: Set<str>) {
+    if stale.is_empty() { return }
+    s.viewed_files = [ e.clone() for e in s.viewed_files if !stale.contains(e.path) ]
+    s.review_dirty = true
+    restore_marks(mut s)
     recount_totals(mut s)
     if s.filter_unviewed { rebuild_tree(mut s) }
 }
@@ -426,7 +436,7 @@ pub fn apply_loaded_diff(mut s: AppState, idx: u64, move loaded: bdiff_core.mode
     bdiff_core.highlight.highlight_file_diff(mut loaded, s.theme)
     if bdiff_core.review_store.reconcile_notes(mut s.notes, loaded) { s.review_dirty = true }
     if idx < s.session.files.len() {
-        if bdiff_core.review_store.reconcile_viewed(mut s.viewed_files, loaded) {
+        if bdiff_core.review_store.reconcile_viewed(mut s.viewed_files, loaded, bdiff_core.review_store.mark_prefix(s.session.files[idx])) {
             s.review_dirty = true
             if s.session.files[idx].viewed && s.viewed_total > 0 { s.viewed_total -= 1 }
             s.session.files[idx].viewed = false
@@ -667,7 +677,7 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
                 let path = s.session.files[s.selected_file].path.clone()
                 if next {
                     if active_diff(s) is .Some(d) {
-                        let fingerprint = bdiff_core.review_store.file_fingerprint(d)
+                        let fingerprint = "${bdiff_core.review_store.mark_prefix(s.session.files[s.selected_file])}${bdiff_core.review_store.file_fingerprint(d)}"
                         s.viewed_files.push(bdiff_core.review_store.ViewedEntry { path, fingerprint })
                     }
                 } else {
@@ -698,7 +708,10 @@ pub fn update(mut s: AppState, action: Action) -> Effect {
         }
         .OpenSubmitPrReview => {
             if (s.session.target is .PullRequest { .. }) {
-                s.overlay = .SubmitPrReview { event: .Comment, body: "" }
+                s.overlay = match s.review_draft {
+                    .Some((event, body)) => .SubmitPrReview { event, body: body.clone() },
+                    .None => .SubmitPrReview { event: .Comment, body: "" },
+                }
             } else { s.status_msg = "Open a GitHub PR to submit a review" }
         }
         .DismissOutdated => {
@@ -1000,7 +1013,7 @@ priv fn sort_files_if_needed(mut files: Vec<bdiff_core.model.FileSummary>) {
     }
 }
 
-priv fn flush_pending_reload(mut s: AppState) -> Effect {
+pub fn flush_pending_reload(mut s: AppState) -> Effect {
     if s.pending_reload && (s.overlay is .None) && (s.visual_anchor is .None) {
         s.pending_reload = false;
         .Reload
@@ -1475,7 +1488,10 @@ priv fn overlay_confirm(mut s: AppState) -> Effect {
                         s.status_msg = "Enter a summary or add inline comments"
                         s.overlay = .SubmitPrReview { event, body };
                         .None
-                    } else { .SubmitPrReview { reference: reference.clone(), event, body } }
+                    } else {
+                        s.review_draft = .Some((event, body.clone()));
+                        .SubmitPrReview { reference: reference.clone(), event, body }
+                    }
                 }
                 _ => .None,
             }
@@ -1789,6 +1805,7 @@ priv fn save_note(mut s: AppState, old_line: Option<u64>, new_line: Option<u64>,
         .Some(ex_idx) => {
             s.notes[ex_idx].anchor_text = anchor_text
             s.notes[ex_idx].outdated = false
+            if s.notes[ex_idx].body != body || s.notes[ex_idx].end_line != end_line { s.notes[ex_idx].submitted = false }
             s.notes[ex_idx].body = body
             s.notes[ex_idx].end_line = end_line
         }

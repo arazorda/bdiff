@@ -104,6 +104,10 @@ bdiff --git-cli               # Force `git diff` CLI fallback
 bdiff --completions zsh       # Print shell completions (zsh | bash | fish)
 ```
 
+Top-level symlink operands follow their targets. Inside directories, `-L` follows links and `--no-follow-symlinks` compares link text. In stdout modes, `--label` accepts a file pair or a single-file patch. Unreadable entries produce diagnostics and exit status 2 after the remaining files have been compared.
+
+`bdiff apply` exits 0 on success, 1 for a rejected patch and 2 for usage or I/O errors. Both `-i` and `-o` refuse to replace symlinks.
+
 ## Display preferences
 
 ```sh
@@ -114,7 +118,7 @@ bdiff --config ./review.json --intraline=off
 
 Press `I` to cycle through word, character and disabled intraline highlighting. Character mode compares Unicode codepoints and highlights the entire differing middle if either side exceeds 512 codepoints after trimming matching ends. Press `#` to toggle line numbers. Use **Save preferences** in the command palette to persist the current settings, including the GUI zoom level. `Cmd+0` resets zoom to the size configured at launch.
 
-Both frontends read and save the same JSON file. The first available path wins in the order `--config`, `BDIFF_CONFIG`, `$XDG_CONFIG_HOME/bdiff/config.json`, `$HOME/.config/bdiff/config.json`. All fields are optional. The defaults are shown below.
+Both frontends read and save the same JSON file. They save absolute paths for local theme and font files. If a saved theme becomes unavailable, startup warns and uses the automatic theme. The first available path wins in the order `--config`, `BDIFF_CONFIG`, `$XDG_CONFIG_HOME/bdiff/config.json`, `$HOME/.config/bdiff/config.json`. All fields are optional. The defaults are shown below.
 
 ```json
 {
@@ -295,9 +299,9 @@ Median of 15 warm iterations reusing `out : Vec syntax.Span` across synthetic re
 
 Both apps save notes and viewed marks locally for each repository and diff target. Set `BDIFF_STATE_DIR` to choose a directory. Otherwise reviews go to `$XDG_STATE_HOME/bdiff/reviews` or `$HOME/.local/state/bdiff/reviews`. The JSON files include note bodies and the original lines of code.
 
-When a file loads, changed content clears its viewed mark. A note whose original line changed or disappeared gets an `[outdated]` badge. Export with `M` to see all notes, including those on missing lines. Use **Dismiss outdated notes** in the command palette to remove them.
+Opening or reloading a session clears viewed marks on changed files before navigation. A note whose original line changed or disappeared gets an `[outdated]` badge. Export with `M` to see all notes, including those on missing lines. Use **Dismiss outdated notes** in the command palette to remove them.
 
-In a PR session, press `P` or choose **Submit PR review to GitHub**. Use ↑/↓ to choose `COMMENT`, `APPROVE`, or `REQUEST_CHANGES`. Check the target, comment count and summary. Outdated notes and notes without valid coordinates stay local. Press `Esc` to cancel or `Enter` / `Ctrl+S` to send through `gh`. If the PR head changed, reopen the PR before submitting. Local notes remain after submission, so submitting again can duplicate comments.
+In a PR session, press `P` or choose **Submit PR review to GitHub**. Use ↑/↓ to choose `COMMENT`, `APPROVE`, or `REQUEST_CHANGES`. Check the target, comment count and summary. Outdated notes and notes without valid coordinates stay local. Press `Esc` to cancel or `Enter` / `Ctrl+S` to send through `gh`. If the PR head changed, reopen the PR before submitting. After a successful review, submitted notes stay local and are skipped on subsequent submissions unless edited. If submission fails, press `P` again to recover the summary and event in this session. Check GitHub before retrying a timed-out submission.
 
 ## Workspace layout
 

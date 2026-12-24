@@ -13,53 +13,67 @@ priv fn flush(mut out: bdiff_core.format_out.Output) needs { std.sys.Stdio } fai
     }
 }
 
-priv fn write_session(mut out: bdiff_core.format_out.Output, session: bdiff_core.model.DiffSession, options: bdiff_shell.cli.CliOptions) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn write_session(mut out: bdiff_core.format_out.Output, session: bdiff_core.model.DiffSession, options: bdiff_shell.cli.CliOptions) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let had_error = false
     for i in 0u64..session.files.len() {
         match (try bdiff_core.source.load_file_input(session, i, false)) {
-            .Err(err) => return .Some(err.describe()),
-            .Ok(.Display { loaded }) => return .Some(loaded.rows[0].text.clone()),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bdiff: ${err.describe()}")
+                had_error = true
+            }
+            .Ok(.Display { loaded }) => {
+                if loaded.notice_kind == .Unreadable {
+                    std.sys.Stdio.eprintln("bdiff: ${loaded.rows[0].text}")
+                    had_error = true
+                } else { out.append_notice(session.target, session.files[i], loaded) }
+            }
             .Ok(.Blobs { old, new }) => {
                 out.append_file(session.target, session.files[i], old.view_of(), new.view_of(), options.diff_opts)
-                flush(mut out)?
             }
         }
-    };
-    .None
+        flush(mut out)?
+    }
+    had_error
 }
 
 /// Exit status depends on reportable changes, even for empty scripts or
 /// suppressed hunks. A failed read, comparison or write is always trouble.
 pub fn run_output(cwd: str, target: bdiff_core.model.DiffTarget, options: bdiff_shell.cli.CliOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } {
     let out = bdiff_core.format_out.Output { mode: options.output_mode, color: options.color.is_enabled(1) }
+    let had_error = false
+    let labeled = options.diff_opts.label_old.is_some()
+    if (labeled && !(target is .FilePair { .. } | .PatchFile { .. } | .PatchStdin)) { return report("--label requires a file pair or single-file patch") }
     try {
         if target is .PatchStdin {
             let raw = std.sys.Stdio.read_all_bytes(bdiff_core.source.MAX_FILE_BYTES)?
             let parsed = bdiff_core.patch.parse_patch("stdin", raw.view_of())
             if parsed.malformed { return report("invalid patch on stdin") }
+            if labeled && parsed.diffs.len() != 1 { return report("--label requires a single-file patch") }
             out.append_patch(parsed, options.diff_opts)
         } else {
             match bdiff_shell.ops.open_initial_session(cwd, target, options) {
                 .Err(msg) => return report(msg),
                 .Ok(.Preloaded { parsed, backend, .. }) => {
                     if parsed.malformed { return report("invalid patch: ${parsed.session.title}") }
+                    if labeled && parsed.diffs.len() != 1 { return report("--label requires a single-file patch") }
                     out.append_patch(parsed, options.diff_opts)
                     if (backend is .GitCli { target: .WorkingTree }) {
                         match (try bdiff_shell.ops.git_untracked_session(cwd)) {
                             .Err(bdiff_shell.ops.GitOpError.Failed { message }) => return report(message),
                             .Ok(untracked) => {
-                                if write_session(mut out, untracked, options)? is .Some(msg) { return report(msg) }
+                                had_error = write_session(mut out, untracked, options)?
                             }
                         }
                     }
                 }
                 .Ok(.Native { session, .. }) => {
-                    if write_session(mut out, session, options)? is .Some(msg) { return report(msg) }
+                    had_error = write_session(mut out, session, options)?
                 }
             }
         }
         out.finish()
         flush(mut out)?
-        if out.files > 0 { 1 } else { 0 }
+        if had_error { 2 } else if out.files > 0 { 1 } else { 0 }
     } catch {
         std.sys.IoError { kind, path } => report("${path}: ${kind.message()}"),
     }

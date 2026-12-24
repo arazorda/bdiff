@@ -55,7 +55,11 @@ test("reverse shift selection uses a fixed anchor, including keyboard and side c
   );
   fireEvent.click(line(3));
   fireEvent.click(line(1), { shiftKey: true });
-  expect(onSelectRange).toHaveBeenLastCalledWith({ ...range, startLine: 1, endLine: 3 });
+  expect(onSelectRange).toHaveBeenLastCalledWith({
+    ...range,
+    startLine: 1,
+    endLine: 3,
+  });
   expect(line(2).getAttribute("aria-pressed")).toBe("true");
   expect(line(2, "old").getAttribute("aria-pressed")).toBe("false");
   fireEvent.keyDown(line(2), { key: "Enter", shiftKey: true });
@@ -99,7 +103,9 @@ test("default note editor forwards edits and deletions", () => {
     remove = vi.fn();
   render(<DiffViewer {...request} notes={[note]} onEditNote={edit} onDeleteNote={remove} />);
   fireEvent.click(screen.getByText("Edit"));
-  fireEvent.change(screen.getByLabelText("Review note"), { target: { value: "Updated" } });
+  fireEvent.change(screen.getByLabelText("Review note"), {
+    target: { value: "Updated" },
+  });
   fireEvent.click(screen.getByText("Save changes"));
   expect(edit).toHaveBeenCalledWith({ ...note, body: "Updated" });
   fireEvent.click(screen.getByText("Delete"));
@@ -179,4 +185,53 @@ test("external selection changes reset the shift anchor", () => {
   rerender(<DiffViewer {...request} selectedRange={range} onSelectRange={select} />);
   fireEvent.click(line(1), { shiftKey: true });
   expect(select).toHaveBeenLastCalledWith({ ...range, startLine: 1 });
+});
+
+test("one line is tabbable and arrow keys move across split cells and spacers", () => {
+  const { container, rerender } = render(<DiffViewer {...request} viewMode="split" />);
+  const stops = () => [...container.querySelectorAll('.bdiff-line[tabindex="0"]')];
+  expect(stops()).toEqual([line(1, "old")]);
+  fireEvent.keyDown(line(1, "old"), { key: "ArrowRight" });
+  expect(document.activeElement).toBe(line(1));
+  expect(stops()).toEqual([line(1)]);
+  fireEvent.keyDown(line(1), { key: "End" });
+  expect(stops()).toEqual([line(3)]);
+  fireEvent.click(line(2, "old"));
+  expect(stops()).toEqual([line(2, "old")]);
+  rerender(<DiffViewer {...request} />);
+  expect(stops()).toEqual([line(1)]);
+  fireEvent.keyDown(line(1), { key: "ArrowDown" });
+  expect(stops()).toEqual([line(2, "old")]);
+});
+
+test("replacing content at the same path resets the selection, anchor and draft", () => {
+  const onAddNote = vi.fn();
+  const onSelectRange = vi.fn();
+  const props = { ...request, onAddNote, onSelectRange };
+  const { rerender } = render(<DiffViewer {...props} />);
+  fireEvent.click(line(2));
+  fireEvent.change(screen.getByLabelText("Review note"), {
+    target: { value: "draft" },
+  });
+  rerender(<DiffViewer {...props} options={{ context: 3 }} />);
+  expect((screen.getByLabelText("Review note") as HTMLTextAreaElement).value).toBe("draft");
+  rerender(<DiffViewer {...props} newText={request.newText.replace("犬", "dog")} />);
+  expect(screen.queryByLabelText("Review note")).toBeNull();
+  expect(line(2).getAttribute("aria-pressed")).toBe("false");
+  fireEvent.click(line(3), { shiftKey: true });
+  expect(onSelectRange).toHaveBeenLastCalledWith({
+    ...range,
+    startLine: 3,
+    endLine: 3,
+  });
+  expect((screen.getByLabelText("Review note") as HTMLTextAreaElement).value).toBe("");
+});
+
+test("unrelated annotated rows do not render again on selection", () => {
+  const renderAnnotation = vi.fn(() => <span>Annotation</span>);
+  render(<DiffViewer {...request} notes={[note]} renderAnnotation={renderAnnotation} />);
+  const initial = renderAnnotation.mock.calls.length;
+  expect(initial).toBeGreaterThan(0);
+  fireEvent.click(line(3));
+  expect(renderAnnotation).toHaveBeenCalledTimes(initial);
 });

@@ -50,6 +50,10 @@
 .bdiff-view[data-mode="split"][data-wrap="false"] .bdiff-grid {
   grid-template-columns: repeat(2, 1fr);
 }
+.bdiff-grid > :is(.bdiff-cell, .bdiff-filler, .bdiff-notice, .bdiff-hunk) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 22px;
+}
 .bdiff-line {
   display: flex;
   align-items: baseline;

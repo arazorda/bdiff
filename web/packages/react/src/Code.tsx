@@ -1,3 +1,5 @@
+"use client";
+
 import { rgbaToCss, type BdiffTheme, type DiffRow } from "@bdiff/core";
 import { memo, type ReactNode } from "react";
 

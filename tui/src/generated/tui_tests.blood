@@ -914,3 +914,49 @@ test "TUI marks outdated notes, previews PR review omissions and submits only on
     assert (send_key(mut s, mut kb, 115, terminal.MOD_CTRL) == .SubmitPrReview { reference: "42", event: .RequestChanges, body: "y" })
     assert s.overlay == .None && send_key(mut s, mut kb, terminal.KEY_ENTER, 0) == .None
 }
+
+test "directory notices and empty files count without losing later files or read errors" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, std.sys.Process.Test, std.tasks.Tasks.Deterministic, std.os.Libc } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b/empty")?
+        std.sys.Fs.make_dir_all("/b/item")?
+        std.sys.write_text("/a/item", "")?
+        std.sys.write_text("/a/gone", "")?
+        std.sys.write_text("/b/zero", "")?
+        std.sys.write_text("/b/zlast", "ok\n")?
+        std.sys.Fs.symlink(".", "/b/cycle")?
+        let target = bdiff_core.model.DiffTarget.DirPair { old_dir: "/a/", new_dir: "/b/", follow_symlinks: true }
+        for flag in ["--patch", "--stat", "--numstat", "-q"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert bdiff_tui.stdout.run_output("/", target, cli_options([flag.clone()])) == 1
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            for path in ["empty", "item", "gone", "zero", "cycle", "zlast"] {
+                assert text.contains(path)
+            }
+            assert !text.contains("//")
+            if flag == "--stat" { assert text.contains("6 files changed") }
+            if flag == "--patch" {
+                assert text.contains("Only in /b: empty") && text.contains("File types differ: /a/item and /b/item")
+            }
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Fs.symlink("missing", "/a/broken")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bdiff_tui.stdout.run_output("/", target, cli_options(["--stat"])) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("broken")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("zlast")
+    }
+}
+
+test "apply refuses symlink outputs and distinguishes I/O from patch errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/base", "a\n")?
+        std.sys.write_text("/patch", "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n")?
+        std.sys.Fs.symlink("/base", "/link")?
+        assert (bdiff_tui.apply.run_apply("/base", "/patch", .Output { path: "/link" }) == 2)
+        assert std.sys.Fs.read_link("/link")? == "/base" && std.sys.Fs.read_text("/base")? == "a\n"
+        assert bdiff_tui.apply.run_apply("/missing", "/patch", .Check) == 2
+        assert bdiff_tui.apply.run_apply("/base", "/missing", .Stdout) == 2
+        assert bdiff_tui.apply.run_apply("/base", "/base", .Check) == 1
+    }
+}

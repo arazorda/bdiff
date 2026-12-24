@@ -10,9 +10,9 @@ priv fn read_patch(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Std
     raw
 }
 
-priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
+priv fn report(message: str, code: u8 = 1) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("bdiff apply: ${message}")
-    1
+    code
 }
 
 pub fn run_apply(base_path: str, patch_path: str, mode: bdiff_shell.cli.ApplyMode) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -37,7 +37,15 @@ pub fn run_apply(base_path: str, patch_path: str, mode: bdiff_shell.cli.ApplyMod
                     .Err(err) => return report(bdiff_core.patch_apply.format_patch_error(err)),
                     .Ok(result) => {
                         match mode {
-                            .Output { path } => std.sys.Fs.write(path, result.into_vec())?,
+                            .Output { path } => {
+                                match (try std.sys.Fs.lstat(path)) {
+                                    .Ok(st) if st.kind is .Symlink => return report("refusing to replace symlink: ${path}", 2),
+                                    .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => (),
+                                    .Err(err) => fail err,
+                                    _ => (),
+                                }
+                                std.sys.Fs.write(path, result.into_vec())?
+                            }
                             .InPlace => std.sys.Fs.write(base_path, result.into_vec())?,
                             _ => std.sys.Stdio.write_out(result.view_of())?,
                         }
@@ -47,6 +55,6 @@ pub fn run_apply(base_path: str, patch_path: str, mode: bdiff_shell.cli.ApplyMod
         }
         0u8
     } catch {
-        std.sys.IoError { kind, path } => report("${path}: ${kind.message()}"),
+        std.sys.IoError { kind, path } => report("${path}: ${kind.message()}", 2),
     }
 }

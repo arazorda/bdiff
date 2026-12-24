@@ -14,6 +14,7 @@ pub struct CliOptions {
     pub color: std.sys.ColorMode = .Auto
     pub exit_code: bool = false
     pub theme_arg: str = ""
+    pub config_theme: bool = false
     pub show_line_numbers: bool = true
     pub tab_width: u64 = 4
     pub font_family: str = ""
@@ -140,10 +141,9 @@ priv fn parse_apply(args: Vec<str>) -> CliCmd {
     .Apply { base: positional[0].clone(), patch: positional[1].clone(), mode }
 }
 
-priv fn is_dir(path: str, follow: bool) -> bool needs { std.sys.Fs } {
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     try {
-        let actual = if follow { std.sys.Fs.resolve(path)? } else { path.clone() }
-        std.sys.Fs.lstat(actual)?.kind is std.sys.FileKind.Dir
+        std.sys.Fs.lstat(std.sys.Fs.resolve(path)?)?.kind is std.sys.FileKind.Dir
     } catch {
         std.sys.IoError { .. } => false,
     }
@@ -153,8 +153,8 @@ priv fn classify_target(move cmd: CliCmd) -> CliCmd needs { std.sys.Fs } {
     match cmd {
         .Run { target: .FilePair { old_path, new_path }, options } => {
             let follow = options.follow_symlinks
-            let a = is_dir(old_path, follow)
-            let b = is_dir(new_path, follow)
+            let a = is_dir(old_path)
+            let b = is_dir(new_path)
             if a != b { return .BadArgs { message: "cannot compare a directory with a file: ${old_path}, ${new_path}" } }
             if a {
                 return .Run { target: .DirPair { old_dir: old_path.clone(), new_dir: new_path.clone(), follow_symlinks: follow }, options: options.clone() }
@@ -186,7 +186,7 @@ pub fn resolve_args(args: Vec<str>, bin_name: str) -> CliCmd needs { std.sys.Fs,
             bdiff_core.prefs.UserPrefs {}
         }
     }
-    let opts = CliOptions { config_path: path, config_warning: warning, theme_arg: std.sys.Env.var_non_empty("BDIFF_THEME") ?? p.theme.clone(), view_mode: p.view_mode, wrap_lines: env_bool("BDIFF_WRAP_LINES", p.wrap_lines), show_line_numbers: env_bool("BDIFF_SHOW_LINE_NUMBERS", p.show_line_numbers), tab_width: p.tab_width, diff_opts: bdiff_core.model.DiffOpts { intraline_mode: p.intraline_mode }, font_family: p.font_family.clone(), font_size: p.font_size, sidebar_width: p.sidebar_width }
+    let opts = CliOptions { config_path: path, config_warning: warning, config_theme: !p.theme.is_empty() && std.sys.Env.var_non_empty("BDIFF_THEME").is_none(), theme_arg: std.sys.Env.var_non_empty("BDIFF_THEME") ?? p.theme.clone(), view_mode: p.view_mode, wrap_lines: env_bool("BDIFF_WRAP_LINES", p.wrap_lines), show_line_numbers: env_bool("BDIFF_SHOW_LINE_NUMBERS", p.show_line_numbers), tab_width: p.tab_width, diff_opts: bdiff_core.model.DiffOpts { intraline_mode: p.intraline_mode }, font_family: p.font_family.clone(), font_size: p.font_size, sidebar_width: p.sidebar_width }
     match std.sys.Env.var("BDIFF_VIEW_MODE") ?? "" {
         "split" => { opts.view_mode = .Split }
         "unified" => { opts.view_mode = .Unified }
@@ -405,6 +405,7 @@ pub fn parse_args(args: Vec<str>, bin_name: str, move opts: CliOptions = CliOpti
                     if i >= args.len() {
                         return .BadArgs { message: "${a} requires a theme name or path (run `${bin_name} --list-themes`)" }
                     }
+                    opts.config_theme = false
                     opts.theme_arg = args[i].clone()
                     i += 1
                     continue
@@ -446,6 +447,7 @@ pub fn parse_args(args: Vec<str>, bin_name: str, move opts: CliOptions = CliOpti
                         if val.is_empty() {
                             return .BadArgs { message: "--theme= requires a non-empty theme name or path" }
                         }
+                        opts.config_theme = false
                         opts.theme_arg = val.clone()
                         continue
                     }
@@ -535,8 +537,9 @@ pub fn format_help(bin_name: str, is_gui: bool) -> str {
         out.push("      default: write result to stdout. Choose one of the following options\n")
         out.push("      --check               validate and print a summary\n")
         out.push("      --preview             show the resulting unified diff\n")
-        out.push("      -o, --output <path>   write the result to a file\n")
-        out.push("      -i, --in-place        replace the base file atomically\n")
+        out.push("      -o, --output <path>   write the result to a file (refuses symlinks)\n")
+        out.push("      -i, --in-place        replace the base file atomically (refuses symlinks)\n")
+        out.push("      apply exits 0 on success, 1 for a rejected patch, 2 on I/O or usage errors.\n")
     }
     out.push("    ${bin_name} --list-themes               list built-in color themes\n")
     if !is_gui {
@@ -555,7 +558,7 @@ pub fn format_help(bin_name: str, is_gui: bool) -> str {
     out.push("    -u, --unified           start in unified diff view (default)\n")
     out.push("    -w, --wrap              enable soft line wrapping\n")
     out.push("    -L, --follow-symlinks   follow symbolic links in directory comparisons\n")
-    out.push("    --no-follow-symlinks    compare link targets as text (default)\n")
+    out.push("    --no-follow-symlinks    compare links inside directories as text (default)\n")
     out.push("    -W, --watch             reload directory and Git diffs on file changes\n")
     out.push("    -U N, -UN, --context=N  unchanged lines around each change (default 3)\n")
     out.push("    -Z, --ignore-trailing-space   ignore whitespace at line ends\n")
@@ -571,7 +574,7 @@ pub fn format_help(bin_name: str, is_gui: bool) -> str {
     out.push("    --font <family>         GUI monospace font family or path\n")
     out.push("    --font-size <pt>        GUI font size (8–32, default 13)\n")
     if !is_gui {
-        out.push("    --label TEXT            override old label, repeat for new label\n")
+        out.push("    --label TEXT            file pair or single-file patch only, repeat for new label\n")
         out.push("    --patch, --no-tui, --stdout   write a unified patch to stdout\n")
         out.push("    --format FORMAT         write unified, context, ed or rcs output\n")
         out.push("    -c, --context-format    write a context diff\n")
@@ -589,6 +592,9 @@ pub fn format_help(bin_name: str, is_gui: bool) -> str {
     out.push("  environment:\n")
     out.push("    BDIFF_CONFIG            overrides XDG_CONFIG_HOME/bdiff/config.json\n")
     out.push("    BDIFF_THEME             default theme name or VS Code JSON/JSONC path when --theme is unset\n")
+    out.push("    BDIFF_STATE_DIR         directory for saved review notes and viewed files\n")
+    out.push("    BDIFF_VIEW_MODE, BDIFF_WRAP_LINES, BDIFF_SHOW_LINE_NUMBERS\n")
+    out.push("    BDIFF_INTRALINE, BDIFF_TAB_WIDTH, BDIFF_FONT, BDIFF_FONT_SIZE\n")
     if !is_gui {
         out.push("\n  keys:\n")
         out.push("    ?                       floating keybinding help cheat sheet\n")
@@ -599,6 +605,7 @@ pub fn format_help(bin_name: str, is_gui: bool) -> str {
         out.push("    V / y / Esc             visual line-range select / copy lines (or file path) / clear\n")
         out.push("    v / ]v / U              toggle file viewed / next unviewed / unviewed-only filter\n")
         out.push("    c / M                   add/edit inline review note (single or visual range) / export Markdown\n")
+        out.push("    P                       submit a GitHub pull request review\n")
         out.push("    a / x                   stage current hunk (working tree) / unstage hunk (--staged)\n")
         out.push("    1 / 2 / 3               resolve active merge conflict (ours / theirs / both)\n")
         out.push("    Y                       copy current hunk (OSC 52)\n")
@@ -666,6 +673,17 @@ priv fn theme_fallback_name(path: str) -> str {
     let base = path[start..path.len()]
     let low = std.text.ascii_lower_str(path)
     if low.ends_with(".jsonc") && base.len() > 6 { base[0..(base.len() - 6)].clone() } else if low.ends_with(".json") && base.len() > 5 { base[0..(base.len() - 5)].clone() } else if base.is_empty() { "custom" } else { base.clone() }
+}
+
+pub fn startup_theme(mut options: CliOptions, bin_name: str) -> Result<(bdiff_core.highlight.Theme, bool), str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match resolve_theme_spec(options.theme_arg) {
+        .Err(msg) if options.config_theme => {
+            std.sys.Stdio.eprintln("${bin_name}: warning: ${msg}. Using auto theme.")
+            options.theme_arg = "auto"
+            resolve_theme_spec("auto")
+        }
+        result => move result,
+    }
 }
 
 /// Resolves `--theme` / `BDIFF_THEME` / `auto` into `(Theme, is_auto)`.

@@ -4,7 +4,7 @@ module bdiff_tui
 import bdiff_core.highlight (Theme)
 import bdiff_core.model (ParsedPatch)
 import bdiff_core.patch (parse_patch)
-import bdiff_core.review_session (ReviewStore, flush_review, open_review)
+import bdiff_core.review_session (ReviewStore, flush_review, open_review, verify_viewed)
 import bdiff_core.source (load_untracked_files, resolve_local_path)
 
 import bdiff_core.state (
@@ -25,7 +25,7 @@ import bdiff_shell.cli (
   configure_app,
   resolve_args,
   save_preferences,
-  resolve_theme_spec,
+  startup_theme,
   version_string,
 )
 
@@ -157,6 +157,8 @@ def run_effect(mut sh : ShellState, move eff : Effect) -> TuiAction
     .Reload ->
       reload_app_session(mut sh.app, sh.cwd, sh.backend, "Reloaded")
       TuiAction.Redraw
+  if bdiff_core.state.flush_pending_reload(mut sh.app) is .Reload then
+    reload_app_session(mut sh.app, sh.cwd, sh.backend, "Reloaded")
   flush_review(sh.reviews, mut sh.app)
   result
 
@@ -239,11 +241,13 @@ def run_tui_loop(
           run_effect(mut st, move eff)
         .PickOverlay { action } ->
           if action is .CycleTheme | .SetTheme { .. } then st.auto_theme = false
-          let _ = update(mut st.app, .CloseOverlay)
+          -- Run the picked action first, then release the deferred reload.
+          st.app.overlay = .None
           let eff = update(mut st.app, action)
           run_effect(mut st, move eff)
         .UntrackedLoaded { files } ->
           let added = merge_untracked_files(mut st.app, move files)
+          if added then verify_viewed(mut st.app, true)
           if added and not has_active_diff(st.app) and not st.app.session.files.is_empty() then
             load_file_into_app(mut st.app, st.app.selected_file)
           flush_review(st.reviews, mut st.app)
@@ -298,13 +302,15 @@ def run_stdin_patch(explicit : bool, options : CliOptions, move theme : Theme, a
   let raw = read_all_stdin()
   if raw.is_empty() then
     if explicit or Stdio.is_tty(1) then Stdio.eprintln("bdiff: no differences.")
-    else Stdio.eprintln("bdiff: requires an interactive terminal (TTY) to launch the TUI.")
+    else
+      Stdio.eprintln("bdiff: interactive terminal (TTY) required. Use --patch, --stat or --brief.")
+      return 2
     return 0
   let parsed = parse_patch("stdin", raw.view_of())
   let count = parsed.session.files.len()
   if not Stdio.is_tty(1) or (not Stdio.is_tty(0) and not try_reopen_stdin_tty()) then
-    Stdio.eprintln("bdiff: parsed ${count} file(s) from stdin, but an interactive terminal (TTY) is required for the TUI.")
-    return 0
+    Stdio.eprintln("bdiff: parsed ${count} file(s) from stdin, but an interactive terminal (TTY) is required for the TUI. Use --patch, --stat or --brief.")
+    return 2
   launch_patch(move parsed, options, move theme, auto_theme, cwd, "", .StaticPatch)
 
 def run_cli(args : Vec str) -> u8
@@ -327,7 +333,7 @@ def run_cli(args : Vec str) -> u8
       let cwd = Fs.resolve(".") ?? "."
       if options.output_mode != .Interactive then return run_output(cwd, target, options)
       if not options.config_warning.is_empty() then Stdio.eprintln("bdiff: warning: ${options.config_warning}")
-      let (resolved_theme, auto_theme) = case resolve_theme_spec(options.theme_arg) of
+      let (resolved_theme, auto_theme) = case startup_theme(mut options, "bdiff") of
         .Ok(pair) -> move pair
         .Err(msg) ->
           Stdio.eprintln("bdiff: ${msg}")
@@ -337,8 +343,8 @@ def run_cli(args : Vec str) -> u8
       if target is .WorkingTree and not Stdio.is_tty(0) then
         return run_stdin_patch(false, options, move resolved_theme, auto_theme, cwd)
       if not Stdio.is_tty(0) or not Stdio.is_tty(1) then
-        Stdio.eprintln("bdiff: requires an interactive terminal (TTY) to launch the TUI.")
-        return 0
+        Stdio.eprintln("bdiff: interactive terminal (TTY) required. Use --patch, --stat or --brief.")
+        return 2
       case open_initial_session(cwd, target, options) of
         .Err(msg) ->
           Stdio.eprintln("bdiff: ${msg}")

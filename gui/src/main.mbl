@@ -2,7 +2,7 @@
 module bdiff_gui
 
 import bdiff_core.patch (parse_patch)
-import bdiff_core.review_session (ReviewStore, flush_review, open_review)
+import bdiff_core.review_session (ReviewStore, flush_review, open_review, verify_viewed)
 import bdiff_core.source (load_untracked_files)
 
 import bdiff_core.state (
@@ -34,7 +34,7 @@ import bdiff_shell.cli (
   configure_app,
   resolve_args,
   save_preferences,
-  resolve_theme_spec,
+  startup_theme,
   version_string,
 )
 
@@ -222,6 +222,7 @@ pub def handle_msg(mut st : GuiState, move msg : UiMsg, mut cmds : Cmds UiMsg)
         case try load_untracked_files(root) of
           .Ok(files) ->
             let added = merge_untracked_files(mut st.app, move files)
+            if added then verify_viewed(mut st.app, true)
             if added and not has_active_diff(st.app) and not st.app.session.files.is_empty() then
               load_file_into_app(mut st.app, st.app.selected_file)
             if st.watching then st.watch_fp = watch_fingerprint(st.app)
@@ -235,7 +236,8 @@ pub def handle_msg(mut st : GuiState, move msg : UiMsg, mut cmds : Cmds UiMsg)
       st.chord = 0
       st.prefs.sub_scroll_y = 0.0
       st.wheel_x = 0.0
-      let _ = update(mut st.app, .CloseOverlay)
+      -- Run the picked action first, then release the deferred reload.
+      st.app.overlay = .None
       let eff = update(mut st.app, action)
       if action is .ToggleSidebar | .ResizeSidebar { .. } then sync_viewport(mut st)
       run_effect(mut st, move eff, mut cmds)
@@ -245,6 +247,8 @@ pub def handle_msg(mut st : GuiState, move msg : UiMsg, mut cmds : Cmds UiMsg)
       let eff = update(mut st.app, action)
       if action is .ToggleSidebar | .ResizeSidebar { .. } then sync_viewport(mut st)
       run_effect(mut st, move eff, mut cmds)
+  if bdiff_core.state.flush_pending_reload(mut st.app) is .Reload then
+    run_effect(mut st, .Reload, mut cmds)
   flush_review(st.reviews, mut st.app)
 
 def draw_gui(st : GuiState, mut v : View UiMsg) =
@@ -319,7 +323,7 @@ def run_cli(args : Vec str) -> u8
       2u8
     .Run { target, options } ->
       if not options.config_warning.is_empty() then Stdio.eprintln("bdiff-gui: warning: ${options.config_warning}")
-      let (theme, _) = case resolve_theme_spec(options.theme_arg) of
+      let (theme, _) = case startup_theme(mut options, "bdiff-gui") of
         .Ok(pair) -> move pair
         .Err(msg) ->
           Stdio.eprintln("bdiff-gui: ${msg}")

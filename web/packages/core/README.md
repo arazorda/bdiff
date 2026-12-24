@@ -22,7 +22,7 @@ const result = applyPatch("before\n", patch);
 if (!result.ok) console.warn(result.error, result.line);
 ```
 
-- `ignoreSpace` ignores whitespace, `ignoreCase` folds ASCII and `minimal` chooses the minimal diff algorithm. The native word comparison is the default. Set `intralineMode` to `"none"` to omit word highlights. A patch already defines its context.
+- `ignoreSpace` ignores whitespace, `ignoreCase` folds ASCII, `ignoreBlank` hides changes consisting only of blank lines, and `minimal` chooses the minimal diff algorithm. The native word comparison is the default. Set `intralineMode` to `"none"` to omit word highlights. A patch already defines its context.
 - `rows` contains unified lines. `splitRows` and `hunks` point into them with zero-based indices. Source lines and patch error lines start at one. Syntax and intraline intervals are half-open UTF-8 byte offsets. For non-ASCII text, slice encoded bytes before decoding.
 - `highlightCode` returns physical lines without terminators. An explicit language takes precedence over path detection. The 30 native language IDs include `plain` and the combined `ts/js` lexer.
 - `getBuiltInThemes()` and `getTheme(name)` return editable copies. Choose `pierre-dark`, `pierre-light`, `github-dark` or `catppuccin-mocha`. Convert packed colors with `rgbaToCss(value)`. Zero in a span means inherit.

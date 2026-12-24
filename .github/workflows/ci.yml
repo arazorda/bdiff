@@ -10,6 +10,25 @@ permissions:
   contents: read
 
 jobs:
+  web:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run test
+      - name: Verify the packaged WASM has no imports
+        run: |
+          bun -e '
+            const bytes = await Bun.file("packages/core/wasm/bdiff.wasm").arrayBuffer()
+            const imports = WebAssembly.Module.imports(new WebAssembly.Module(bytes))
+            if (imports.length) throw Error(JSON.stringify(imports))
+          '
+
   build:
     strategy:
       fail-fast: false
@@ -37,6 +56,7 @@ jobs:
         run: |
           blood build --release bdiff_tui.main -o bdiff
           ./bdiff --version
+          ./scripts/test-cli.sh
           if [ "$RUNNER_OS" = macOS ]; then
             blood build --release bdiff_gui.main -o bdiff-gui
             ./bdiff-gui --version
@@ -56,7 +76,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [build, web]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:

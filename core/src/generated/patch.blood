@@ -142,9 +142,10 @@ priv struct FileAcc {
     priv max_line: u64 = 0
     priv rows: Vec<bdiff_core.model.DiffRow> = []
     priv hunks: Vec<bdiff_core.model.HunkAnchor> = []
+    priv hunk_start: u64 = 0
 }
 
-priv fn flush_file(move acc: FileAcc, mut summaries: Vec<bdiff_core.model.FileSummary>, mut diffs: Vec<bdiff_core.model.LoadedFileDiff>) {
+priv fn flush_file(move acc: FileAcc, raw: [u8], mut summaries: Vec<bdiff_core.model.FileSummary>, mut diffs: Vec<bdiff_core.model.LoadedFileDiff>) {
     if !acc.active { return }
     let path = if !acc.new_path.is_empty() { acc.new_path.clone() } else { acc.old_path.clone() }
     if path.is_empty() { return }
@@ -169,7 +170,9 @@ priv fn flush_file(move acc: FileAcc, mut summaries: Vec<bdiff_core.model.FileSu
         }
     }
     if acc.has_old_hdr { loaded.labels = .Some((acc.old_label, acc.new_label)) }
-    if acc.is_binary { loaded.source_fingerprint = move acc.index_line }
+    if acc.is_binary { loaded.source_fingerprint = move acc.index_line } else if !loaded.hunks.is_empty() {
+        loaded.source_fingerprint = bdiff_core.review_store.digest(raw[acc.hunk_start..raw.len])
+    }
     summaries.push(bdiff_core.model.FileSummary { path, status, added: acc.added, deleted: acc.deleted, is_binary: acc.is_binary, old_mode: acc.old_mode, new_mode: acc.new_mode, old_path, similarity: acc.similarity })
     diffs.push(move loaded)
 }
@@ -186,6 +189,8 @@ pub fn parse_patch(title: str, raw: [u8]) -> bdiff_core.model.ParsedPatch {
     let new_left: u64 = 0
     let cursor = diff.patch_rows(raw)
     while cursor.next() is .Some(prow) {
+        let end = prow.raw().end
+        let patch_end = if end > 0 && raw[end - 1] == '\n' { end - 1 } else { end }
         if old_left > 0 || new_left > 0 {
             match prow {
                 .Context { .. } => {
@@ -203,7 +208,7 @@ pub fn parse_patch(title: str, raw: [u8]) -> bdiff_core.model.ParsedPatch {
                 let line = text.slice(raw)
                 if starts_with(line, b"diff --git ") {
                     git_headers = true
-                    flush_file(move acc, mut summaries, mut diffs)
+                    flush_file(move acc, raw[0..prow.raw().start], mut summaries, mut diffs)
                     let (old_p, new_p) = parse_diff_git_paths(line[11..line.len])
                     acc = FileAcc { active: true, old_path: old_p, new_path: new_p }
                 } else if acc.active && !acc.in_binary_body {
@@ -233,7 +238,7 @@ pub fn parse_patch(title: str, raw: [u8]) -> bdiff_core.model.ParsedPatch {
             }
             diff.PatchRow.OldFile { label, .. } => {
                 if acc.active && (acc.has_old_hdr || !acc.rows.is_empty() || acc.is_binary) {
-                    flush_file(move acc, mut summaries, mut diffs)
+                    flush_file(move acc, raw[0..prow.raw().start], mut summaries, mut diffs)
                     acc = FileAcc {}
                 }
                 acc.active = true
@@ -251,6 +256,7 @@ pub fn parse_patch(title: str, raw: [u8]) -> bdiff_core.model.ParsedPatch {
             }
             diff.PatchRow.HunkHeader { header, section, .. } => {
                 acc.active = true
+                if acc.hunks.is_empty() { acc.hunk_start = prow.raw().start }
                 old_left = header.a_count
                 new_left = header.b_count
                 if old_left > std.u64.MAX - header.a_start || new_left > std.u64.MAX - header.b_start { malformed = true }
@@ -264,21 +270,21 @@ pub fn parse_patch(title: str, raw: [u8]) -> bdiff_core.model.ParsedPatch {
                 if acc.active {
                     if old_line > acc.max_line { acc.max_line = old_line }
                     if new_line > acc.max_line { acc.max_line = new_line }
-                    acc.rows.push(bdiff_core.model.DiffRow { kind: .Context, old_line: .Some(old_line), new_line: .Some(new_line), text: std.text.from_utf8_lossy(text.slice(raw)) })
+                    acc.rows.push(bdiff_core.model.DiffRow { kind: .Context, old_line: .Some(old_line), new_line: .Some(new_line), text: std.text.from_utf8_lossy(text.slice(raw)), patch_start: text.start, patch_end })
                 }
             }
             diff.PatchRow.Delete { old_line, text, .. } => {
                 if acc.active {
                     acc.deleted += 1
                     if old_line > acc.max_line { acc.max_line = old_line }
-                    acc.rows.push(bdiff_core.model.DiffRow { kind: .Deleted, old_line: .Some(old_line), text: std.text.from_utf8_lossy(text.slice(raw)) })
+                    acc.rows.push(bdiff_core.model.DiffRow { kind: .Deleted, old_line: .Some(old_line), text: std.text.from_utf8_lossy(text.slice(raw)), patch_start: text.start, patch_end })
                 }
             }
             diff.PatchRow.Add { new_line, text, .. } => {
                 if acc.active {
                     acc.added += 1
                     if new_line > acc.max_line { acc.max_line = new_line }
-                    acc.rows.push(bdiff_core.model.DiffRow { kind: .Added, new_line: .Some(new_line), text: std.text.from_utf8_lossy(text.slice(raw)) })
+                    acc.rows.push(bdiff_core.model.DiffRow { kind: .Added, new_line: .Some(new_line), text: std.text.from_utf8_lossy(text.slice(raw)), patch_start: text.start, patch_end })
                 }
             }
             diff.PatchRow.NoNewline { .. } => {
@@ -286,10 +292,12 @@ pub fn parse_patch(title: str, raw: [u8]) -> bdiff_core.model.ParsedPatch {
             }
         }
     }
-    flush_file(move acc, mut summaries, mut diffs)
+    flush_file(move acc, raw, mut summaries, mut diffs)
     if old_left > 0 || new_left > 0 || raw.len > 0 && summaries.is_empty() { malformed = true }
     let target: bdiff_core.model.DiffTarget = if title == "stdin" { .PatchStdin } else { .PatchFile { path: title.clone() } }
-    bdiff_core.model.ParsedPatch { session: bdiff_core.model.DiffSession { title: title.clone(), repo_root: "", target, files: summaries }, diffs, malformed, git_headers }
+    let bytes = std.bytes.Bytes.with_capacity(raw.len)
+    bytes.push_bytes(raw)
+    bdiff_core.model.ParsedPatch { raw: bytes.into_vec(), session: bdiff_core.model.DiffSession { title: title.clone(), repo_root: "", target, files: summaries }, diffs, malformed, git_headers }
 }
 
 priv fn parse_pr_title_inner(json_text: str, fallback_ref: str) -> str fails { std.json.Bad } {

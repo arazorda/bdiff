@@ -209,3 +209,33 @@ test "pending untracked files keep their notes and marks until discovery complet
     assert loading.notes.is_empty() and loading.review_dirty
     flush_review(store, mut loading)
     assert load_review(store.dir, store.key) == .Some(PersistedReview { session_key = store.key.clone() })
+
+test "expanded context and whitespace filtering keep anchors on the same source line" =
+  let before = "top\nsecond\nthird\nold\n"
+  let after = "top\nsecond\nthird\nnew\n"
+  let d = bdiff_core.diff_view.build_file_diff("a", before, after, 0)
+  assert bdiff_core.diff_view.expand_gap(mut d, 0, 10)
+  let notes : Vec ReviewNote = [
+    ReviewNote { file_path = "a", old_line = .Some(1), new_line = .Some(1), anchor_text = "top", body = "context" },
+    ReviewNote { file_path = "a", old_line = .Some(4), anchor_text = "old", body = "old side" },
+  ]
+  assert not reconcile_notes(mut notes, d)
+  let collapsed = bdiff_core.diff_view.build_file_diff("a", before, after, 0)
+  assert not reconcile_notes(mut notes, collapsed)
+  let hidden = bdiff_core.diff_view.build_file_diff_with("a", before, "top\nsecond\nthird\no ld\n", 0, bdiff_core.model.DiffOpts { space = .IgnoreAll })
+  assert hidden.hunks.is_empty() and not reconcile_notes(mut notes, hidden)
+  let shifted = LoadedFileDiff { path = "a", rows = [DiffRow.context(7, 1, "top"), DiffRow.context(4, 8, "old")] }
+  assert not reconcile_notes(mut notes, shifted)
+  let changed = bdiff_core.diff_view.build_file_diff("a", before, "different\nsecond\nthird\nnew\n", 0)
+  assert reconcile_notes(mut notes, changed) and notes[0].outdated and not notes[1].outdated
+
+test "notes written before submission tracking remain readable" =
+  let json = "{\"schema_version\":1,\"session_key\":\"key\",\"viewed_files\":[],\"notes\":[{\"file_path\":\"a\",\"body\":\"hello\",\"new_line\":1}]}"
+  let assert .Some(review) = parse_review(json)
+  assert not review.notes[0].submitted
+
+test "viewed patch fingerprints distinguish changes hidden by display decoding" =
+  let raw = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-before\n+after\n"
+  let lf = bdiff_core.patch.parse_patch("diff", raw)
+  let crlf = bdiff_core.patch.parse_patch("diff", raw.replace("+after\n", "+after\r\n"))
+  assert file_fingerprint(lf.diffs[0]) != file_fingerprint(crlf.diffs[0])

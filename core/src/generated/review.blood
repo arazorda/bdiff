@@ -374,7 +374,13 @@ priv fn comment_start(n: bdiff_core.model.ReviewNote) -> u64 {
 
 priv fn can_post(n: bdiff_core.model.ReviewNote) -> bool {
     let start = comment_start(n)
-    !n.outdated && !n.file_path.is_empty() && !n.body.trim().is_empty() && start > 0 && (n.end_line ?? start) >= start
+    !n.submitted && !n.outdated && !n.file_path.is_empty() && !n.body.trim().is_empty() && start > 0 && (n.end_line ?? start) >= start
+}
+
+pub fn mark_submitted(mut notes: Vec<bdiff_core.model.ReviewNote>) {
+    for note in mut notes {
+        if can_post(note) { note.submitted = true }
+    }
 }
 
 pub fn comment_count(notes: Vec<bdiff_core.model.ReviewNote>) -> u64 {

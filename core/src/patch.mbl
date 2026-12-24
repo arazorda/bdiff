@@ -133,8 +133,9 @@ record FileAcc
   max_line       : u64 = 0
   rows           : Vec DiffRow = []
   hunks          : Vec HunkAnchor = []
+  hunk_start     : u64 = 0
 
-def flush_file(move acc : FileAcc, mut summaries : Vec FileSummary, mut diffs : Vec LoadedFileDiff) =
+def flush_file(move acc : FileAcc, raw : [u8], mut summaries : Vec FileSummary, mut diffs : Vec LoadedFileDiff) =
   if not acc.active then return
   let path = if not acc.new_path.is_empty() then acc.new_path.clone() else acc.old_path.clone()
   if path.is_empty() then return
@@ -160,6 +161,9 @@ def flush_file(move acc : FileAcc, mut summaries : Vec FileSummary, mut diffs : 
       LoadedFileDiff { path = path.clone(), is_binary = false, added = acc.added, deleted = acc.deleted, max_line = acc.max_line, rows, split_rows, hunks }
   if acc.has_old_hdr then loaded.labels = .Some((acc.old_label, acc.new_label))
   if acc.is_binary then loaded.source_fingerprint = move acc.index_line
+  else if not loaded.hunks.is_empty() then
+    -- A viewed mark must distinguish hunks whose display strings coincide.
+    loaded.source_fingerprint = bdiff_core.review_store.digest(raw[acc.hunk_start..raw.len])
   summaries.push(FileSummary {
     path,
     status,
@@ -187,6 +191,8 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
   let new_left : u64 = 0
   let cursor = patch_rows(raw)
   while cursor.next() is .Some(prow)
+    let end = prow.raw().end
+    let patch_end = if end > 0 and raw[end - 1] == '\n' then end - 1 else end
     if old_left > 0 or new_left > 0 then
       case prow of
         .Context { .. } ->
@@ -201,7 +207,7 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
         let line = text.slice(raw)
         if starts_with(line, b"diff --git ") then
           git_headers = true
-          flush_file(move acc, mut summaries, mut diffs)
+          flush_file(move acc, raw[0..prow.raw().start], mut summaries, mut diffs)
           let (old_p, new_p) = parse_diff_git_paths(line[11..line.len])
           acc = FileAcc { active = true, old_path = old_p, new_path = new_p }
         else if acc.active and not acc.in_binary_body then
@@ -233,7 +239,7 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
             acc.in_binary_body = true
       PatchRow.OldFile { label, .. } ->
         if acc.active and (acc.has_old_hdr or not acc.rows.is_empty() or acc.is_binary) then
-          flush_file(move acc, mut summaries, mut diffs)
+          flush_file(move acc, raw[0..prow.raw().start], mut summaries, mut diffs)
           acc = FileAcc {}
         acc.active = true
         acc.has_old_hdr = true
@@ -250,6 +256,7 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
         else acc.new_path = strip_side_prefix(lbl, "b/")
       PatchRow.HunkHeader { header, section, .. } ->
         acc.active = true
+        if acc.hunks.is_empty() then acc.hunk_start = prow.raw().start
         old_left = header.a_count
         new_left = header.b_count
         if old_left > std.u64.MAX - header.a_start or new_left > std.u64.MAX - header.b_start then malformed = true
@@ -262,23 +269,26 @@ pub def parse_patch(title : str, raw : [u8]) -> ParsedPatch =
         if acc.active then
           if old_line > acc.max_line then acc.max_line = old_line
           if new_line > acc.max_line then acc.max_line = new_line
-          acc.rows.push(DiffRow { kind = .Context, old_line = .Some(old_line), new_line = .Some(new_line), text = from_utf8_lossy(text.slice(raw)) })
+          acc.rows.push(DiffRow { kind = .Context, old_line = .Some(old_line), new_line = .Some(new_line), text = from_utf8_lossy(text.slice(raw)), patch_start = text.start, patch_end })
       PatchRow.Delete { old_line, text, .. } ->
         if acc.active then
           acc.deleted += 1
           if old_line > acc.max_line then acc.max_line = old_line
-          acc.rows.push(DiffRow { kind = .Deleted, old_line = .Some(old_line), text = from_utf8_lossy(text.slice(raw)) })
+          acc.rows.push(DiffRow { kind = .Deleted, old_line = .Some(old_line), text = from_utf8_lossy(text.slice(raw)), patch_start = text.start, patch_end })
       PatchRow.Add { new_line, text, .. } ->
         if acc.active then
           acc.added += 1
           if new_line > acc.max_line then acc.max_line = new_line
-          acc.rows.push(DiffRow { kind = .Added, new_line = .Some(new_line), text = from_utf8_lossy(text.slice(raw)) })
+          acc.rows.push(DiffRow { kind = .Added, new_line = .Some(new_line), text = from_utf8_lossy(text.slice(raw)), patch_start = text.start, patch_end })
       PatchRow.NoNewline { .. } ->
         if not acc.rows.is_empty() then acc.rows[acc.rows.len() - 1].no_newline = true
-  flush_file(move acc, mut summaries, mut diffs)
+  flush_file(move acc, raw, mut summaries, mut diffs)
   if old_left > 0 or new_left > 0 or (raw.len > 0 and summaries.is_empty()) then malformed = true
   let target : DiffTarget = if title == "stdin" then .PatchStdin else .PatchFile { path = title.clone() }
+  let bytes = Bytes.with_capacity(raw.len)
+  bytes.push_bytes(raw)
   ParsedPatch {
+    raw = bytes.into_vec(),
     session = DiffSession { title = title.clone(), repo_root = "", target, files = summaries },
     diffs,
     malformed,

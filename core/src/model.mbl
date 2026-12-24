@@ -54,6 +54,8 @@ pub def FileStatus.badge(status : FileStatus) -> str =
     .Untracked   -> "?"
     .Conflicted  -> "U"
 
+pub data NoticeKind = EmptyDir | TypeChanged | SymlinkCycle | Unreadable | NestedRepo | Binary | Info deriving Copy, Eq, Show
+
 --- Metadata for one changed file in a session. Heavy blob diffing happens lazily per file.
 pub record FileSummary
   pub path       : str
@@ -69,6 +71,7 @@ pub record FileSummary
   pub similarity : u8 = 0
   pub viewed     : bool = false
   pub notice     : str = ""
+  pub notice_kind : NoticeKind = .Info
   deriving Eq, Show
 
 --- Visual role of one rendered row inside a loaded file diff.
@@ -161,6 +164,9 @@ pub record DiffRow
   pub intraline  : Vec IntralineSpan = []
   pub gap_idx    : Option u64 = .None
   pub no_newline : bool = false
+  -- Body bytes in ParsedPatch.raw, excluding the marker and LF but retaining CR.
+  pub patch_start : u64 = 0
+  pub patch_end : u64 = 0
   deriving Eq, Show
 
 pub def DiffRow.hunk_header(text : str) -> DiffRow =
@@ -194,6 +200,7 @@ pub record ReviewNote
   pub body      : str
   pub anchor_text : str = ""
   pub outdated  : bool = false
+  pub submitted : bool = false
   deriving Eq, Show, std.Json
 
 --- Index entry pointing to a hunk header row inside `LoadedFileDiff.rows` and `split_rows`.
@@ -209,6 +216,7 @@ pub record HunkAnchor
 pub record LoadedFileDiff
   pub intraline_mode : IntralineMode = .Word
   pub path        : str
+  pub notice_kind : NoticeKind = .Info
   pub labels      : Option (str, str) = .None
   pub lang_name   : str = ""
   pub is_binary   : bool = false
@@ -228,9 +236,10 @@ pub record LoadedFileDiff
   pub conflicts   : Vec ConflictBlock = []
   deriving Eq, Show
 
-pub def LoadedFileDiff.notice(path, message : str) -> LoadedFileDiff =
+pub def LoadedFileDiff.notice(path, message : str, kind : NoticeKind = .Info) -> LoadedFileDiff =
   LoadedFileDiff {
     path = path.clone(),
+    notice_kind = kind,
     rows = [DiffRow { kind = .Notice, text = message.clone() }],
     split_rows = [.Full { row_idx = 0 }],
   }
@@ -239,6 +248,7 @@ pub def LoadedFileDiff.binary(path : str) -> LoadedFileDiff =
   LoadedFileDiff {
     path = path.clone(),
     is_binary = true,
+    notice_kind = .Binary,
     rows = [DiffRow { kind = .Notice, text = "Binary files differ" }],
     split_rows = [.Full { row_idx = 0 }],
   }
@@ -299,6 +309,7 @@ pub record ParsedPatch
   pub diffs       : Vec LoadedFileDiff = []
   pub malformed   : bool = false
   pub git_headers : bool = false
+  pub raw         : Vec u8 = []
   deriving Eq, Show
 
 test "rgba round-trips channels" =

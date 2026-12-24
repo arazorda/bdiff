@@ -144,3 +144,28 @@ test "Git patches keep mode-only and subsequent content changes in separate file
     assert parsed.session.files.len() == 2 && parsed.session.files[0].new_mode == 0o100755
     assert parsed.session.files[1].path == "y" && parsed.session.files[1].added == 1
 }
+
+test "parsed patch re-emission preserves CR-only edits and invalid UTF-8 bytes" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-x\r\n-")
+    raw.push_byte(0xe9)
+    raw.push_str("\n+x\n+")
+    raw.push_byte(0xe8)
+    raw.push_str("\n")
+    let parsed = bdiff_core.patch.parse_patch("stdin", raw.view_of())
+    assert !parsed.malformed
+    let out = bdiff_core.format_out.Output { mode: .Patch { format: .Unified } }
+    out.append_patch(parsed, bdiff_core.model.DiffOpts {})
+    assert out.files == 1 && out.deleted == 2 && out.added == 2
+    assert std.bytes.eq(out.bytes.view_of(), raw.view_of())
+}
+
+test "Git kind replacements emit complete delete and add patches even for equal bytes" {
+    let out = bdiff_core.format_out.Output { mode: .Patch { format: .Unified } }
+    let f = bdiff_core.model.FileSummary { path: "f", status: .TypeChanged, old_mode: 0o120000, new_mode: 0o100755 }
+    out.append_file(.WorkingTree, f, "target", "target", bdiff_core.model.DiffOpts {})
+    let text = std.text.from_utf8_lossy(out.bytes.view_of())
+    assert out.files == 1 && out.added == 1 && out.deleted == 1
+    assert text.contains("deleted file mode 120000\n--- a/f\n+++ /dev/null")
+    assert text.contains("new file mode 100755\n--- /dev/null\n+++ b/f")
+}

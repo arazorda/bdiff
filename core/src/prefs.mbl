@@ -107,6 +107,12 @@ pub def load_prefs(path : str) -> Result UserPrefs str
     .Ok(p) -> .Ok(move p)
     .Err(msg) -> .Err("invalid config '${path}': ${msg}")
 
+def saved_file(value : str) -> str
+  needs Fs =
+  if not value.is_empty() and not std.path.is_abs_in(std.path.host_flavor(), value) then
+    if (try Fs.resolve(value)) is .Ok(path) and (try Fs.lstat(path)) is .Ok(st) and st.kind is .File then return path
+  value.clone()
+
 pub def save_prefs(path : str, p : UserPrefs) -> Result () str
   needs Fs =
   if path.is_empty() then return .Err("No config path available. Set BDIFF_CONFIG or HOME")
@@ -116,7 +122,10 @@ pub def save_prefs(path : str, p : UserPrefs) -> Result () str
       NotFound { .. } -> .None
   try
     if parent is .Some(dir) and not dir.is_empty() then Fs.make_dir_all(dir)?
-    Fs.write_atomic(path, prefs_json(p))?
+    let saved = p.clone()
+    if p.theme != "auto" and bdiff_core.highlight.builtin_theme(p.theme).is_none() then saved.theme = saved_file(p.theme)
+    saved.font_family = saved_file(p.font_family)
+    Fs.write_atomic(path, prefs_json(saved))?
     .Ok(())
   catch
     IoError { kind, .. } -> .Err("cannot save config '${path}': ${kind.message()}")

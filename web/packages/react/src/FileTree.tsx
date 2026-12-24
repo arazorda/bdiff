@@ -1,3 +1,5 @@
+"use client";
+
 import { useMemo, useState } from "react";
 import { parsePatch, type FileDiff } from "@bdiff/core";
 import { DiffViewer, type ViewerOptions } from "./DiffViewer.js";

@@ -1,7 +1,21 @@
-import { Fragment, useMemo, useRef, useState, type CSSProperties } from "react";
+"use client";
+
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import {
   diffFiles,
   parsePatch,
+  type BdiffTheme,
   type DiffOptions,
   type DiffRow,
   type FileDiff,
@@ -51,10 +65,36 @@ export function DiffViewer(props: DiffViewerProps) {
       const { files } = parsePatch(patch);
       return path === undefined ? files[0] : files.find((f) => f.path === path);
     }
-    return diffFiles({ ...options, path: path!, oldText: oldText!, newText: newText! });
+    return diffFiles({
+      ...options,
+      path: path!,
+      oldText: oldText!,
+      newText: newText!,
+    });
   }, [file, path, patch, oldText, newText, options]);
+  // Reset stateful children (including custom composers) on a new revision.
+  // Recreating an equivalent options object or recoloring a diff is harmless.
+  const [previous, setPrevious] = useState({ diff, revision: 0 });
+  if (previous.diff !== diff) {
+    const before = previous.diff;
+    const unchanged =
+      before &&
+      diff &&
+      before.path === diff.path &&
+      before.rows.length === diff.rows.length &&
+      before.rows.every((r, i) => {
+        const next = diff.rows[i];
+        return (
+          r.kind === next.kind &&
+          r.oldLine === next.oldLine &&
+          r.newLine === next.newLine &&
+          r.text === next.text
+        );
+      });
+    setPrevious({ diff, revision: previous.revision + (unchanged ? 0 : 1) });
+  }
   if (!diff) return <div role="status">No matching file in patch</div>;
-  return <FileView key={diff.path} file={diff} options={props} />;
+  return <FileView key={previous.revision} file={diff} options={props} />;
 }
 
 function FileView({ file, options }: { file: FileDiff; options: ViewerOptions }) {
@@ -68,7 +108,7 @@ function FileView({ file, options }: { file: FileDiff; options: ViewerOptions })
     onSelectRange,
     onHunkClick,
     onExpandContext,
-    notes = [],
+    notes,
     className = "",
     style,
     fontFamily,
@@ -86,13 +126,19 @@ function FileView({ file, options }: { file: FileDiff; options: ViewerOptions })
   const lastSelection = useRef<LineRange | null>(null);
   const [dismissed, setDismissed] = useState<string>();
   const selectionKey = range ? [range.side, range.startLine, range.endLine].join("-") : undefined;
-  const headers = new Map(hunks.map((h) => [h.rowIdx, h]));
-  const byLine = new Map<string, typeof notes>();
-  for (const note of notes) {
-    if (note.range.path !== path) continue;
-    const key = note.range.side + note.range.endLine;
-    byLine.set(key, [...(byLine.get(key) ?? []), note]);
-  }
+  const headers = useMemo(() => new Map(hunks.map((h) => [h.rowIdx, h])), [hunks]);
+  const byLine = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof notes>>();
+    for (const note of notes ?? []) {
+      if (note.range.path !== path) continue;
+      const key = note.range.side + note.range.endLine;
+      map.set(key, [...(map.get(key) ?? []), note]);
+    }
+    return map;
+  }, [notes, path]);
+  const [focus, setFocus] = useState<string>();
+  const active = focus?.startsWith(viewMode) ? focus : undefined;
+  let first = true;
 
   function select(row: DiffRow, side: Side, shift: boolean) {
     const line = side === "old" ? row.oldLine : row.newLine;
@@ -122,6 +168,16 @@ function FileView({ file, options }: { file: FileDiff; options: ViewerOptions })
     onLineClick?.(row, single);
     onSelectRange?.(next);
   }
+
+  // Keep one callback for every row while reading the latest controlled range
+  // and event handlers from the committed render.
+  const selection = useRef(select);
+  useLayoutEffect(() => {
+    selection.current = select;
+  });
+  const onSelect = useCallback((row: DiffRow, side: Side, shift: boolean) => {
+    selection.current(row, side, shift);
+  }, []);
 
   function cell(index: number | null, side?: Side) {
     if (index === null) return <div className="bdiff-filler" data-side={side} aria-hidden="true" />;
@@ -157,7 +213,6 @@ function FileView({ file, options }: { file: FileDiff; options: ViewerOptions })
         </div>
       );
     const primary = side ?? (newLine === null ? "old" : "new");
-    const line = primary === "old" ? oldLine : newLine;
     const selectedLine =
       range?.path === path && (!side || side === range.side)
         ? range.side === "old"
@@ -169,66 +224,42 @@ function FileView({ file, options }: { file: FileDiff; options: ViewerOptions })
       selectedLine !== null &&
       selectedLine >= range.startLine &&
       selectedLine <= range.endLine;
-    const attached = [
-      ...(!side || side === "old" ? (byLine.get("old" + oldLine) ?? []) : []),
-      ...(!side || side === "new" ? (byLine.get("new" + newLine) ?? []) : []),
-    ];
+    const oldNotes = side !== "new" ? byLine.get("old" + oldLine) : undefined;
+    const newNotes = side !== "old" ? byLine.get("new" + newLine) : undefined;
+    const id = viewMode + index + primary;
+    const tabbable = active === undefined ? first : id === active;
+    first = false;
     return (
-      <div
-        className="bdiff-cell"
-        data-side={side}
-        data-kind={kind}
-        data-selected={selected || undefined}
-      >
-        <div
-          className="bdiff-line"
-          role="button"
-          tabIndex={0}
-          aria-pressed={!!selected}
-          aria-label={`${primary} line ${line}: ${row.text}`}
-          onClick={(e) => select(row, primary, e.shiftKey)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              select(row, primary, e.shiftKey);
-            }
-          }}
-        >
-          {showLineNumbers && side !== "new" && (
-            <span
-              className="bdiff-number"
-              onClick={(e) => {
-                if (oldLine !== null) {
-                  e.stopPropagation();
-                  select(row, "old", e.shiftKey);
-                }
-              }}
-            >
-              {oldLine}
-            </span>
-          )}
-          {showLineNumbers && side !== "old" && <span className="bdiff-number">{newLine}</span>}
-          <span className="bdiff-sign" aria-hidden="true">
-            {kind === "added" ? "+" : kind === "deleted" ? "−" : " "}
-          </span>
-          <Code row={row} theme={theme} />
-        </div>
-        {attached.map((note) => (
-          <Annotation key={note.id} note={note} options={options} />
-        ))}
-        {range && selectionKey !== dismissed && selectedLine === range.endLine && (
-          <Composer
-            key={selectionKey}
-            range={range}
-            options={options}
-            cancel={() => setDismissed(selectionKey)}
-          />
-        )}
-      </div>
+      <LineCell
+        row={row}
+        side={side}
+        theme={theme}
+        showLineNumbers={showLineNumbers}
+        selected={!!selected}
+        id={id}
+        active={tabbable}
+        setFocus={setFocus}
+        onSelect={onSelect}
+        oldNotes={oldNotes}
+        newNotes={newNotes}
+        annotations={oldNotes || newNotes ? options : undefined}
+        composer={
+          range && selectionKey !== dismissed && selectedLine === range.endLine ? (
+            <Composer
+              key={selectionKey}
+              range={range}
+              options={options}
+              cancel={() => setDismissed(selectionKey)}
+            />
+          ) : null
+        }
+      />
     );
   }
 
-  const variables = { "--bdiff-digits": `${Math.max(2, String(file.maxLine).length)}ch` };
+  const variables = {
+    "--bdiff-digits": `${Math.max(2, String(file.maxLine).length)}ch`,
+  };
   return (
     <section
       className={`bdiff bdiff-view ${className}`}
@@ -264,3 +295,114 @@ function FileView({ file, options }: { file: FileDiff; options: ViewerOptions })
     </section>
   );
 }
+
+function moveFocus(event: KeyboardEvent<HTMLDivElement>) {
+  const { key, currentTarget } = event;
+  if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
+  event.preventDefault();
+  const cell = currentTarget.parentElement!;
+  const backward = key === "ArrowUp" || key === "ArrowLeft" || key === "End";
+  const step = (el: Element) => (backward ? el.previousElementSibling : el.nextElementSibling);
+  let next =
+    key === "Home"
+      ? cell.parentElement!.firstElementChild
+      : key === "End"
+        ? cell.parentElement!.lastElementChild
+        : step(cell);
+  while (next) {
+    const line = next.querySelector<HTMLElement>(".bdiff-line");
+    if (line) {
+      line.focus();
+      break;
+    }
+    next = step(next);
+  }
+}
+
+interface LineCellProps {
+  row: DiffRow;
+  side?: Side;
+  theme: BdiffTheme;
+  showLineNumbers: boolean;
+  selected: boolean;
+  id: string;
+  active: boolean;
+  setFocus: (id: string) => void;
+  onSelect: (row: DiffRow, side: Side, shift: boolean) => void;
+  oldNotes?: AnnotationProps["notes"];
+  newNotes?: AnnotationProps["notes"];
+  annotations?: AnnotationProps;
+  composer: ReactNode;
+}
+
+const LineCell = memo(function LineCell({
+  row,
+  side,
+  theme,
+  showLineNumbers,
+  selected,
+  id,
+  active,
+  setFocus,
+  onSelect,
+  oldNotes,
+  newNotes,
+  annotations,
+  composer,
+}: LineCellProps) {
+  const { kind, oldLine, newLine } = row;
+  const primary = side ?? (newLine === null ? "old" : "new");
+  const line = primary === "old" ? oldLine : newLine;
+  return (
+    <div
+      className="bdiff-cell"
+      data-side={side}
+      data-kind={kind}
+      data-selected={selected || undefined}
+    >
+      <div
+        className="bdiff-line"
+        role="button"
+        tabIndex={active ? 0 : -1}
+        onFocus={() => setFocus(id)}
+        aria-pressed={!!selected}
+        aria-label={`${primary} line ${line}: ${row.text}`}
+        onClick={(e) => {
+          setFocus(id);
+          onSelect(row, primary, e.shiftKey);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onSelect(row, primary, e.shiftKey);
+          } else moveFocus(e);
+        }}
+      >
+        {showLineNumbers && side !== "new" && (
+          <span
+            className="bdiff-number"
+            onClick={(e) => {
+              if (oldLine !== null) {
+                e.stopPropagation();
+                setFocus(id);
+                onSelect(row, "old", e.shiftKey);
+              }
+            }}
+          >
+            {oldLine}
+          </span>
+        )}
+        {showLineNumbers && side !== "old" && <span className="bdiff-number">{newLine}</span>}
+        <span className="bdiff-sign" aria-hidden="true">
+          {kind === "added" ? "+" : kind === "deleted" ? "−" : " "}
+        </span>
+        <Code row={row} theme={theme} />
+      </div>
+      {annotations &&
+        [...(oldNotes ?? []), ...(newNotes ?? [])].map((note) => (
+          <Annotation key={note.id} note={note} options={annotations} />
+        ))}
+      {composer}
+    </div>
+  );
+});

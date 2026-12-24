@@ -1,7 +1,7 @@
 --- Versioned local review snapshots. Only directory resolution and file I/O need capabilities.
 module bdiff_core.review_store
 
-import bdiff_core.model (DiffSession, LoadedFileDiff, ReviewNote)
+import bdiff_core.model (DiffSession, FileSummary, LoadedFileDiff, ReviewNote)
 import git (ObjectFormat, ObjectKind, Oid)
 import std.sys (Env, Fs, IoError)
 
@@ -27,7 +27,7 @@ pub def parse_review(text : str) -> Option PersistedReview =
     .Ok(r) if not r.session_key.is_empty() -> .Some(move r)
     _ -> .None
 
-def digest(bytes : [u8]) -> str =
+pub def digest(bytes : [u8]) -> str =
   Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, bytes).to_hex()
 
 --- Encode components separately so paths and revisions containing delimiters cannot alias.
@@ -96,25 +96,45 @@ pub def file_fingerprint(d : LoadedFileDiff) -> str =
     data.push_str(row.text)
   digest(data.view_of())
 
+pub def mark_prefix(f : FileSummary) -> str =
+  if f.old_mode == 0 and f.new_mode == 0 and f.status == .Modified then return ""
+  "${f.status.badge()}:${f.old_mode}:${f.new_mode}:${f.old_path ?? ""}:"
+
+--- Older snapshots stored only the content digest.
+pub def matches_mark(saved, prefix, content : str) -> bool =
+  not content.is_empty() and (saved == content or saved == "${prefix}${content}")
+
 --- Returns true when an old mark was invalidated.
-pub def reconcile_viewed(mut entries : Vec ViewedEntry, loaded : LoadedFileDiff) -> bool =
+pub def reconcile_viewed(mut entries : Vec ViewedEntry, loaded : LoadedFileDiff, prefix : str = "") -> bool =
   for i in 0u64..entries.len()
     if entries[i].path == loaded.path then
-      if entries[i].fingerprint == file_fingerprint(loaded) then return false
+      if matches_mark(entries[i].fingerprint, prefix, file_fingerprint(loaded)) then return false
       entries = [e.clone() for e in entries if e.path != loaded.path]
       return true
+  false
+
+def matches_anchor(note : ReviewNote, loaded : LoadedFileDiff) -> bool =
+  -- Context notes post to the right side. A change in the opposite side's
+  -- coordinates (or in the amount of visible context) cannot move that anchor.
+  let right = note.new_line.is_some()
+  let line = note.new_line ?? (note.old_line ?? 0)
+  if line == 0 then return false
+  if not loaded.new_offsets.is_empty() or not loaded.old_offsets.is_empty() then
+    if right then
+      return line < loaded.new_offsets.len() and (note.anchor_text.is_empty() or
+        note.anchor_text == bdiff_core.diff_view.display_line_at(loaded.raw_new.view_of(), loaded.new_offsets, line - 1))
+    return line < loaded.old_offsets.len() and (note.anchor_text.is_empty() or
+      note.anchor_text == bdiff_core.diff_view.display_line_at(loaded.raw_old.view_of(), loaded.old_offsets, line - 1))
+  for row in loaded.rows
+    let coord = if right then row.new_line else row.old_line
+    if coord == .Some(line) and (note.anchor_text.is_empty() or note.anchor_text == row.text) then return true
   false
 
 pub def reconcile_notes(mut notes : Vec ReviewNote, loaded : LoadedFileDiff) -> bool =
   let changed = false
   for note in mut notes
     if note.file_path != loaded.path then continue
-    let found = for row in loaded.rows
-      if row.old_line.is_none() and row.new_line.is_none() then continue
-      if row.old_line == note.old_line and row.new_line == note.new_line and
-         (note.anchor_text.is_empty() or note.anchor_text == row.text) then break true
-    else false
-    let stale = not found
+    let stale = not matches_anchor(note, loaded)
     if note.outdated != stale then
       note.outdated = stale
       changed = true

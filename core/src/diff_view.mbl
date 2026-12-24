@@ -496,7 +496,11 @@ pub def build_file_diff_with(path : str, old_bytes, new_bytes : [u8], context : 
   let st = if opts.ignore_blank then cmp.visible_stats(old_bytes, new_bytes) else stats(cmp.edits.view_of())
   if st.added == 0 and st.deleted == 0 then
     let d = LoadedFileDiff.notice(path, "No text differences")
-    d.source_fingerprint = content_fingerprint(old_bytes, new_bytes)
+    -- Filters can hide every edit while review anchors still refer to real lines.
+    d.raw_old = to_owned_vec(old_bytes)
+    d.raw_new = to_owned_vec(new_bytes)
+    d.old_offsets = compute_line_offsets(old_bytes)
+    d.new_offsets = compute_line_offsets(new_bytes)
     return d
   let old_offsets = compute_line_offsets(old_bytes)
   let new_offsets = compute_line_offsets(new_bytes)

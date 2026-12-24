@@ -1,8 +1,9 @@
 --- Shared host hooks. The state machine only marks changes and never writes to disk.
 module bdiff_core.review_session
 
-import bdiff_core.review_store (load_review, review_directory, review_session_key, save_review)
-import bdiff_core.state (AppState, apply_persisted_review, snapshot_review)
+import bdiff_core.review_store (content_fingerprint, file_fingerprint, mark_prefix, matches_mark, load_review, review_directory, review_session_key, save_review)
+import bdiff_core.source (load_file_input)
+import bdiff_core.state (AppState, apply_persisted_review, invalidate_marks, snapshot_review)
 import std.sys (Env, Fs, IoError)
 
 pub record ReviewStore
@@ -14,8 +15,36 @@ pub def open_review(mut app : AppState, pending_untracked : bool = false) -> Rev
   let store = ReviewStore { dir = review_directory(), key = review_session_key(app.session) }
   if load_review(store.dir, store.key) is .Some(review) then
     apply_persisted_review(mut app, move review, pending_untracked)
+    verify_viewed(mut app)
     flush_review(store, mut app)
   store
+
+--- Only saved marks require verification. Avoid building rows and intraline
+--- spans for unopened files. Immutable Git blobs already have content hashes.
+def current_content(app : AppState, idx : u64) -> str
+  needs Fs =
+  let f = app.session.files[idx]
+  if app.session.target is .Staged | .Commit { .. } | .Range { .. } | .MergeBase { .. } then
+    if f.old_oid is .Some(a) and f.new_oid is .Some(b) and a.format() == .Sha1 and b.format() == .Sha1 and
+       f.old_mode != 0o160000 and f.new_mode != 0o160000 then return "${a.to_hex()}:${b.to_hex()}"
+  case try load_file_input(app.session, idx, true) of
+    .Ok(.Blobs { old, new }) -> content_fingerprint(old.view_of(), new.view_of())
+    .Ok(.Display { loaded }) -> file_fingerprint(loaded)
+    .Err(_) -> ""
+
+pub def verify_viewed(mut app : AppState, untracked_only : bool = false)
+  needs Fs =
+  if app.viewed_files.is_empty() or app.is_patch_mode or (app.session.target is .PatchFile { .. } | .PatchStdin | .PullRequest { .. }) then return
+  let saved : std.Map str str = std.Map.new()
+  for mark in app.viewed_files
+    saved.insert(mark.path.clone(), mark.fingerprint.clone())
+  let stale : Set str = Set.new()
+  for i in 0u64..app.session.files.len()
+    let f = app.session.files[i]
+    if not f.viewed or (untracked_only and f.status != .Untracked) then continue
+    if saved.get_view(f.path) is .Some(expected) then
+      if not matches_mark(expected, mark_prefix(f), current_content(app, i)) then stale.insert(f.path.clone())
+  invalidate_marks(mut app, stale)
 
 pub def flush_review(store : ReviewStore, mut app : AppState)
   needs Fs =

@@ -64,6 +64,17 @@ pub fn FileStatus.badge(status: FileStatus) -> str {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum NoticeKind {
+    EmptyDir
+    TypeChanged
+    SymlinkCycle
+    Unreadable
+    NestedRepo
+    Binary
+    Info
+}
+
 /// Metadata for one changed file in a session. Heavy blob diffing happens lazily per file.
 @derive(Eq, Show)
 pub struct FileSummary {
@@ -80,6 +91,7 @@ pub struct FileSummary {
     pub similarity: u8 = 0
     pub viewed: bool = false
     pub notice: str = ""
+    pub notice_kind: NoticeKind = .Info
 }
 
 /// Visual role of one rendered row inside a loaded file diff.
@@ -202,6 +214,8 @@ pub struct DiffRow {
     pub intraline: Vec<IntralineSpan> = []
     pub gap_idx: Option<u64> = .None
     pub no_newline: bool = false
+    pub patch_start: u64 = 0
+    pub patch_end: u64 = 0
 }
 
 pub fn DiffRow.hunk_header(text: str) -> DiffRow {
@@ -246,6 +260,7 @@ pub struct ReviewNote {
     pub body: str
     pub anchor_text: str = ""
     pub outdated: bool = false
+    pub submitted: bool = false
 }
 
 /// Index entry pointing to a hunk header row inside `LoadedFileDiff.rows` and `split_rows`.
@@ -263,6 +278,7 @@ pub struct HunkAnchor {
 pub struct LoadedFileDiff {
     pub intraline_mode: IntralineMode = .Word
     pub path: str
+    pub notice_kind: NoticeKind = .Info
     pub labels: Option<(str, str)> = .None
     pub lang_name: str = ""
     pub is_binary: bool = false
@@ -282,12 +298,12 @@ pub struct LoadedFileDiff {
     pub conflicts: Vec<ConflictBlock> = []
 }
 
-pub fn LoadedFileDiff.notice(path: str, message: str) -> LoadedFileDiff {
-    LoadedFileDiff { path: path.clone(), rows: [DiffRow { kind: .Notice, text: message.clone() }], split_rows: [.Full { row_idx: 0 }] }
+pub fn LoadedFileDiff.notice(path: str, message: str, kind: NoticeKind = .Info) -> LoadedFileDiff {
+    LoadedFileDiff { path: path.clone(), notice_kind: kind, rows: [DiffRow { kind: .Notice, text: message.clone() }], split_rows: [.Full { row_idx: 0 }] }
 }
 
 pub fn LoadedFileDiff.binary(path: str) -> LoadedFileDiff {
-    LoadedFileDiff { path: path.clone(), is_binary: true, rows: [DiffRow { kind: .Notice, text: "Binary files differ" }], split_rows: [.Full { row_idx: 0 }] }
+    LoadedFileDiff { path: path.clone(), is_binary: true, notice_kind: .Binary, rows: [DiffRow { kind: .Notice, text: "Binary files differ" }], split_rows: [.Full { row_idx: 0 }] }
 }
 
 /// Top-level diff session opened by `bdiff` for a target.
@@ -368,6 +384,7 @@ pub struct ParsedPatch {
     pub diffs: Vec<LoadedFileDiff> = []
     pub malformed: bool = false
     pub git_headers: bool = false
+    pub raw: Vec<u8> = []
 }
 
 test "rgba round-trips channels" {

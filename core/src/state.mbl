@@ -13,7 +13,7 @@ import bdiff_core.model (
 import bdiff_core.prefs (FONT_DEFAULT, UserPrefs, intraline_name)
 import bdiff_core.review (PrReviewEvent, build_hunk_patch, comment_count, format_notes_markdown)
 import bdiff_core.review_store (
-  PersistedReview, ViewedEntry, file_fingerprint, outdated_count, prune_outdated,
+  PersistedReview, ViewedEntry, file_fingerprint, mark_prefix, outdated_count, prune_outdated,
   reconcile_notes, reconcile_viewed,
 )
 import bdiff_core.tree (FileTree, fuzzy_filter_files)
@@ -170,6 +170,7 @@ pub record AppState
   pub search_matches : Vec SearchMatch = []
   pub active_match : Option u64 = .None
   pub notes : Vec ReviewNote = []
+  pub review_draft : Option (PrReviewEvent, str) = .None
   pub viewed_files : Vec ViewedEntry = []
   pub review_dirty : bool = false
   saved_pos : Vec (u64, u64) = []
@@ -281,18 +282,26 @@ pub def AppState.from_patch_reloadable(
   s.is_static_patch = false
   s
 
---- Restore both eager patch diffs and lazy native sessions. A later file load
---- checks its saved fingerprint before retaining the provisional viewed mark.
+--- Eager patch diffs are checked here. Native hosts verify uncached files
+--- before displaying the tree, without materializing their diff rows.
 pub def apply_persisted_review(mut s : AppState, move review : PersistedReview, pending_untracked : bool = false) =
   s.notes = move review.notes
   s.viewed_files = move review.viewed_files
   s.diff_rev += 1
-  for slot in s.diffs
-    if slot is .Some(d) then
+  for i in 0u64..s.diffs.len()
+    if s.diffs[i] is .Some(d) then
       if reconcile_notes(mut s.notes, d) then s.review_dirty = true
-      if reconcile_viewed(mut s.viewed_files, d) then s.review_dirty = true
+      if reconcile_viewed(mut s.viewed_files, d, mark_prefix(s.session.files[i])) then s.review_dirty = true
   restore_marks(mut s)
   if not pending_untracked then reconcile_missing_paths(mut s)
+  recount_totals(mut s)
+  if s.filter_unviewed then rebuild_tree(mut s)
+
+pub def invalidate_marks(mut s : AppState, stale : Set str) =
+  if stale.is_empty() then return
+  s.viewed_files = [e.clone() for e in s.viewed_files if not stale.contains(e.path)]
+  s.review_dirty = true
+  restore_marks(mut s)
   recount_totals(mut s)
   if s.filter_unviewed then rebuild_tree(mut s)
 
@@ -454,7 +463,7 @@ pub def apply_loaded_diff(mut s : AppState, idx : u64, move loaded : LoadedFileD
   highlight_file_diff(mut loaded, s.theme)
   if reconcile_notes(mut s.notes, loaded) then s.review_dirty = true
   if idx < s.session.files.len() then
-    if reconcile_viewed(mut s.viewed_files, loaded) then
+    if reconcile_viewed(mut s.viewed_files, loaded, mark_prefix(s.session.files[idx])) then
       s.review_dirty = true
       if s.session.files[idx].viewed and s.viewed_total > 0 then s.viewed_total -= 1
       s.session.files[idx].viewed = false
@@ -657,7 +666,7 @@ pub def update(mut s : AppState, action : Action) -> Effect =
         let path = s.session.files[s.selected_file].path.clone()
         if next then
           if active_diff(s) is .Some(d) then
-            let fingerprint = file_fingerprint(d)
+            let fingerprint = "${mark_prefix(s.session.files[s.selected_file])}${file_fingerprint(d)}"
             s.viewed_files.push(ViewedEntry { path, fingerprint })
         else
           s.viewed_files = [e.clone() for e in s.viewed_files if e.path != path]
@@ -681,7 +690,9 @@ pub def update(mut s : AppState, action : Action) -> Effect =
       s.status_msg = "Cleared all viewed marks"
     .OpenSubmitPrReview ->
       if s.session.target is .PullRequest { .. } then
-        s.overlay = .SubmitPrReview { event = .Comment, body = "" }
+        s.overlay = case s.review_draft of
+          .Some((event, body)) -> .SubmitPrReview { event, body = body.clone() }
+          .None -> .SubmitPrReview { event = .Comment, body = "" }
       else s.status_msg = "Open a GitHub PR to submit a review"
     .DismissOutdated ->
       let count = outdated_count(s.notes)
@@ -923,7 +934,7 @@ def sort_files_if_needed(mut files : Vec FileSummary) =
       files.swap(j - 1, j)
       j -= 1
 
-def flush_pending_reload(mut s : AppState) -> Effect =
+pub def flush_pending_reload(mut s : AppState) -> Effect =
   if s.pending_reload and (s.overlay is .None) and s.visual_anchor is .None then
     s.pending_reload = false
     .Reload
@@ -1305,7 +1316,9 @@ def overlay_confirm(mut s : AppState) -> Effect =
             s.status_msg = "Enter a summary or add inline comments"
             s.overlay = .SubmitPrReview { event, body }
             .None
-          else .SubmitPrReview { reference = reference.clone(), event, body }
+          else
+            s.review_draft = .Some((event, body.clone()))
+            .SubmitPrReview { reference = reference.clone(), event, body }
         _ -> .None
     .NoteEditor { old_line, new_line, end_line, body } ->
       save_note(mut s, old_line, new_line, end_line, body)
@@ -1541,6 +1554,7 @@ def save_note(mut s : AppState, old_line, new_line, end_line : Option u64, raw_b
     .Some(ex_idx) ->
       s.notes[ex_idx].anchor_text = anchor_text
       s.notes[ex_idx].outdated = false
+      if s.notes[ex_idx].body != body or s.notes[ex_idx].end_line != end_line then s.notes[ex_idx].submitted = false
       s.notes[ex_idx].body = body
       s.notes[ex_idx].end_line = end_line
     .None ->

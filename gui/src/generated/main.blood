@@ -201,6 +201,7 @@ pub fn handle_msg(mut st: GuiState, move msg: bdiff_gui.keys.UiMsg, mut cmds: ui
                 match (try bdiff_core.source.load_untracked_files(root)) {
                     .Ok(files) => {
                         let added = bdiff_core.state.merge_untracked_files(mut st.app, move files)
+                        if added { bdiff_core.review_session.verify_viewed(mut st.app, true) }
                         if added && !bdiff_core.state.has_active_diff(st.app) && !st.app.session.files.is_empty() {
                             bdiff_shell.ops.load_file_into_app(mut st.app, st.app.selected_file)
                         }
@@ -221,7 +222,7 @@ pub fn handle_msg(mut st: GuiState, move msg: bdiff_gui.keys.UiMsg, mut cmds: ui
             st.chord = 0
             st.prefs.sub_scroll_y = 0.0
             st.wheel_x = 0.0
-            let _ = bdiff_core.state.update(mut st.app, .CloseOverlay)
+            st.app.overlay = .None
             let eff = bdiff_core.state.update(mut st.app, action)
             if (action is .ToggleSidebar | .ResizeSidebar { .. }) { sync_viewport(mut st) }
             run_effect(mut st, move eff, mut cmds)
@@ -233,6 +234,9 @@ pub fn handle_msg(mut st: GuiState, move msg: bdiff_gui.keys.UiMsg, mut cmds: ui
             if (action is .ToggleSidebar | .ResizeSidebar { .. }) { sync_viewport(mut st) }
             run_effect(mut st, move eff, mut cmds)
         }
+    }
+    if bdiff_core.state.flush_pending_reload(mut st.app) is .Reload {
+        run_effect(mut st, .Reload, mut cmds)
     }
     bdiff_core.review_session.flush_review(st.reviews, mut st.app)
 }
@@ -314,7 +318,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         }
         .Run { target, options } => {
             if !options.config_warning.is_empty() { std.sys.Stdio.eprintln("bdiff-gui: warning: ${options.config_warning}") }
-            let (theme, _) = match bdiff_shell.cli.resolve_theme_spec(options.theme_arg) {
+            let (theme, _) = match bdiff_shell.cli.startup_theme(mut options, "bdiff-gui") {
                 .Ok(pair) => move pair,
                 .Err(msg) => {
                     std.sys.Stdio.eprintln("bdiff-gui: ${msg}")

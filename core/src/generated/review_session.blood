@@ -10,9 +10,41 @@ pub fn open_review(mut app: bdiff_core.state.AppState, pending_untracked: bool =
     let store = ReviewStore { dir: bdiff_core.review_store.review_directory(), key: bdiff_core.review_store.review_session_key(app.session) }
     if bdiff_core.review_store.load_review(store.dir, store.key) is .Some(review) {
         bdiff_core.state.apply_persisted_review(mut app, move review, pending_untracked)
+        verify_viewed(mut app)
         flush_review(store, mut app)
     }
     store
+}
+
+/// Only saved marks require verification. Avoid building rows and intraline
+/// spans for unopened files. Immutable Git blobs already have content hashes.
+priv fn current_content(app: bdiff_core.state.AppState, idx: u64) -> str needs { std.sys.Fs } {
+    let f = app.session.files[idx]
+    if (app.session.target is .Staged | .Commit { .. } | .Range { .. } | .MergeBase { .. }) {
+        if (f.old_oid is .Some(a)) && (f.new_oid is .Some(b)) && a.format() == .Sha1 && b.format() == .Sha1 && f.old_mode != 0o160000 && f.new_mode != 0o160000 { return "${a.to_hex()}:${b.to_hex()}" }
+    }
+    match (try bdiff_core.source.load_file_input(app.session, idx, true)) {
+        .Ok(.Blobs { old, new }) => bdiff_core.review_store.content_fingerprint(old.view_of(), new.view_of()),
+        .Ok(.Display { loaded }) => bdiff_core.review_store.file_fingerprint(loaded),
+        .Err(_) => "",
+    }
+}
+
+pub fn verify_viewed(mut app: bdiff_core.state.AppState, untracked_only: bool = false) needs { std.sys.Fs } {
+    if (app.viewed_files.is_empty() || app.is_patch_mode || (app.session.target is .PatchFile { .. } | .PatchStdin | .PullRequest { .. })) { return }
+    let saved: std.Map<str, str> = std.Map.new()
+    for mark in app.viewed_files {
+        saved.insert(mark.path.clone(), mark.fingerprint.clone())
+    }
+    let stale: Set<str> = Set.new()
+    for i in 0u64..app.session.files.len() {
+        let f = app.session.files[i]
+        if !f.viewed || untracked_only && f.status != .Untracked { continue }
+        if saved.get_view(f.path) is .Some(expected) {
+            if !bdiff_core.review_store.matches_mark(expected, bdiff_core.review_store.mark_prefix(f), current_content(app, i)) { stale.insert(f.path.clone()) }
+        }
+    }
+    bdiff_core.state.invalidate_marks(mut app, stale)
 }
 
 pub fn flush_review(store: ReviewStore, mut app: bdiff_core.state.AppState) needs { std.sys.Fs } {

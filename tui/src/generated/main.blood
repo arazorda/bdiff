@@ -124,6 +124,9 @@ priv fn run_effect(mut sh: ShellState, move eff: bdiff_core.state.Effect) -> tui
             tui.Action.Redraw
         }
     }
+    if bdiff_core.state.flush_pending_reload(mut sh.app) is .Reload {
+        bdiff_shell.ops.reload_app_session(mut sh.app, sh.cwd, sh.backend, "Reloaded")
+    }
     bdiff_core.review_session.flush_review(sh.reviews, mut sh.app)
     result
 }
@@ -200,12 +203,13 @@ priv fn run_tui_loop(mut rt: tui.Runtime<bdiff_tui.draw.UiMsg>, mut sh: ShellSta
             }
             .PickOverlay { action } => {
                 if (action is .CycleTheme | .SetTheme { .. }) { st.auto_theme = false }
-                let _ = bdiff_core.state.update(mut st.app, .CloseOverlay)
+                st.app.overlay = .None
                 let eff = bdiff_core.state.update(mut st.app, action)
                 run_effect(mut st, move eff)
             }
             .UntrackedLoaded { files } => {
                 let added = bdiff_core.state.merge_untracked_files(mut st.app, move files)
+                if added { bdiff_core.review_session.verify_viewed(mut st.app, true) }
                 if added && !bdiff_core.state.has_active_diff(st.app) && !st.app.session.files.is_empty() {
                     bdiff_shell.ops.load_file_into_app(mut st.app, st.app.selected_file)
                 }
@@ -257,14 +261,17 @@ priv fn launch_patch(move parsed: bdiff_core.model.ParsedPatch, options: bdiff_s
 priv fn run_stdin_patch(explicit: bool, options: bdiff_shell.cli.CliOptions, move theme: bdiff_core.highlight.Theme, auto_theme: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
     let raw = read_all_stdin()
     if raw.is_empty() {
-        if explicit || std.sys.Stdio.is_tty(1) { std.sys.Stdio.eprintln("bdiff: no differences.") } else { std.sys.Stdio.eprintln("bdiff: requires an interactive terminal (TTY) to launch the TUI.") }
+        if explicit || std.sys.Stdio.is_tty(1) { std.sys.Stdio.eprintln("bdiff: no differences.") } else {
+            std.sys.Stdio.eprintln("bdiff: interactive terminal (TTY) required. Use --patch, --stat or --brief.")
+            return 2
+        }
         return 0
     }
     let parsed = bdiff_core.patch.parse_patch("stdin", raw.view_of())
     let count = parsed.session.files.len()
     if !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(0) && !try_reopen_stdin_tty() {
-        std.sys.Stdio.eprintln("bdiff: parsed ${count} file(s) from stdin, but an interactive terminal (TTY) is required for the TUI.")
-        return 0
+        std.sys.Stdio.eprintln("bdiff: parsed ${count} file(s) from stdin, but an interactive terminal (TTY) is required for the TUI. Use --patch, --stat or --brief.")
+        return 2
     }
     launch_patch(move parsed, options, move theme, auto_theme, cwd, "", .StaticPatch)
 }
@@ -292,7 +299,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
             let cwd = std.sys.Fs.resolve(".") ?? "."
             if options.output_mode != .Interactive { return bdiff_tui.stdout.run_output(cwd, target, options) }
             if !options.config_warning.is_empty() { std.sys.Stdio.eprintln("bdiff: warning: ${options.config_warning}") }
-            let (resolved_theme, auto_theme) = match bdiff_shell.cli.resolve_theme_spec(options.theme_arg) {
+            let (resolved_theme, auto_theme) = match bdiff_shell.cli.startup_theme(mut options, "bdiff") {
                 .Ok(pair) => move pair,
                 .Err(msg) => {
                     std.sys.Stdio.eprintln("bdiff: ${msg}")
@@ -306,8 +313,8 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
                 return run_stdin_patch(false, options, move resolved_theme, auto_theme, cwd)
             }
             if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
-                std.sys.Stdio.eprintln("bdiff: requires an interactive terminal (TTY) to launch the TUI.")
-                return 0
+                std.sys.Stdio.eprintln("bdiff: interactive terminal (TTY) required. Use --patch, --stat or --brief.")
+                return 2
             }
             match bdiff_shell.ops.open_initial_session(cwd, target, options) {
                 .Err(msg) => {

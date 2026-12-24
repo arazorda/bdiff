@@ -1016,3 +1016,42 @@ test "TUI marks outdated notes, previews PR review omissions and submits only on
   let _ = send_key(mut s, mut kb, 121, 0)
   assert send_key(mut s, mut kb, 115, MOD_CTRL) == .SubmitPrReview { reference = "42", event = .RequestChanges, body = "y" }
   assert s.overlay == .None and send_key(mut s, mut kb, KEY_ENTER, 0) == .None
+
+test "directory notices and empty files count without losing later files or read errors" =
+  provide MemFs, std.sys.Env.Empty, Stdio.Capture, std.sys.Process.Test, std.tasks.Tasks.Deterministic, std.os.Libc
+    Fs.make_dir_all("/a")?
+    Fs.make_dir_all("/b/empty")?
+    Fs.make_dir_all("/b/item")?
+    write_text("/a/item", "")?
+    write_text("/a/gone", "")?
+    write_text("/b/zero", "")?
+    write_text("/b/zlast", "ok\n")?
+    Fs.symlink(".", "/b/cycle")?
+    let target = bdiff_core.model.DiffTarget.DirPair { old_dir = "/a/", new_dir = "/b/", follow_symlinks = true }
+    for flag in ["--patch", "--stat", "--numstat", "-q"]
+      Stdio.Capture.clear_stdout()
+      assert run_output("/", target, cli_options([flag.clone()])) == 1
+      let text = Stdio.Capture.stdout_text()?
+      for path in ["empty", "item", "gone", "zero", "cycle", "zlast"]
+        assert text.contains(path)
+      assert not text.contains("//")
+      if flag == "--stat" then assert text.contains("6 files changed")
+      if flag == "--patch" then
+        assert text.contains("Only in /b: empty") and text.contains("File types differ: /a/item and /b/item")
+    assert Stdio.Capture.stderr_text()?.is_empty()
+    Fs.symlink("missing", "/a/broken")?
+    Stdio.Capture.clear_stdout()
+    assert run_output("/", target, cli_options(["--stat"])) == 2
+    assert Stdio.Capture.stderr_text()?.contains("broken")
+    assert Stdio.Capture.stdout_text()?.contains("zlast")
+
+test "apply refuses symlink outputs and distinguishes I/O from patch errors" =
+  provide MemFs, Stdio.Capture
+    write_text("/base", "a\n")?
+    write_text("/patch", "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n")?
+    Fs.symlink("/base", "/link")?
+    assert run_apply("/base", "/patch", .Output { path = "/link" }) == 2
+    assert Fs.read_link("/link")? == "/base" and Fs.read_text("/base")? == "a\n"
+    assert run_apply("/missing", "/patch", .Check) == 2
+    assert run_apply("/base", "/missing", .Stdout) == 2
+    assert run_apply("/base", "/base", .Check) == 1

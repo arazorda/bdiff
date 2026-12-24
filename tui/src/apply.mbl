@@ -5,7 +5,7 @@ import bdiff_core.model (MAX_FILE_BYTES)
 import bdiff_core.patch_apply (apply_patch, check_patch, format_patch_error, preview_patch)
 import bdiff_shell.cli (ApplyMode)
 import std.bytes (Bytes)
-import std.sys (Fs, IoError, Stdio)
+import std.sys (Fs, IoError, IoKind, Stdio)
 
 def read_patch(path : str) -> Bytes
   needs Fs, Stdio
@@ -16,10 +16,10 @@ def read_patch(path : str) -> Bytes
     if raw.len() > MAX_FILE_BYTES then fail IoError { kind = .Invalid, path = "<stdin> exceeds 64 MiB" }
   raw
 
-def report(message : str) -> u8
+def report(message : str, code : u8 = 1) -> u8
   needs Stdio =
   Stdio.eprintln("bdiff apply: ${message}")
-  1
+  code
 
 pub def run_apply(base_path, patch_path : str, mode : ApplyMode) -> u8
   needs Fs, Stdio =
@@ -42,9 +42,15 @@ pub def run_apply(base_path, patch_path : str, mode : ApplyMode) -> u8
           .Ok(result) ->
             -- Host Fs.write uses save_atomic, preserving existing permission bits.
             case mode of
-              .Output { path } -> Fs.write(path, result.into_vec())?
+              .Output { path } ->
+                case try Fs.lstat(path) of
+                  .Ok(st) if st.kind is .Symlink -> return report("refusing to replace symlink: ${path}", 2)
+                  .Err(IoError { kind = IoKind.NotFound, .. }) -> ()
+                  .Err(err) -> fail err
+                  _ -> ()
+                Fs.write(path, result.into_vec())?
               .InPlace -> Fs.write(base_path, result.into_vec())?
               _ -> Stdio.write_out(result.view_of())?
     0u8
   catch
-    IoError { kind, path } -> report("${path}: ${kind.message()}")
+    IoError { kind, path } -> report("${path}: ${kind.message()}", 2)

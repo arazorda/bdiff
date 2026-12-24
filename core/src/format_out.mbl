@@ -186,9 +186,37 @@ def git_metadata(mut out : Bytes, f : FileSummary, mode_change : bool) =
   if mode_change then
     out.push_str("old mode ${format_octal_mode(f.old_mode)}\nnew mode ${format_octal_mode(f.new_mode)}\n")
 
+def dir_label(root, path : str) -> str =
+  let end = root.len()
+  while end > 0 and root.byte(end - 1) == '/'
+    end -= 1
+  "${root[0..end]}/${path}"
+
+def only_in(path : str) -> str =
+  let i = path.len()
+  while i > 0 and path.byte(i - 1) != '/'
+    i -= 1
+  let parent = if i == 0 then "." else if i == 1 then "/" else path[0..i - 1].clone()
+  "Only in ${safe_name(parent)}: ${safe_name(path[i..path.len()].clone())}"
+
+pub def Output.append_notice(mut out : Output, target : DiffTarget, f : FileSummary, d : LoadedFileDiff) =
+  if target is .DirPair { old_dir, new_dir, .. } then
+    let left = dir_label(old_dir, f.path)
+    let right = dir_label(new_dir, f.path)
+    let message = case d.notice_kind of
+      .EmptyDir -> only_in(if f.status == .Deleted then left else right)
+      .TypeChanged -> "File types differ: ${safe_name(left)} and ${safe_name(right)}"
+      .SymlinkCycle -> "Symlink cycle at ${safe_name(f.path)}"
+      _ -> return
+    out.files += 1
+    case out.mode of
+      .NumStat -> out.bytes.push_str("0\t0\t${safe_name(f.path)}\n")
+      .Stat -> out.bytes.push_str(" ${safe_name(f.path)} | 0 (${message})\n")
+      _ -> out.bytes.push_str("${message}\n")
+
 def emit(mut out : Output, f : FileSummary, old, new : str, metadata : bool, opts : DiffOpts, changes : Changes) =
   let mode_change = f.old_mode != 0 and f.new_mode != 0 and f.old_mode != f.new_mode
-  let structural = metadata and (f.status != .Modified or mode_change)
+  let structural = (f.status is .Added | .Deleted | .TypeChanged) or (metadata and (f.status != .Modified or mode_change))
   if not structural and not changes.binary and changes.added == 0 and changes.deleted == 0 then return
   out.files += 1
   out.added += changes.added
@@ -209,7 +237,11 @@ def emit(mut out : Output, f : FileSummary, old, new : str, metadata : bool, opt
       if changes.binary then
         out.bytes.push_str("Binary files ${left} and ${right} differ\n")
         return
-      if changes.body.is_empty() then return
+      if changes.body.is_empty() then
+        if not metadata and structural then
+          if f.status == .TypeChanged then out.bytes.push_str("File types differ: ${left} and ${right}\n")
+          else out.bytes.push_str("${only_in(if f.status == .Deleted then old else new)}\n")
+        return
       if format == .Unified then
         push_title(mut out.bytes, "--- ", left, out.color)
         push_title(mut out.bytes, "+++ ", right, out.color)
@@ -226,14 +258,24 @@ def git_labels(f : FileSummary) -> (str, str) =
 
 --- Append one native file without building display rows or intraline spans.
 pub def Output.append_file(mut out : Output, target : DiffTarget, f : FileSummary, a, b : [u8], opts : DiffOpts) =
+  -- A mode pair can only describe a permission change. Git represents
+  -- replacements across file kinds as two complete patches.
+  if out.mode == .Patch { format = .Unified } and f.old_mode != 0 and f.new_mode != 0 and
+     (f.old_mode & 0xF000) != (f.new_mode & 0xF000) then
+    let deleted = FileSummary { path = (f.old_path ?? f.path).clone(), status = .Deleted, old_mode = f.old_mode }
+    let added = FileSummary { path = f.path.clone(), status = .Added, new_mode = f.new_mode }
+    out.append_file(target, deleted, a, b"", opts)
+    out.append_file(target, added, b"", b, opts)
+    out.files -= 1
+    return
   let changes = Changes {}
   if is_binary(a) or is_binary(b) then changes.binary = not bytes_eq(a, b)
   else compare_part(mut changes, a, b, Base {}, opts, out.mode, out.color)
   case target of
     .FilePair { old_path, new_path } -> emit(mut out, f, old_path, new_path, false, opts, changes)
     .DirPair { old_dir, new_dir, .. } ->
-      let left = if f.status == .Added then "/dev/null" else "${old_dir}/${f.path}"
-      let right = if f.status == .Deleted then "/dev/null" else "${new_dir}/${f.path}"
+      let left = if f.status == .Added then "/dev/null" else dir_label(old_dir, f.path)
+      let right = if f.status == .Deleted then "/dev/null" else dir_label(new_dir, f.path)
       emit(mut out, f, left, right, false, opts, changes)
     _ ->
       let (left, right) = git_labels(f)
@@ -250,7 +292,7 @@ pub def format_file(old_label, new_label : str, a, b : [u8], opts : DiffOpts, mo
 
 --- Recompare only the lines supplied by each patch hunk. Missing context
 --- cannot be inferred, and coordinates on each side may have different bases.
-def patch_changes(d : LoadedFileDiff, opts : DiffOpts, mode : CliOutputMode, color : bool) -> Changes =
+def patch_changes(d : LoadedFileDiff, raw : [u8], opts : DiffOpts, mode : CliOutputMode, color : bool) -> Changes =
   let changes = Changes { binary = d.is_binary }
   let count = d.hunks.len()
   for i in 0u64..count
@@ -262,10 +304,10 @@ def patch_changes(d : LoadedFileDiff, opts : DiffOpts, mode : CliOutputMode, col
     for j in (h.row_idx + 1)..end
       let row = d.rows[j]
       if row.old_line is .Some(_) then
-        a.push_str(row.text)
+        a.push_bytes(raw[row.patch_start..row.patch_end])
         if not row.no_newline then a.push_byte('\n')
       if row.new_line is .Some(_) then
-        b.push_str(row.text)
+        b.push_bytes(raw[row.patch_start..row.patch_end])
         if not row.no_newline then b.push_byte('\n')
     let base = Base {
       old = if a.is_empty() or h.old_start == 0 then h.old_start else h.old_start - 1,
@@ -278,6 +320,6 @@ pub def Output.append_patch(mut out : Output, parsed : ParsedPatch, opts : DiffO
   for i in 0u64..parsed.session.files.len()
     let f = parsed.session.files[i]
     let d = parsed.diffs[i]
-    let changes = patch_changes(d, opts, out.mode, out.color)
+    let changes = patch_changes(d, parsed.raw.view_of(), opts, out.mode, out.color)
     let (left, right) = d.labels ?? git_labels(f)
     emit(mut out, f, left, right, parsed.git_headers, opts, changes)

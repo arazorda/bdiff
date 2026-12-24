@@ -63,3 +63,24 @@ test "palette saves live values at the chosen path and retains custom theme path
         assert saved.theme == "/custom.json" && saved.tab_width == 3 && saved.font_size == 14.0
     }
 }
+
+test "save resolves local theme and font files and only a stale config theme falls back" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.write_text("font.ttf", "font")?
+        std.sys.write_text("theme.json", "{}")?
+        let app = bdiff_core.state.AppState.new(bdiff_core.model.DiffSession { title: "", repo_root: "", target: .WorkingTree })
+        app.config_path = "/prefs.json"
+        app.theme_spec = "theme.json"
+        app.font_family = "font.ttf"
+        bdiff_shell.cli.save_preferences(mut app)
+        let assert .Ok(p) = bdiff_core.prefs.load_prefs("/prefs.json")
+        assert p.theme == std.sys.Fs.resolve("theme.json")?
+        assert p.font_family == std.sys.Fs.resolve("font.ttf")?
+        std.sys.Fs.remove("theme.json")?
+        let assert .Run { options, .. } = bdiff_shell.cli.resolve_args(["--config=/prefs.json"], "bdiff")
+        assert bdiff_shell.cli.startup_theme(mut options, "bdiff") is .Ok((_, true))
+        assert options.theme_arg == "auto" && std.sys.Stdio.Capture.stderr_text()?.contains("warning")
+        let assert .Run { options: explicit, .. } = bdiff_shell.cli.resolve_args(["--theme=bad", "--config=/prefs.json"], "bdiff")
+        assert bdiff_shell.cli.startup_theme(mut explicit, "bdiff") is .Err(_)
+    }
+}

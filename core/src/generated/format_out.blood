@@ -220,9 +220,45 @@ priv fn git_metadata(mut out: std.bytes.Bytes, f: bdiff_core.model.FileSummary, 
     }
 }
 
+priv fn dir_label(root: str, path: str) -> str {
+    let end = root.len()
+    while end > 0 && root.byte(end - 1) == '/' {
+        end -= 1
+    }
+    "${root[0..end]}/${path}"
+}
+
+priv fn only_in(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' {
+        i -= 1
+    }
+    let parent = if i == 0 { "." } else if i == 1 { "/" } else { path[0..(i - 1)].clone() }
+    "Only in ${safe_name(parent)}: ${safe_name(path[i..path.len()].clone())}"
+}
+
+pub fn Output.append_notice(mut out: Output, target: bdiff_core.model.DiffTarget, f: bdiff_core.model.FileSummary, d: bdiff_core.model.LoadedFileDiff) {
+    if (target is .DirPair { old_dir, new_dir, .. }) {
+        let left = dir_label(old_dir, f.path)
+        let right = dir_label(new_dir, f.path)
+        let message = match d.notice_kind {
+            .EmptyDir => only_in(if f.status == .Deleted { left } else { right }),
+            .TypeChanged => "File types differ: ${safe_name(left)} and ${safe_name(right)}",
+            .SymlinkCycle => "Symlink cycle at ${safe_name(f.path)}",
+            _ => return,
+        }
+        out.files += 1
+        match out.mode {
+            .NumStat => out.bytes.push_str("0\t0\t${safe_name(f.path)}\n"),
+            .Stat => out.bytes.push_str(" ${safe_name(f.path)} | 0 (${message})\n"),
+            _ => out.bytes.push_str("${message}\n"),
+        }
+    }
+}
+
 priv fn emit(mut out: Output, f: bdiff_core.model.FileSummary, old: str, new: str, metadata: bool, opts: bdiff_core.model.DiffOpts, changes: Changes) {
     let mode_change = f.old_mode != 0 && f.new_mode != 0 && f.old_mode != f.new_mode
-    let structural = metadata && (f.status != .Modified || mode_change)
+    let structural = (f.status is .Added | .Deleted | .TypeChanged) || metadata && (f.status != .Modified || mode_change)
     if !structural && !changes.binary && changes.added == 0 && changes.deleted == 0 { return }
     out.files += 1
     out.added += changes.added
@@ -242,7 +278,12 @@ priv fn emit(mut out: Output, f: bdiff_core.model.FileSummary, old: str, new: st
                 out.bytes.push_str("Binary files ${left} and ${right} differ\n")
                 return
             }
-            if changes.body.is_empty() { return }
+            if changes.body.is_empty() {
+                if !metadata && structural {
+                    if f.status == .TypeChanged { out.bytes.push_str("File types differ: ${left} and ${right}\n") } else { out.bytes.push_str("${only_in(if f.status == .Deleted { old } else { new })}\n") }
+                }
+                return
+            }
             if format == .Unified {
                 diff.push_title(mut out.bytes, "--- ", left, out.color)
                 diff.push_title(mut out.bytes, "+++ ", right, out.color)
@@ -264,13 +305,21 @@ priv fn git_labels(f: bdiff_core.model.FileSummary) -> (str, str) {
 
 /// Append one native file without building display rows or intraline spans.
 pub fn Output.append_file(mut out: Output, target: bdiff_core.model.DiffTarget, f: bdiff_core.model.FileSummary, a: [u8], b: [u8], opts: bdiff_core.model.DiffOpts) {
+    if (out.mode == .Patch { format: .Unified } && f.old_mode != 0 && f.new_mode != 0 && (f.old_mode & 0xF000) != (f.new_mode & 0xF000)) {
+        let deleted = bdiff_core.model.FileSummary { path: (f.old_path ?? f.path).clone(), status: .Deleted, old_mode: f.old_mode }
+        let added = bdiff_core.model.FileSummary { path: f.path.clone(), status: .Added, new_mode: f.new_mode }
+        out.append_file(target, deleted, a, b"", opts)
+        out.append_file(target, added, b"", b, opts)
+        out.files -= 1
+        return
+    }
     let changes = Changes {}
     if diff.is_binary(a) || diff.is_binary(b) { changes.binary = !std.bytes.eq(a, b) } else { compare_part(mut changes, a, b, Base {}, opts, out.mode, out.color) }
     match target {
         .FilePair { old_path, new_path } => emit(mut out, f, old_path, new_path, false, opts, changes),
         .DirPair { old_dir, new_dir, .. } => {
-            let left = if f.status == .Added { "/dev/null" } else { "${old_dir}/${f.path}" }
-            let right = if f.status == .Deleted { "/dev/null" } else { "${new_dir}/${f.path}" }
+            let left = if f.status == .Added { "/dev/null" } else { dir_label(old_dir, f.path) }
+            let right = if f.status == .Deleted { "/dev/null" } else { dir_label(new_dir, f.path) }
             emit(mut out, f, left, right, false, opts, changes)
         }
         _ => {
@@ -292,7 +341,7 @@ pub fn format_file(old_label: str, new_label: str, a: [u8], b: [u8], opts: bdiff
 
 /// Recompare only the lines supplied by each patch hunk. Missing context
 /// cannot be inferred, and coordinates on each side may have different bases.
-priv fn patch_changes(d: bdiff_core.model.LoadedFileDiff, opts: bdiff_core.model.DiffOpts, mode: CliOutputMode, color: bool) -> Changes {
+priv fn patch_changes(d: bdiff_core.model.LoadedFileDiff, raw: [u8], opts: bdiff_core.model.DiffOpts, mode: CliOutputMode, color: bool) -> Changes {
     let changes = Changes { binary: d.is_binary }
     let count = d.hunks.len()
     for i in 0u64..count {
@@ -304,11 +353,11 @@ priv fn patch_changes(d: bdiff_core.model.LoadedFileDiff, opts: bdiff_core.model
         for j in (h.row_idx + 1)..end {
             let row = d.rows[j]
             if row.old_line is .Some(_) {
-                a.push_str(row.text)
+                a.push_bytes(raw[row.patch_start..row.patch_end])
                 if !row.no_newline { a.push_byte('\n') }
             }
             if row.new_line is .Some(_) {
-                b.push_str(row.text)
+                b.push_bytes(raw[row.patch_start..row.patch_end])
                 if !row.no_newline { b.push_byte('\n') }
             }
         }
@@ -322,7 +371,7 @@ pub fn Output.append_patch(mut out: Output, parsed: bdiff_core.model.ParsedPatch
     for i in 0u64..parsed.session.files.len() {
         let f = parsed.session.files[i]
         let d = parsed.diffs[i]
-        let changes = patch_changes(d, opts, out.mode, out.color)
+        let changes = patch_changes(d, parsed.raw.view_of(), opts, out.mode, out.color)
         let (left, right) = d.labels ?? git_labels(f)
         emit(mut out, f, left, right, parsed.git_headers, opts, changes)
     }

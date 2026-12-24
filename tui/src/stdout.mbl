@@ -22,44 +22,56 @@ def flush(mut out : Output)
     Stdio.write_out(out.bytes.view_of())?
     out.bytes.clear()
 
-def write_session(mut out : Output, session : DiffSession, options : CliOptions) -> Option str
+def write_session(mut out : Output, session : DiffSession, options : CliOptions) -> bool
   needs Fs, Stdio
   fails IoError =
+  let had_error = false
   for i in 0u64..session.files.len()
     case try load_file_input(session, i, false) of
-      .Err(err) -> return .Some(err.describe())
-      .Ok(.Display { loaded }) -> return .Some(loaded.rows[0].text.clone())
+      .Err(err) ->
+        Stdio.eprintln("bdiff: ${err.describe()}")
+        had_error = true
+      .Ok(.Display { loaded }) ->
+        if loaded.notice_kind == .Unreadable then
+          Stdio.eprintln("bdiff: ${loaded.rows[0].text}")
+          had_error = true
+        else out.append_notice(session.target, session.files[i], loaded)
       .Ok(.Blobs { old, new }) ->
         out.append_file(session.target, session.files[i], old.view_of(), new.view_of(), options.diff_opts)
-        flush(mut out)?
-  .None
+    flush(mut out)?
+  had_error
 
 --- Exit status depends on reportable changes, even for empty scripts or
 --- suppressed hunks. A failed read, comparison or write is always trouble.
 pub def run_output(cwd : str, target : DiffTarget, options : CliOptions) -> u8
   needs Fs, Env, Stdio, Process, Libc =
   let out = Output { mode = options.output_mode, color = options.color.is_enabled(1) }
+  let had_error = false
+  let labeled = options.diff_opts.label_old.is_some()
+  if labeled and not (target is .FilePair { .. } | .PatchFile { .. } | .PatchStdin) then return report("--label requires a file pair or single-file patch")
   try
     if target is .PatchStdin then
       let raw = Stdio.read_all_bytes(MAX_FILE_BYTES)?
       let parsed = parse_patch("stdin", raw.view_of())
       if parsed.malformed then return report("invalid patch on stdin")
+      if labeled and parsed.diffs.len() != 1 then return report("--label requires a single-file patch")
       out.append_patch(parsed, options.diff_opts)
     else
       case open_initial_session(cwd, target, options) of
         .Err(msg) -> return report(msg)
         .Ok(.Preloaded { parsed, backend, .. }) ->
           if parsed.malformed then return report("invalid patch: ${parsed.session.title}")
+          if labeled and parsed.diffs.len() != 1 then return report("--label requires a single-file patch")
           out.append_patch(parsed, options.diff_opts)
           if backend is .GitCli { target = .WorkingTree } then
             case try git_untracked_session(cwd) of
               .Err(GitOpError.Failed { message }) -> return report(message)
               .Ok(untracked) ->
-                if write_session(mut out, untracked, options)? is .Some(msg) then return report(msg)
+                had_error = write_session(mut out, untracked, options)?
         .Ok(.Native { session, .. }) ->
-          if write_session(mut out, session, options)? is .Some(msg) then return report(msg)
+          had_error = write_session(mut out, session, options)?
     out.finish()
     flush(mut out)?
-    if out.files > 0 then 1 else 0
+    if had_error then 2 else if out.files > 0 then 1 else 0
   catch
     IoError { kind, path } -> report("${path}: ${kind.message()}")

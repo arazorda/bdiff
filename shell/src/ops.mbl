@@ -13,7 +13,7 @@ import bdiff_core.model (
 )
 
 import bdiff_core.patch (format_pr_title, parse_patch)
-import bdiff_core.review (PrReviewEvent, build_pr_review_payload, comment_count, resolve_conflict_block)
+import bdiff_core.review (PrReviewEvent, build_pr_review_payload, comment_count, mark_submitted, resolve_conflict_block)
 
 import bdiff_core.source (
   SourceError,
@@ -23,6 +23,7 @@ import bdiff_core.source (
   load_working_tree_tracked,
   read_worktree_text,
   resolve_local_path,
+  untracked_summary,
   worktree_file_path,
 )
 
@@ -72,7 +73,7 @@ pub def is_regular_file(path : str) -> bool
     IoError { .. } -> false
 
 --- Pipes `payload` to stdin of `program` and returns stderr detail on non-zero exit.
-pub def pipe_to_cmd(program : str, move args : Vec str, cwd, payload : str) -> Result str str
+pub def pipe_to_cmd(program : str, move args : Vec str, cwd, payload : str, timeout_ns : u64 = 10_000_000_000) -> Result str str
   needs Process =
   let cmd = Command {
     program = program.clone(),
@@ -80,7 +81,7 @@ pub def pipe_to_cmd(program : str, move args : Vec str, cwd, payload : str) -> R
     cwd = cwd.clone(),
     stdout = Stream.Capture,
     stderr = Stream.Capture,
-    timeout_ns = 10_000_000_000u64,
+    timeout_ns,
   }
   let child =
     try spawn_stdin(cmd)?
@@ -162,17 +163,21 @@ def git_text(cwd : str, move args : Vec str) -> str
 --- Git diff omits untracked paths. Ask Git for the same ignore-filtered set
 --- even when the native repo reader is unavailable (e.g. reftable).
 pub def git_untracked_session(cwd : str) -> DiffSession
-  needs Process
+  needs Fs, Process
   fails GitOpError =
   let root = git_text(cwd, ["rev-parse", "--show-toplevel"])?
   if root.ends_with("\n") then root = root[0..root.len() - 1].clone()
   let paths = git_text(root, ["ls-files", "--others", "--exclude-standard", "-z"])?
   let files : Vec FileSummary = []
   for path in paths.split("\u{0}")
-    if not path.is_empty() then files.push(FileSummary { path = path.clone(), status = .Untracked })
+    if not path.is_empty() then files.push(untracked_summary(root, path))
   DiffSession { title = "Untracked files", repo_root = root, target = .WorkingTree, files }
 
 def git_diff_flags(mut args : Vec str, opts : DiffOpts) =
+  args.push("--no-ext-diff")
+  args.push("--no-textconv")
+  args.push("--src-prefix=a/")
+  args.push("--dst-prefix=b/")
   args.push("--unified=${opts.context}")
   case opts.space of
     .Exact          -> ()
@@ -219,6 +224,7 @@ pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> Pa
   git_diff_flags(mut args, opts)
   for e in extra
     args.push(e.clone())
+  args.push("--")
   let cmd = Command {
     program = "git",
     args,
@@ -232,12 +238,14 @@ pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> Pa
     catch
       IoError { kind, path } ->
         fail GitOpError.Failed { message = "git CLI failed (${path}): ${kind.message()}" }
-  if out.status == Exit.Code { code = 0 } or out.status == Exit.Code { code = 1 } then
+  if out.status == Exit.Code { code = 0 } then
     return git_patch(cwd, title, target, out.stdout)
   let detail = from_utf8_lossy(out.stderr).trim()
-  if subcmd == "diff" and (target is .WorkingTree | .WorkingTreeTracked) then
+  if (target is .WorkingTree | .WorkingTreeTracked) and (try git_text(cwd, ["rev-parse", "--verify", "HEAD"])).is_err() then
     let retry_args : Vec str = ["-C", cwd.clone(), "diff", "--no-color", "-M"]
     git_diff_flags(mut retry_args, opts)
+    retry_args.push("4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+    retry_args.push("--")
     let retry_cmd = Command {
       program = "git",
       args = retry_args,
@@ -250,7 +258,7 @@ pub def fallback_git_diff(cwd : str, target : DiffTarget, opts : DiffOpts) -> Pa
       try run_bytes(retry_cmd, 0)?
       catch
         IoError { .. } -> fail GitOpError.Failed { message = detail }
-    if out2.status == Exit.Code { code = 0 } or out2.status == Exit.Code { code = 1 } then
+    if out2.status == Exit.Code { code = 0 } then
       return git_patch(cwd, title, target, out2.stdout)
   fail GitOpError.Failed { message = if detail.is_empty() then "git CLI exited with error" else detail }
 
@@ -377,7 +385,9 @@ pub def reload_app_session(mut app : AppState, cwd : str, backend : ReloadBacken
     .Native ->
       case try load_session(cwd, app.session.target) of
         .Ok(new_session) ->
-          case apply_session(mut app, move new_session) of
+          let effect = apply_session(mut app, move new_session)
+          bdiff_core.review_session.verify_viewed(mut app)
+          case effect of
             .LoadFile { idx } -> load_file_into_app(mut app, idx)
             _ -> ()
           app.status_msg = ok_msg.clone()
@@ -514,14 +524,14 @@ pub def submit_pr_review(reference : str, event : PrReviewEvent, body : str, not
       return .Err("PR changed. Reopen before submitting")
   let payload = build_pr_review_payload(target.head, event, body, notes)
   let args : Vec str = ["api", "--method", "POST", target.path.clone(), "--input", "-", "--hostname", target.host.clone()]
-  case pipe_to_cmd("gh", move args, ".", payload) of
-    .Err(msg) -> .Err("gh api: ${msg}")
+  case pipe_to_cmd("gh", move args, ".", payload, 60_000_000_000) of
+    .Err(msg) -> .Err("Check GitHub before retrying. gh api: ${msg}")
     .Ok(response) ->
       let url = json_field(response, "html_url") ?? ""
       let id = case try Cursor.new(response).field("id") of
         .Ok(value) -> value.as_u64() ?? 0
         _ -> 0
-      if url.is_empty() and id == 0 then return .Err("Check GitHub. Missing review ID in response")
+      if url.is_empty() and id == 0 then return .Err("Check GitHub before retrying. Missing review ID in response")
       let comments = comment_count(notes)
       .Ok(SubmittedReview { url, id, comments, skipped = notes.len() - comments })
 
@@ -530,9 +540,15 @@ pub def submit_confirmed_review(mut app : AppState, reference : str, event : PrR
   if app.session.pr_head.is_empty() then
     app.status_msg = "Unknown PR head. Reopen before submitting"
     return
-  case submit_pr_review(reference, event, body, app.notes, app.session.pr_head) of
+  finish_submission(mut app, submit_pr_review(reference, event, body, app.notes, app.session.pr_head))
+
+def finish_submission(mut app : AppState, move response : Result SubmittedReview str) =
+  case move response of
     .Err(msg) -> app.status_msg = msg
     .Ok(result) ->
+      app.review_draft = .None
+      mark_submitted(mut app.notes)
+      app.review_dirty = true
       let link = if result.id > 0 then "#${result.id}" else result.url
       let skipped = if result.skipped > 0 then " · ${result.skipped} skipped" else ""
       let label = if result.comments == 1 then "comment" else "comments"
@@ -544,3 +560,55 @@ test "review endpoint uses the PR identity and rejects inconsistent metadata" =
   assert pr_endpoint(meta.replace("/7", "/8")).is_none()
   assert pr_endpoint(meta.replace("/b/", "/../")).is_none()
   assert pr_endpoint("bad").is_none()
+
+test "failed review keeps event and summary, successful review skips previously posted notes" =
+  let app = AppState.new(DiffSession { title = "", repo_root = "", target = .PullRequest { reference = "42" } })
+  app.notes = [
+    ReviewNote { file_path = "x", new_line = .Some(1), body = "post once" },
+    ReviewNote { file_path = "x", new_line = .Some(2), body = "obsolete", outdated = true },
+  ]
+  let _ = bdiff_core.state.update(mut app, .OpenSubmitPrReview)
+  let _ = bdiff_core.state.update(mut app, .OverlayDown)
+  let _ = bdiff_core.state.update(mut app, .SetOverlayText { text = "summary" })
+  assert bdiff_core.state.update(mut app, .OverlayConfirm) is .SubmitPrReview { event = .Approve, .. }
+  finish_submission(mut app, .Err("Check GitHub before retrying"))
+  let _ = bdiff_core.state.update(mut app, .OpenSubmitPrReview)
+  assert app.overlay == .SubmitPrReview { event = .Approve, body = "summary" }
+  assert comment_count(app.notes) == 1
+  let _ = bdiff_core.state.update(mut app, .OverlayConfirm)
+  finish_submission(mut app, .Ok(SubmittedReview { url = "", id = 10, comments = 1, skipped = 1 }))
+  assert app.review_draft.is_none() and app.review_dirty
+  assert app.notes[0].submitted and not app.notes[1].submitted
+  let json = bdiff_core.review_store.serialize_review(bdiff_core.state.snapshot_review(app, "pr"))
+  let assert .Some(saved) = bdiff_core.review_store.parse_review(json)
+  assert comment_count(saved.notes) == 0
+  assert not build_pr_review_payload("abc", .Comment, "another", saved.notes).contains("post once")
+
+test "unopened viewed files are verified on startup and reload including the unviewed filter" =
+  provide std.sys.MemFs, std.sys.Env.Test, Process.Test, std.tasks.Tasks.Deterministic
+    std.sys.Env.Test.set("BDIFF_STATE_DIR", "/state")
+    Fs.make_dir_all("/a")?
+    Fs.make_dir_all("/b")?
+    write_text("/b/first", "1")?
+    write_text("/b/last", "2")?
+    let target = DiffTarget.DirPair { old_dir = "/a", new_dir = "/b" }
+    let app = AppState.new(load_session("/", target)?)
+    let store = bdiff_core.review_session.open_review(mut app)
+    for i in 0u64..2u64
+      app.selected_file = i
+      load_file_into_app(mut app, i)
+      let _ = bdiff_core.state.update(mut app, .ToggleViewed)
+    bdiff_core.review_session.flush_review(store, mut app)
+    write_text("/b/last", "3")?
+    let reopened = AppState.new(load_session("/", target)?)
+    let _ = bdiff_core.review_session.open_review(mut reopened)
+    assert reopened.viewed_total == 1 and reopened.session.files[0].viewed
+    assert reopened.diffs[1].is_none() and not reopened.session.files[1].viewed
+    let _ = bdiff_core.state.update(mut reopened, .ToggleUnviewedFilter)
+    assert reopened.tree.visible_len() == 1
+    assert bdiff_core.state.update(mut reopened, .NextUnviewedFile) == .LoadFile { idx = 1 }
+    write_text("/b/first", "4")?
+    reload_app_session(mut reopened, "/", .Native, "Reloaded")
+    assert reopened.diffs[0].is_none() and reopened.viewed_total == 0
+    assert reopened.tree.visible_len() == 2 and reopened.viewed_files.is_empty()
+    assert bdiff_core.state.update(mut reopened, .NextUnviewedFile) == .LoadFile { idx = 0 }

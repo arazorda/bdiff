@@ -36,7 +36,7 @@ export function Example() {
 
 `DiffViewer` also accepts `diff={file}` or `patch={patch}` with an optional `path` to choose a file. It defaults to the first file and unified layout. For direct text inputs, `options` accepts SDK diff options. Handle `onExpandContext(gapIdx, file)` in the host by supplying a new diff with more context. Patch-only inputs contain no hidden source. `onHunkClick` receives the hunk anchor and `onLineClick` receives the row and single-line range.
 
-Click or use Enter or Space on a line, then Shift-select another line on that side. In unified context rows, the old number selects the old side. Ranges include both endpoints. Omit `selectedRange` for internal state, or supply a range or `null` with `onSelectRange`. Notes appear after their final line. Replace the default UI with `renderAnnotation(note)` and `renderAnnotationComposer(range, {submit, cancel})`. Call `submit(body)` to send a draft to the host.
+Tab into the diff once, then use arrow keys to move between lines or Home and End to jump to the first or last line. Click or use Enter or Space on a line, then Shift-select another line on that side. In unified context rows, the old number selects the old side. Ranges include both endpoints. Omit `selectedRange` for internal state, or supply a range or `null` with `onSelectRange`. Notes appear after their final line. Replace the default UI with `renderAnnotation(note)` and `renderAnnotationComposer(range, {submit, cancel})`. Call `submit(body)` to send a draft to the host.
 
 `MultiFileDiffViewer` and `FileTree` take `files={session.files}`, `activePath`, `onSelectFile(path)`, `viewedPaths` (array or set) and `onToggleViewed(path, viewed)`. Omit the state props for local tracking.
 

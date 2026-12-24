@@ -61,7 +61,7 @@ def scan_pair(
     if follow then
       for (l, r) in ancestors
         if (a.kind is .Some(.Dir) and a.path == l) or (b.kind is .Some(.Dir) and b.path == r) then
-          files.push(FileSummary { path = path.clone(), status, notice = "Symlink cycle at ${path}" })
+          files.push(FileSummary { path = path.clone(), status, notice_kind = .SymlinkCycle, notice = "Symlink cycle at ${path}" })
           return
     ancestors.push((a.path.clone(), b.path.clone()))
     defer ancestors.truncate(ancestors.len() - 1)
@@ -69,7 +69,7 @@ def scan_pair(
     walk(a, b, path, follow, mut ancestors, mut files)?
     if status != .TypeChanged then
       if status != .Modified and files.len() == before then
-        files.push(FileSummary { path = path.clone(), status, notice = "Empty directory" })
+        files.push(FileSummary { path = path.clone(), status, notice_kind = .EmptyDir, notice = "Empty directory" })
       return
   -- For file/directory transitions the file itself is a change in addition
   -- to the descendants. An absent side or a directory contributes no bytes.
@@ -81,7 +81,7 @@ def scan_pair(
   if status is .TypeChanged and same then
     let from = a.kind ?? FileKind.Other
     let to = b.kind ?? FileKind.Other
-    files.push(FileSummary { path = path.clone(), status, is_binary = binary, notice = "Type changed: ${from} to ${to}" })
+    files.push(FileSummary { path = path.clone(), status, is_binary = binary, notice_kind = .TypeChanged, notice = "Type changed: ${from} to ${to}" })
   else
     files.push(FileSummary { path = path.clone(), status, is_binary = binary })
 
@@ -108,7 +108,7 @@ def walk(
       if status is .Modified and a.kind != b.kind then status = .TypeChanged
       scan_pair(a, b, path, status, follow, mut ancestors, mut files)?
     catch
-      err -> files.push(FileSummary { path = path.clone(), status, notice = unreadable(err) })
+      err -> files.push(FileSummary { path = path.clone(), status, notice_kind = .Unreadable, notice = unreadable(err) })
     if not (order is .Greater) then i += 1
     if not (order is .Less) then j += 1
 
@@ -145,7 +145,7 @@ pub def load_dir_blobs(
 ) -> Result (Vec u8, Vec u8) LoadedFileDiff
   needs Fs =
   if not file.notice.is_empty() then
-    let notice = LoadedFileDiff.notice(file.path, file.notice)
+    let notice = LoadedFileDiff.notice(file.path, file.notice, file.notice_kind)
     notice.is_binary = file.is_binary
     return .Err(move notice)
   try
@@ -153,7 +153,7 @@ pub def load_dir_blobs(
     let y = if file.status is .Deleted then Bytes.new() else read_side(new_dir, file.path, follow)?
     .Ok((bytes_to_vec(x), bytes_to_vec(y)))
   catch
-    err -> .Err(LoadedFileDiff.notice(file.path, unreadable(err)))
+    err -> .Err(LoadedFileDiff.notice(file.path, unreadable(err), .Unreadable))
 
 --- Rereads both sides of a selected entry, tolerating changes since the scan.
 pub def load_dir_diff(

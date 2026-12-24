@@ -1,3 +1,5 @@
+"use client";
+
 export { DiffViewer, type DiffViewerProps, type ViewerOptions } from "./DiffViewer.js";
 export {
   FileTree,
