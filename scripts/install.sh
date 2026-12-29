@@ -37,19 +37,25 @@ else
 fi
 
 cd "$SRC_DIR"
+# Optimize for size with whole-program LTO. Linux LTO needs LLD.
+FLAGS=(--release --opt s)
+if [ "$(uname -s)" = "Darwin" ] || command -v ld.lld >/dev/null 2>&1; then
+  FLAGS+=(--lto full)
+fi
+
 echo "Fetching Blood packages..."
 blood pkg fetch
 
 mkdir -p "$PREFIX"
 echo "Building bdiff (--release)..."
-blood build --release bdiff_tui.main -o "$PREFIX/bdiff"
+blood build "${FLAGS[@]}" bdiff_tui.main -o "$PREFIX/bdiff"
 chmod 755 "$PREFIX/bdiff"
 echo "Installed $("$PREFIX/bdiff" --version) -> $PREFIX/bdiff"
 
 BUILT_GUI=0
 if [ "$(uname -s)" = "Darwin" ] && command -v xcrun >/dev/null 2>&1 && xcrun --find clang >/dev/null 2>&1; then
   echo "Building bdiff-gui (--release, Metal)..."
-  blood build --release bdiff_gui.main -o "$PREFIX/bdiff-gui"
+  blood build "${FLAGS[@]}" bdiff_gui.main -o "$PREFIX/bdiff-gui"
   chmod 755 "$PREFIX/bdiff-gui"
   echo "Installed $("$PREFIX/bdiff-gui" --version) -> $PREFIX/bdiff-gui"
   BUILT_GUI=1

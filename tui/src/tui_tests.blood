@@ -1,0 +1,1327 @@
+// Headless `tui.TestApp` tests for layout hygiene, compacted file tree, modals, search, split/wrap, review workflow, virtualization, and sanitization.
+namespace bdiff_tui.tui_tests
+
+priv fn key_ev(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn send_key(
+    mut s: bdiff_core.state.AppState,
+    mut kb: bdiff_tui.keys.KeyBuffer,
+    code: u32,
+    mods: u8,
+) -> bdiff_core.state.Effect {
+    let ctx = bdiff_tui.keys.KeyCtx {
+        focus: s.focus,
+        has_search: !s.search_query.is_empty(),
+        has_visual: s.visual_anchor is .Some(_),
+    }
+    match bdiff_tui.keys.map_event(mut kb, key_ev(code, mods), s.overlay, ctx) {
+        .Some(act) => bdiff_core.state.update(mut s, act),
+        .None => .None,
+    }
+}
+
+priv fn sample_diff(path: str) -> bdiff_core.model.LoadedFileDiff {
+    bdiff_core.model.LoadedFileDiff {
+        path: path.clone(),
+        added: 3,
+        deleted: 1,
+        rows: [
+            bdiff_core.model.DiffRow.hunk_header("@@ -1,4 +1,6 @@ def greet"),
+            bdiff_core.model.DiffRow.context(1, 1, "def greet(name : str) -> str ="),
+            bdiff_core.model.DiffRow.deleted(2, "  \"hi\""),
+            bdiff_core.model.DiffRow.added(2, "  let greeting = \"hello\""),
+            bdiff_core.model.DiffRow.added(3, "\t\"hello, world!\""),
+            bdiff_core.model.DiffRow.context(3, 4, ""),
+            bdiff_core.model.DiffRow.hunk_header("@@ -20,3 +22,4 @@ def main"),
+            bdiff_core.model.DiffRow.context(20, 22, "def main() ="),
+            bdiff_core.model.DiffRow.added(23, "  let out = greet(\"bdiff\")"),
+            bdiff_core.model.DiffRow.context(21, 24, "  ()"),
+        ],
+        hunks: [
+            bdiff_core.model.HunkAnchor { row_idx: 0, header: "@@ -1,4 +1,6 @@ def greet", old_start: 1, new_start: 1 },
+            bdiff_core.model.HunkAnchor {
+                row_idx: 6,
+                header: "@@ -20,3 +22,4 @@ def main",
+                old_start: 20,
+                new_start: 22,
+            },
+        ],
+    }
+}
+
+priv fn sample_state() -> bdiff_core.state.AppState {
+    let s = bdiff_core.state.AppState.new(bdiff_core.model.DiffSession {
+        title: "Working tree",
+        repo_root: "/repo",
+        target: .WorkingTree,
+        files: [
+            bdiff_core.model.FileSummary { path: "src/greet.mbl", status: .Modified, added: 3, deleted: 1 },
+            bdiff_core.model.FileSummary { path: "src/new_mod.mbl", status: .Added, added: 12, deleted: 0 },
+            bdiff_core.model.FileSummary { path: "src/old.mbl", status: .Deleted, added: 0, deleted: 8 },
+        ],
+    })
+    bdiff_core.state.apply_loaded_diff(mut s, 0, sample_diff("src/greet.mbl"))
+    s
+}
+
+priv fn nested_tree_state() -> bdiff_core.state.AppState {
+    let s = bdiff_core.state.AppState.new(bdiff_core.model.DiffSession {
+        title: "Nested repo",
+        repo_root: "/repo",
+        target: .WorkingTree,
+        files: [
+            bdiff_core.model.FileSummary {
+                path: "src/components/ui/button.mbl",
+                status: .Modified,
+                added: 4,
+                deleted: 1,
+            },
+            bdiff_core.model.FileSummary { path: "src/components/ui/modal.mbl", status: .Added, added: 10, deleted: 0 },
+            bdiff_core.model.FileSummary { path: "README.md", status: .Modified, added: 2, deleted: 1 },
+        ],
+    })
+    bdiff_core.state.apply_loaded_diff(mut s, 0, sample_diff("src/components/ui/button.mbl"))
+    s
+}
+
+priv fn real_multi_hunk_state() -> bdiff_core.state.AppState {
+    let old_lines: Vec<str> = []
+    let new_lines: Vec<str> = []
+    let i: u64 = 1
+    while i <= 40 {
+        if i == 12 {
+            old_lines.push("let alpha_count = old_value + 1")
+            new_lines.push("let alpha_count = new_value + 1")
+        } else if i == 35 {
+            old_lines.push("let tail_flag = false")
+            new_lines.push("let tail_flag = true")
+            new_lines.push("let extra_added_line = 42")
+        } else {
+            old_lines.push("let unchanged_line_${i} = ${i}")
+            new_lines.push("let unchanged_line_${i} = ${i}")
+        }
+        i += 1
+    }
+    let loaded = bdiff_core.diff_view.build_file_diff(
+        "src/app.mbl",
+        "${std.text.join(old_lines, "\n")}\n",
+        "${std.text.join(new_lines, "\n")}\n",
+        2,
+    )
+    let s = bdiff_core.state.AppState.new(bdiff_core.model.DiffSession {
+        title: "Real diff",
+        repo_root: "/repo",
+        target: .WorkingTree,
+        files: [bdiff_core.model.FileSummary {
+            path: "src/app.mbl",
+            status: .Modified,
+            added: loaded.added,
+            deleted: loaded.deleted,
+        }],
+    })
+    bdiff_core.state.apply_loaded_diff(mut s, 0, move loaded)
+    s
+}
+
+test "clean render passes lint_layout, audit_frame, and audit_focus" {
+    let s = sample_state()
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(100u16, 20u16)
+    assert (app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) }) > 0)
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert tui.audit_focus(app.rt).is_empty()
+    let screen = app.text()
+    assert (screen.contains("bdiff v${bdiff_core.model.VERSION}"))
+    assert screen.contains("src/greet.mbl")
+    assert screen.contains("+3")
+    assert screen.contains("-1")
+    assert screen.contains("hunk 1/2")
+    assert screen.contains("[unified]")
+    assert screen.contains("FILES (3)")
+    assert screen.contains("def greet")
+    assert screen.contains("    \"hello, world!\"")
+}
+
+test "compacted SoA file tree renders folders and collapses on click" {
+    let s = nested_tree_state()
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(110u16, 20u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("src/components/ui")
+    assert app.contains("button.mbl")
+    assert app.contains("modal.mbl")
+    assert app.contains("README.md")
+    match app.click(5u16, 2u16) {
+        .Some(ix) => {
+            match app.rt.msg_at(ix) {
+                .Some(.Act { action }) => {
+                    assert action is .ToggleTreeNode
+                    let _ = bdiff_core.state.update(mut s, action)
+                }
+                _ => { assert false }
+            }
+        }
+        .None => { assert false }
+    }
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert !app.contains("modal.mbl")
+    assert app.contains("README.md")
+}
+
+test "fuzzy file picker modal opens with Ctrl+P, filters live, and jumps on Enter" {
+    let s = nested_tree_state()
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(110u16, 22u16)
+    let _ = send_key(mut s, mut kb, 112, terminal.MOD_CTRL)
+    assert (s.overlay is bdiff_core.state.Overlay.Picker { kind: .Files, .. })
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert tui.audit_focus(app.rt).is_empty()
+    assert app.contains("Go to File")
+    for ch in [109u32, 111u32, 100u32] {
+        let _ = send_key(mut s, mut kb, ch, 0)
+    }
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("> mod")
+    assert app.contains("modal.mbl")
+    let eff = send_key(mut s, mut kb, terminal.KEY_ENTER, 0)
+    assert s.overlay == bdiff_core.state.Overlay.None
+    assert s.selected_file == 1
+    assert (eff == bdiff_core.state.Effect.LoadFile { idx: 1 })
+}
+
+test "command palette modal opens with Space, filters, and executes ToggleSplit" {
+    let s = sample_state()
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(110u16, 22u16)
+    assert s.view_mode == bdiff_core.model.ViewMode.Unified
+    let _ = send_key(mut s, mut kb, 32, 0)
+    assert (s.overlay is bdiff_core.state.Overlay.Picker { kind: .Commands, .. })
+    for ch in [115u32, 112u32, 108u32, 105u32, 116u32] {
+        let _ = send_key(mut s, mut kb, ch, 0)
+    }
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert tui.audit_focus(app.rt).is_empty()
+    assert app.contains("Command Palette")
+    assert app.contains(": split")
+    let _ = send_key(mut s, mut kb, terminal.KEY_ENTER, 0)
+    assert s.overlay == bdiff_core.state.Overlay.None
+    assert s.view_mode == bdiff_core.model.ViewMode.Split
+}
+
+test "in-diff search highlights matches, jumps with n/N, and clears on Esc" {
+    let s = sample_state()
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(110u16, 18u16)
+    let _ = send_key(mut s, mut kb, 47, 0)
+    assert (s.overlay is bdiff_core.state.Overlay.Search { .. })
+    for ch in [103u32, 114u32, 101u32, 101u32, 116u32] {
+        let _ = send_key(mut s, mut kb, ch, 0)
+    }
+    assert s.search_matches.len() >= 3
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("/ greet")
+    assert app.contains("[match 1/")
+    let ansi = app.ansi_str()
+    assert ansi.contains("48;2;227;179;65")
+    assert ansi.contains("48;2;61;48;20")
+    let _ = send_key(mut s, mut kb, terminal.KEY_ENTER, 0)
+    assert s.overlay == bdiff_core.state.Overlay.None
+    assert s.search_query == "greet"
+    let _ = send_key(mut s, mut kb, 110, 0)
+    assert s.active_match == .Some(1)
+    let _ = send_key(mut s, mut kb, 78, 0)
+    assert s.active_match == .Some(0)
+    let _ = send_key(mut s, mut kb, terminal.KEY_ESCAPE, 0)
+    assert s.search_query.is_empty()
+    assert s.search_matches.is_empty()
+    let _ = send_key(mut s, mut kb, 47, 0)
+    let _ = send_key(mut s, mut kb, 97, 0)
+    let _ = send_key(mut s, mut kb, 98, 0)
+    let _ = send_key(mut s, mut kb, terminal.KEY_BACKSPACE, 0)
+    assert (s.overlay == bdiff_core.state.Overlay.Search { query: "a" })
+    let _ = send_key(mut s, mut kb, terminal.KEY_ESCAPE, 0)
+    assert s.overlay == bdiff_core.state.Overlay.None
+}
+
+test "split view renders side-by-side with intraline highlights and falls back on narrow terminals" {
+    let s = real_multi_hunk_state()
+    let _ = bdiff_core.state.update(mut s, .ToggleViewMode)
+    let _ = bdiff_core.state.update(mut s, .ToggleSidebar)
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let wide = tui.TestApp.new<bdiff_tui.draw.UiMsg>(120u16, 22u16)
+    let _ = wide.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(wide.rt.r#view.decl, wide.rt.laid).is_empty()
+    assert tui.audit_frame(wide.rt.r#view.decl, wide.rt.laid, wide.rt.grid).is_empty()
+    assert wide.contains("[split]")
+    assert wide.contains("old_value")
+    assert wide.contains("new_value")
+    assert wide.contains("│")
+    let ansi = wide.ansi_str()
+    assert ansi.contains("48;2;31;82;54") || ansi.contains("48;2;90;35;43")
+    let narrow = tui.TestApp.new<bdiff_tui.draw.UiMsg>(70u16, 20u16)
+    let _ = narrow.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(narrow.rt.r#view.decl, narrow.rt.laid).is_empty()
+    assert tui.audit_frame(narrow.rt.r#view.decl, narrow.rt.laid, narrow.rt.grid).is_empty()
+    assert narrow.contains("[narrow→unified]")
+    assert narrow.contains("old_value")
+}
+
+test "interactive context gap expansion works via click and keyboard" {
+    let s = real_multi_hunk_state()
+    let _ = bdiff_core.state.update(mut s, .ToggleSidebar)
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(100u16, 24u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("hidden · e/click]")
+    assert !app.contains("unchanged_line_1 = 1")
+    match app.click(20u16, 2u16) {
+        .Some(ix) => {
+            match app.rt.msg_at(ix) {
+                .Some(.Act { action }) => {
+                    assert (action == .ExpandGap { gap_idx: 0 })
+                    let _ = bdiff_core.state.update(mut s, action)
+                }
+                _ => { assert false }
+            }
+        }
+        .None => { assert false }
+    }
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("unchanged_line_1 = 1")
+    let _ = bdiff_core.state.update(mut s, .ExpandAllGaps)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert !app.contains("hidden · e/click]")
+}
+
+test "horizontal scroll and soft wrap render cleanly with variable-height VList" {
+    let long_line = "let very_long_identifier_name = \"0123456789 abcdefghijklmnopqrstuvwxyz END_MARKER\""
+    let s = bdiff_core.state.AppState.new(bdiff_core.model.DiffSession {
+        title: "Long lines",
+        repo_root: "/repo",
+        target: .WorkingTree,
+        files: [bdiff_core.model.FileSummary { path: "long.mbl", status: .Added, added: 2, deleted: 0 }],
+    })
+    let _ = bdiff_core.state.update(mut s, .ToggleSidebar)
+    bdiff_core.state.apply_loaded_diff(
+        mut s,
+        0,
+        bdiff_core.diff_view.build_file_diff("long.mbl", "", "${long_line}\nlet short = 1\n", 3),
+    )
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(56u16, 12u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert !app.contains("END_MARKER")
+    let _ = bdiff_core.state.update(mut s, .ScrollX { delta: 48 })
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("[col +48]")
+    assert app.contains("END_MARKER")
+    let _ = bdiff_core.state.update(mut s, .ScrollXReset)
+    let _ = bdiff_core.state.update(mut s, .ToggleWrap)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("[wrap]")
+    assert app.contains("END_MARKER")
+    assert vl.vl.total_rows() > vl.vl.len().to_i64()
+    assert bdiff_tui.draw.wrapped_line_count(long_line, 20) >= 4
+    assert bdiff_core.view_helpers.col_skip_byte("abcdef", 3) == (3, 0)
+    let _ = bdiff_core.state.update(mut s, .ToggleViewMode)
+    let wide_wrap = tui.TestApp.new<bdiff_tui.draw.UiMsg>(92u16, 14u16)
+    let _ = wide_wrap.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(wide_wrap.rt.r#view.decl, wide_wrap.rt.laid).is_empty()
+    assert tui.audit_frame(wide_wrap.rt.r#view.decl, wide_wrap.rt.laid, wide_wrap.rt.grid).is_empty()
+    assert wide_wrap.contains("[split]")
+    assert wide_wrap.contains("[wrap]")
+    assert wide_wrap.contains("END_MARKER")
+}
+
+test "terminal hazard escapes are sanitized across unified, split, scrolled, wrapped, and modal paths" {
+    let hazard_path = "evil\u{1b}]2;TITLE\u{07}.rs"
+    let hazard_line = "let x = \"\u{1b}[31mINJECT\u{1b}[0m\u{1b}]2;PWNED\u{07}\u{202e}safe_tail_text_here\";"
+    let s = bdiff_core.state.AppState.new(bdiff_core.model.DiffSession {
+        title: "Hazard\u{1b}[2J test",
+        repo_root: "/repo",
+        target: .WorkingTree,
+        files: [bdiff_core.model.FileSummary { path: hazard_path.clone(), status: .Modified, added: 1, deleted: 0 }],
+    })
+    bdiff_core.state.apply_loaded_diff(
+        mut s,
+        0,
+        bdiff_core.diff_view.build_file_diff(hazard_path, "", "${hazard_line}\n", 3),
+    )
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(120u16, 16u16)
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    let rendered = app.text()
+    assert (!rendered.contains("\u{1b}"))
+    assert (!rendered.contains("\u{07}"))
+    assert (!rendered.contains("\u{202e}"))
+    assert !rendered.contains("PWNED")
+    assert !rendered.contains("[31m")
+    assert rendered.contains("INJECT")
+    assert rendered.contains("safe_tail")
+    let _ = bdiff_core.state.update(mut s, .ToggleViewMode)
+    let _ = bdiff_core.state.update(mut s, .ToggleWrap)
+    let _ = bdiff_core.state.update(mut s, .OpenFilePicker)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    let rendered2 = app.text()
+    assert (!rendered2.contains("\u{1b}"))
+    assert (!rendered2.contains("\u{07}"))
+    assert !rendered2.contains("PWNED")
+    assert bdiff_tui.draw.expand_tabs("\tfoo") == "    foo"
+    assert (bdiff_tui.draw.sanitize_code_line("\t\u{1b}[31mhi\u{1b}[0m") == "    hi")
+}
+
+test "cli argument parser handles v0.0.9 flags, completions, pr, tracked, git-cli, theme, patch/pipe, and merge-base targets" {
+    assert (bdiff_shell.cli.parse_args(["--tracked"], "bdiff") == .Run {
+        target: .WorkingTreeTracked,
+        options: bdiff_shell.cli.CliOptions {},
+    })
+    assert (bdiff_shell.cli.parse_args(["-uno"], "bdiff") == .Run {
+        target: .WorkingTreeTracked,
+        options: bdiff_shell.cli.CliOptions {},
+    })
+    assert (bdiff_shell.cli.parse_args(["pr", "42"], "bdiff") == .Run {
+        target: .PullRequest { reference: "42" },
+        options: bdiff_shell.cli.CliOptions {},
+    })
+    assert (bdiff_shell.cli.parse_args(["pr"], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["--completions", "zsh"], "bdiff") == .Completions { shell: "zsh" })
+    assert (bdiff_shell.cli.parse_args(["--completions=bash"], "bdiff") == .Completions { shell: "bash" })
+    assert (bdiff_shell.cli.parse_args(["--completions", "fish"], "bdiff") == .Completions { shell: "fish" })
+    assert (bdiff_shell.cli.parse_args(["--completions"], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["--completions="], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["--git-cli", "HEAD~1..HEAD"], "bdiff") == .Run {
+        target: .Range { from: "HEAD~1", to: "HEAD" },
+        options: bdiff_shell.cli.CliOptions { git_cli: true },
+    })
+    match bdiff_tui.completions.generate("zsh") {
+        .Some(s) => {
+            assert s.contains("#compdef bdiff")
+            assert s.contains("--git-cli")
+            assert s.contains("--follow-symlinks") && s.contains("--preview")
+            assert s.contains("--completions")
+            assert s.contains("catppuccin-mocha")
+        }
+        .None => { assert false }
+    }
+    match bdiff_tui.completions.generate("bash") {
+        .Some(s) => {
+            assert s.contains("complete -F _bdiff_completions bdiff")
+            assert s.contains("--git-cli")
+            assert s.contains("--follow-symlinks") && s.contains("--preview")
+            assert s.contains("pierre-dark")
+        }
+        .None => { assert false }
+    }
+    match bdiff_tui.completions.generate("fish") {
+        .Some(s) => {
+            assert s.contains("complete -c bdiff")
+            assert s.contains("-l git-cli")
+            assert s.contains("-l follow-symlinks") && s.contains("-l preview")
+            assert s.contains("-l completions")
+        }
+        .None => { assert false }
+    }
+    assert bdiff_tui.completions.generate("powershell") is .None
+    let def_opts = bdiff_shell.cli.CliOptions {}
+    let split_wrap = bdiff_shell.cli.CliOptions { view_mode: .Split, wrap_lines: true }
+    let watch_ws_min = bdiff_shell.cli.CliOptions {
+        watch: true,
+        diff_opts: bdiff_core.model.DiffOpts {
+            space: bdiff_core.model.SpaceMode.IgnoreAll,
+            algo: bdiff_core.model.AlgoMode.Minimal,
+        },
+    }
+    assert (bdiff_shell.cli.parse_args([], "bdiff") == .Run { target: .WorkingTree, options: def_opts.clone() })
+    assert bdiff_shell.cli.parse_args(["--help"], "bdiff") == .Help
+    assert bdiff_shell.cli.parse_args(["-V"], "bdiff") == .Version
+    assert bdiff_shell.cli.parse_args(["--list-themes"], "bdiff") == .ListThemes
+    assert (bdiff_shell.cli.parse_args(["--theme", "pierre-light"], "bdiff") == .Run {
+        target: .WorkingTree,
+        options: bdiff_shell.cli.CliOptions { theme_arg: "pierre-light" },
+    })
+    assert (bdiff_shell.cli.parse_args(["-T", "github-dark", "--split"], "bdiff") == .Run {
+        target: .WorkingTree,
+        options: bdiff_shell.cli.CliOptions { view_mode: .Split, theme_arg: "github-dark" },
+    })
+    assert (bdiff_shell.cli.parse_args(["--theme=/tmp/custom.json", "HEAD"], "bdiff") == .Run {
+        target: .Commit { rev: "HEAD" },
+        options: bdiff_shell.cli.CliOptions { theme_arg: "/tmp/custom.json" },
+    })
+    assert bdiff_shell.cli.parse_args(["--theme"], "bdiff") is .BadArgs
+    assert bdiff_shell.cli.parse_args(["--theme="], "bdiff") is .BadArgs
+    assert (bdiff_shell.cli.parse_args(["--staged"], "bdiff") == .Run { target: .Staged, options: def_opts.clone() })
+    assert (bdiff_shell.cli.parse_args(["--cached"], "bdiff") == .Run { target: .Staged, options: def_opts.clone() })
+    assert (bdiff_shell.cli.parse_args(["-s", "-w", "HEAD~3..HEAD"], "bdiff") == .Run {
+        target: .Range { from: "HEAD~3", to: "HEAD" },
+        options: split_wrap,
+    })
+    assert (bdiff_shell.cli.parse_args(["main...feature"], "bdiff") == .Run {
+        target: .MergeBase { from: "main", to: "feature" },
+        options: def_opts.clone(),
+    })
+    assert (bdiff_shell.cli.parse_args(["-"], "bdiff") == .Run { target: .PatchStdin, options: def_opts.clone() })
+    assert (bdiff_shell.cli.parse_args(["-W", "-b", "--minimal", "a.diff"], "bdiff") == .Run {
+        target: .PatchFile { path: "a.diff" },
+        options: watch_ws_min,
+    })
+    assert (bdiff_shell.cli.parse_args(["old.mbl", "new.mbl", "--split"], "bdiff") == .Run {
+        target: .FilePair { old_path: "old.mbl", new_path: "new.mbl" },
+        options: bdiff_shell.cli.CliOptions { view_mode: .Split },
+    })
+    assert bdiff_shell.cli.parse_args(["--bogus"], "bdiff") is .BadArgs
+    match bdiff_shell.cli.parse_args(["--staged", "foo"], "bdiff") {
+        .BadArgs { message } => { assert message.contains("unexpected argument after --staged: foo") }
+        _ => { assert false }
+    }
+    let list_text = bdiff_shell.cli.format_themes_list()
+    assert list_text.contains("pierre-dark") && list_text.contains("catppuccin-mocha")
+    assert bdiff_shell.cli.is_light_colorfgbg("0;15") && bdiff_shell.cli.is_light_colorfgbg("0;7") && !bdiff_shell.cli.is_light_colorfgbg("15;0")
+}
+
+test "theme resolver loads built-ins, VS Code JSONC files, and rejects invalid themes" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let custom_json = """
+      {
+        // Custom VS Code theme with comments and trailing comma
+        "name": "Solar Custom",
+        "type": "dark",
+        "colors": {
+          "editor.background": "#102030",
+          "editor.foreground": "#d0e0f0",
+        },
+        "tokenColors": [
+          { "scope": "keyword", "settings": { "foreground": "#ff5588" } },
+        ]
+      }
+      """
+        let assert .Ok(_) = try std.sys.write_text("solar.json", custom_json)
+        let assert .Ok(_) = try std.sys.write_text("broken.json", "{ not valid json")
+        match bdiff_shell.cli.resolve_theme_spec("pierre-light") {
+            .Ok((t, auto)) => { assert t.name == "pierre-light" && t.is_light && !auto }
+            .Err(_) => { assert false }
+        }
+        match bdiff_shell.cli.resolve_theme_spec("solar.json") {
+            .Ok((t, auto)) => { assert t.name == "Solar Custom" && t.bg == 0x102030ff && t.keyword == 0xff5588ff && !auto }
+            .Err(_) => { assert false }
+        }
+        assert bdiff_shell.cli.resolve_theme_spec("missing.json") is .Err
+        assert bdiff_shell.cli.resolve_theme_spec("broken.json") is .Err
+    }
+}
+
+test "live theme cycling switches dark to light RGB SGR and renders language badges cleanly" {
+    let s = sample_state()
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(120u16, 20u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert tui.audit_focus(app.rt).is_empty()
+    assert app.contains("[blood-ml]") && app.contains("[pierre-dark]")
+    assert app.ansi_str().contains("48;2;13;17;23")
+    let _ = send_key(mut s, mut kb, 116, 0)
+    assert s.theme.name == "pierre-light"
+    let light_app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(120u16, 20u16)
+    let _ = light_app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(light_app.rt.r#view.decl, light_app.rt.laid).is_empty()
+    assert tui.audit_frame(light_app.rt.r#view.decl, light_app.rt.laid, light_app.rt.grid).is_empty()
+    assert light_app.contains("[pierre-light]")
+    assert light_app.ansi_str().contains("48;2;255;255;255")
+    let poly = bdiff_core.state.AppState.from_patch(
+        bdiff_core.model.DiffSession {
+            title: "Polyglot",
+            repo_root: "/repo",
+            target: .WorkingTree,
+            files: [
+                bdiff_core.model.FileSummary { path: "cmd/server.go", status: .Modified, added: 1, deleted: 0 },
+                bdiff_core.model.FileSummary { path: "config.yaml", status: .Modified, added: 1, deleted: 0 },
+            ],
+        },
+        [
+            bdiff_core.diff_view.build_file_diff(
+                "cmd/server.go",
+                "package main\n",
+                "package main\nfunc serve() {}\n",
+                3,
+            ),
+            bdiff_core.diff_view.build_file_diff("config.yaml", "port: 8080\n", "port: 9090\n", 3),
+        ],
+    )
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut poly, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("[go]")
+    let _ = bdiff_core.state.update(mut poly, .NextFile)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut poly, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("[yaml]")
+}
+
+test "v0.0.6 viewed tracking, inline notes, Markdown export, hunk staging, and conflicts" {
+    let s = sample_state()
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(120u16, 22u16)
+    let _ = send_key(mut s, mut kb, 118, 0)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert tui.audit_focus(app.rt).is_empty()
+    assert app.contains("✓ 1/3")
+    assert send_key(mut s, mut kb, 93, 0) == bdiff_core.state.Effect.None
+    assert (send_key(mut s, mut kb, 118, 0) == bdiff_core.state.Effect.LoadFile { idx: 1 })
+    let _ = bdiff_core.state.update(mut s, .SelectFile { idx: 0 })
+    let _ = send_key(mut s, mut kb, 106, 0)
+    let _ = send_key(mut s, mut kb, 99, 0)
+    assert (s.overlay is bdiff_core.state.Overlay.NoteEditor { .. })
+    for ch in [99u32, 104u32, 101u32, 99u32, 107u32, 32u32, 111u32, 107u32] {
+        let _ = send_key(mut s, mut kb, ch, 0)
+    }
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("Review Note")
+    assert app.contains("> check ok")
+    let _ = send_key(mut s, mut kb, terminal.KEY_ENTER, 0)
+    assert s.overlay == bdiff_core.state.Overlay.None
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("notes:1")
+    assert app.contains("note: check ok")
+    assert app.contains("·1")
+    let _ = bdiff_core.state.update(mut s, .ToggleViewMode)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("note: check ok")
+    let _ = bdiff_core.state.update(mut s, .ToggleViewMode)
+    match send_key(mut s, mut kb, 77, 0) {
+        .CopyText { text, label } => {
+            assert label.contains("Markdown") && text.contains("# Review Notes")
+            assert text.contains("src/greet.mbl") && text.contains("check ok")
+            assert (terminal.clip_seq(text).starts_with("\u{1b}]52;c;"))
+        }
+        _ => { assert false }
+    }
+    match send_key(mut s, mut kb, 97, 0) {
+        .GitApplyPatch { repo_root, patch, cached, reverse, .. } => {
+            assert repo_root == "/repo" && cached && !reverse && patch.contains("diff --git")
+        }
+        _ => { assert false }
+    }
+    s.session.target = .Staged
+    match send_key(mut s, mut kb, 120, 0) {
+        .GitApplyPatch { cached, reverse, .. } => { assert cached && reverse }
+        _ => { assert false }
+    }
+    let conflict_src = """
+    let before = 1
+    <<<<<<< HEAD
+    let val = 10
+    =======
+    let val = 20
+    >>>>>>> feature
+    let after = 2
+    """
+    let cs = bdiff_core.state.AppState.new(bdiff_core.model.DiffSession {
+        title: "Working tree",
+        repo_root: "/repo",
+        target: .WorkingTree,
+        files: [bdiff_core.model.FileSummary { path: "src/merge.mbl", status: .Conflicted }],
+    })
+    bdiff_core.state.apply_loaded_diff(mut cs, 0, bdiff_core.review.parse_conflict_file("src/merge.mbl", conflict_src))
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut cs, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("[1 ours · 2 theirs · 3 both]")
+    assert app.contains("let val = 10") && app.contains("let val = 20")
+    assert (send_key(mut cs, mut kb, 49, 0) == bdiff_core.state.Effect.ResolveConflict {
+        file_idx: 0,
+        block_idx: 0,
+        choice: bdiff_core.model.ConflictChoice.Ours,
+    })
+    assert (send_key(mut cs, mut kb, 50, 0) == bdiff_core.state.Effect.ResolveConflict {
+        file_idx: 0,
+        block_idx: 0,
+        choice: bdiff_core.model.ConflictChoice.Theirs,
+    })
+    assert (send_key(mut cs, mut kb, 51, 0) == bdiff_core.state.Effect.ResolveConflict {
+        file_idx: 0,
+        block_idx: 0,
+        choice: bdiff_core.model.ConflictChoice.Both,
+    })
+    let _ = bdiff_core.state.update(mut cs, .ToggleViewMode)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut cs, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+}
+
+test "patch mode, rename display, and W/A diff option toggles render cleanly" {
+    let raw_patch = """
+    diff --git a/src/old_name.mbl b/src/new_name.mbl
+    similarity index 92%
+    rename from src/old_name.mbl
+    rename to src/new_name.mbl
+    --- a/src/old_name.mbl
+    +++ b/src/new_name.mbl
+    @@ -1,2 +1,2 @@
+    -let a = 1
+    +let a = 2
+     let b = 3
+    """
+    let parsed = bdiff_core.patch.parse_patch("demo.patch", raw_patch)
+    let s = bdiff_core.state.AppState.from_patch(move parsed.session, move parsed.diffs)
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(120u16, 18u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert tui.audit_focus(app.rt).is_empty()
+    assert app.contains("[patch]")
+    assert app.contains("src/old_name.mbl → src/new_name.mbl (92%)")
+    assert app.contains("R ")
+    let repo_s = sample_state()
+    repo_s.watching = true
+    let _ = bdiff_core.state.update(mut repo_s, .ToggleIgnoreWhitespace)
+    let _ = bdiff_core.state.update(mut repo_s, .ToggleDiffAlgorithm)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut repo_s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("[watch]") && app.contains("[ignore-ws]") && app.contains("[minimal]")
+}
+
+test "chord cancel clears pending buffer and asymmetric gutter aligns wide line numbers" {
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    assert (bdiff_tui.keys.map_event(mut kb, key_ev(93, 0), .None, bdiff_tui.keys.KeyCtx {}) is .None)
+    assert kb.pending == bdiff_tui.keys.ChordPrefix.RightBracket
+    assert kb.hint() == "]…"
+    assert (bdiff_tui.keys.map_event(mut kb, key_ev(terminal.KEY_ESCAPE, 0), .None, bdiff_tui.keys.KeyCtx {}) is .None)
+    assert kb.pending == bdiff_tui.keys.ChordPrefix.None
+    assert kb.hint() == ""
+    let s = bdiff_core.state.AppState.new(bdiff_core.model.DiffSession {
+        title: "Wide lines",
+        repo_root: "/repo",
+        target: .WorkingTree,
+        files: [bdiff_core.model.FileSummary { path: "wide.mbl", status: .Modified, added: 1, deleted: 1 }],
+    })
+    bdiff_core.state.apply_loaded_diff(
+        mut s,
+        0,
+        bdiff_core.model.LoadedFileDiff {
+            path: "wide.mbl",
+            added: 1,
+            deleted: 1,
+            rows: [
+                bdiff_core.model.DiffRow.added(10050, "new_line"),
+                bdiff_core.model.DiffRow.deleted(999, "old_line"),
+            ],
+        },
+    )
+    let vl = bdiff_tui.draw.VListState {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(80u16, 10u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("▎      10050 + new_line")
+    assert app.contains("   999       - old_line")
+}
+
+test "1,000-file virtualized sidebar and 10,000-row diff stay under 250 nodes and audit clean" {
+    let files: Vec<bdiff_core.model.FileSummary> = []
+    let i: u64 = 0
+    while i < 1000 {
+        let dir = i / 50
+        files.push(bdiff_core.model.FileSummary {
+            path: "pkg_${dir}/mod_${i}.mbl",
+            status: .Modified,
+            added: 2,
+            deleted: 1,
+        })
+        i += 1
+    }
+    let rows: Vec<bdiff_core.model.DiffRow> = []
+    let r: u64 = 0
+    while r < 10000 {
+        rows.push(bdiff_core.model.DiffRow.context(r + 1, r + 1, "let value_${r} = ${r}"))
+        r += 1
+    }
+    let s = bdiff_core.state.AppState.new(bdiff_core.model.DiffSession {
+        title: "Monorepo",
+        repo_root: "/mono",
+        target: .WorkingTree,
+        files,
+    })
+    bdiff_core.state.apply_loaded_diff(
+        mut s,
+        0,
+        bdiff_core.model.LoadedFileDiff { path: "pkg_0/mod_0.mbl", added: 2, deleted: 1, rows },
+    )
+    let _ = bdiff_core.state.update(mut s, .SetViewport { rows: 28, cols: 120 })
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(120u16, 30u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.rt.node_count() < 250
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert tui.audit_focus(app.rt).is_empty()
+    assert app.contains("FILES (1000)") && app.contains("mod_0.mbl")
+    let _ = bdiff_core.state.update(mut s, .SelectFile { idx: 999 })
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert s.tree_scroll > 0
+    assert app.rt.node_count() < 250
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("mod_999.mbl")
+}
+
+test "v0.0.9 visual selection V+y copy, ranged note, help modal, resizable sidebar, and unviewed filter" {
+    let s = sample_state()
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(120u16, 24u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    let _ = send_key(mut s, mut kb, 106, 0)
+    let _ = send_key(mut s, mut kb, 86, 0)
+    let _ = send_key(mut s, mut kb, 106, 0)
+    // Move cursor onto row 1, enter visual selection `V`, extend down 2 rows, verify `[VISUAL 3 lines]` and `y` copy.
+    let _ = send_key(mut s, mut kb, 106, 0)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("[VISUAL 3 lines]")
+    match send_key(mut s, mut kb, 121, 0) {
+        .CopyText { text, .. } => {
+            assert text.contains("def greet") && text.contains("let greeting")
+            assert (terminal.clip_seq(text).starts_with("\u{1b}]52;c;"))
+        }
+        _ => { assert false }
+    }
+    // Attach ranged note (`c`) over the visual range and verify `L1–L2` callout renders cleanly.
+    let _ = send_key(mut s, mut kb, 86, 0)
+    let _ = send_key(mut s, mut kb, 107, 0)
+    let _ = send_key(mut s, mut kb, 99, 0)
+    for ch in [114u32, 97u32, 110u32, 103u32, 101u32] {
+        let _ = send_key(mut s, mut kb, ch, 0)
+    }
+    let _ = send_key(mut s, mut kb, terminal.KEY_ENTER, 0)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert app.contains("range")
+    // Resize sidebar (`>`), toggle unviewed filter (`U`) after marking file 0 viewed (`v`), and open/close Help (`?`).
+    let _ = send_key(mut s, mut kb, 62, 0)
+    assert s.sidebar_width == 34
+    let _ = send_key(mut s, mut kb, 118, 0)
+    let _ = send_key(mut s, mut kb, 85, 0)
+    assert s.filter_unviewed
+    let _ = send_key(mut s, mut kb, 63, 0)
+    assert s.overlay == bdiff_core.state.Overlay.Help
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert tui.lint_layout(app.rt.r#view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert (app.contains("bdiff v${bdiff_core.model.VERSION} · Keybindings"))
+    assert app.contains("[unviewed]")
+    let _ = send_key(mut s, mut kb, 63, 0)
+    assert s.overlay == bdiff_core.state.Overlay.None
+}
+
+test "TUI # removes the gutter, tabs follow preferences, and I cycles highlighting" {
+    let s = sample_state()
+    s.sidebar_open = false
+    s.tab_width = 2
+    bdiff_core.state.apply_loaded_diff(
+        mut s,
+        0,
+        bdiff_core.diff_view.build_file_diff("plain.txt", "fooBar\n", "fooBaz\nA\tB\n", 3),
+    )
+    let vl = bdiff_tui.draw.VListState {}
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(120u16, 18u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.contains("2 + A  B")
+    let _ = send_key(mut s, mut kb, '#', 0)
+    assert !s.show_line_numbers
+    let _ = send_key(mut s, mut kb, 'I', 0)
+    assert s.diff_opts.intraline_mode == .Char
+    let assert .Some(d) = s.diffs[0]
+    assert d.rows[1].intraline[0].start == 5
+    s.tab_width = 7
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.contains("+ A       B")
+    assert !app.contains("2 + A")
+    assert app.contains("Intraline: char")
+    let _ = send_key(mut s, mut kb, 'I', 0)
+    assert s.diff_opts.intraline_mode == .Off
+    let _ = bdiff_core.state.update(mut s, .ToggleViewMode)
+    let _ = bdiff_core.state.update(mut s, .ToggleWrap)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.contains("[split]") && app.contains("+ A       B")
+    assert !app.contains("2 + A")
+    let _ = send_key(mut s, mut kb, '#', 0)
+    let _ = send_key(mut s, mut kb, 'I', 0)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.contains("2 + A       B")
+    assert s.diff_opts.intraline_mode == .Word
+}
+
+test "both frontends classify directory operands and honor the last symlink flag" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.write_text("/file", "text")?
+        assert (bdiff_shell.cli.parse_command(["/a", "/b"], "bdiff") == .Run {
+            target: .DirPair { old_dir: "/a", new_dir: "/b" },
+            options: bdiff_shell.cli.CliOptions {},
+        })
+        assert (bdiff_shell.cli.parse_command(["-L", "/a", "/b"], "bdiff-gui") == .Run {
+            target: .DirPair { old_dir: "/a", new_dir: "/b", follow_symlinks: true },
+            options: bdiff_shell.cli.CliOptions { follow_symlinks: true },
+        })
+        assert bdiff_shell.cli.parse_command(
+            ["--follow-symlinks", "/a", "/b", "--no-follow-symlinks"],
+            "bdiff",
+        ) == bdiff_shell.cli.parse_command(["/a", "/b"], "bdiff")
+        assert (bdiff_shell.cli.parse_command(["/file", "/a"], "bdiff") is .BadArgs { .. })
+        assert (bdiff_shell.cli.parse_command(["/a", "/file"], "bdiff-gui") is .BadArgs { .. })
+    }
+}
+
+test "apply accepts one action, stdin, alias, output and option terminator" {
+    assert (bdiff_shell.cli.parse_args(["apply", "f", "-"], "bdiff") == .Apply { base: "f", patch: "-", mode: .Stdout })
+    assert (bdiff_shell.cli.parse_args(["patch", "--check", "f", "p"], "bdiff") == .Apply { base: "f", patch: "p", mode: .Check })
+    assert (bdiff_shell.cli.parse_args(
+        ["apply", "--preview", "--", "-f", "-p"],
+        "bdiff",
+    ) == .Apply { base: "-f", patch: "-p", mode: .Preview })
+    assert (bdiff_shell.cli.parse_args(["apply", "-o", "out", "f", "p"], "bdiff") == .Apply {
+        base: "f",
+        patch: "p",
+        mode: .Output { path: "out" },
+    })
+    assert bdiff_shell.cli.parse_args(["apply", "f", "p", "--output=out"], "bdiff") == bdiff_shell.cli.parse_args(["apply", "--output", "out", "f", "p"], "bdiff")
+    assert (bdiff_shell.cli.parse_args(["apply", "-i", "f", "p"], "bdiff") == .Apply { base: "f", patch: "p", mode: .InPlace })
+    assert bdiff_shell.cli.parse_args(["apply", "--in-place", "f", "p"], "bdiff") == bdiff_shell.cli.parse_args(["apply", "-i", "f", "p"], "bdiff")
+    assert (bdiff_shell.cli.parse_args(["apply", "--check", "-i", "f", "p"], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["apply", "--preview", "-o", "x", "f", "p"], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["apply", "f", "p", "-o"], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["apply", "-i", "f"], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["apply", "--bad", "f", "p"], "bdiff") is .BadArgs { .. })
+    assert (bdiff_shell.cli.parse_args(["--", "apply", "p"], "bdiff") is .Run { target: .FilePair { .. }, .. })
+}
+
+test "apply streams bytes, checks, previews and writes only the requested file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let patch = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n"
+        std.sys.write_text("/f", "old\n")?
+        std.sys.write_text("/p", patch)?
+        std.sys.Stdio.Capture.feed_text(patch)
+        assert bdiff_tui.apply.run_apply("/f", "-", .Stdout) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "new"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bdiff_tui.apply.run_apply("/f", "/p", .Check) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("+1 -1")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bdiff_tui.apply.run_apply("/f", "/p", .Preview) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("-old\n+new\n\\ No newline")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert (bdiff_tui.apply.run_apply("/f", "/p", .Output { path: "/out" }) == 0)
+        assert std.sys.Fs.read_text("/out")? == "new"
+        assert std.sys.Fs.read_text("/f")? == "old\n"
+        assert bdiff_tui.apply.run_apply("/f", "/p", .InPlace) == 0
+        assert std.sys.Fs.read_text("/f")? == "new"
+        assert std.sys.Fs.read_text("/p")? == patch
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "failed apply cannot publish a prefix or truncate existing files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/base", "a\nb\nc\n")?
+        std.sys.write_text("/out", "existing")?
+        let before = std.sys.Fs.read("/base")?
+        std.sys.write_text("/p", "@@ -1 +1 @@\n-a\n+A\n@@ -3 +3 @@\n-wrong\n+C\n")?
+        assert bdiff_tui.apply.run_apply("/base", "/p", .InPlace) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("patch line 5")
+        assert (bdiff_tui.apply.run_apply("/base", "/p", .Output { path: "/out" }) == 1)
+        assert (bdiff_tui.apply.run_apply("/base", "/p", .Output { path: "/absent" }) == 1)
+        assert bdiff_tui.apply.run_apply("/base", "/p", .Stdout) == 1
+        assert !std.sys.Fs.exists("/absent")?
+        assert std.sys.Fs.read_text("/out")? == "existing"
+        std.sys.write_text("/p", "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+A\n--- c\n+++ d\n@@ -1 +1 @@\n-c\n+C\n")?
+        assert bdiff_tui.apply.run_apply("/base", "/p", .InPlace) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("multi-file")
+        assert std.sys.Fs.read("/base")? == before && std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+priv fn cli_options(args: Vec<str>) -> bdiff_shell.cli.CliOptions {
+    let assert .Run { options, .. } = bdiff_shell.cli.parse_args(args, "bdiff")
+    options
+}
+
+test "stdout aliases, format precedence, context numbers, labels and color" {
+    for flag in ["--patch", "--no-tui", "--stdout", "--format=unified", "--exit-code"] {
+        assert (cli_options([flag.clone()]).output_mode == .Patch { format: .Unified })
+    }
+    for flag in ["-c", "--context-format", "--format=context"] {
+        assert (cli_options([flag.clone(), "--patch"]).output_mode == .Patch { format: .Context })
+    }
+    for flag in ["-e", "--ed", "--format=ed"] {
+        assert (cli_options([flag.clone()]).output_mode == .Patch { format: .Ed })
+    }
+    for flag in ["-n", "--rcs", "--format=rcs"] {
+        assert (cli_options([flag.clone()]).output_mode == .Patch { format: .Rcs })
+    }
+    assert cli_options(["--stat", "--format", "context"]).output_mode == .Stat
+    assert cli_options(["--format=ed", "-q"]).output_mode == .Brief
+    assert cli_options(["--brief", "--patch"]).output_mode == .Brief
+    assert cli_options(["--numstat", "-n"]).output_mode == .NumStat
+    assert cli_options(["-U0"]).diff_opts.context == 0
+    assert cli_options(["-U5"]).diff_opts.context == 5
+    assert cli_options(["-U", "4"]).diff_opts.context == 4
+    assert cli_options(["--context", "6"]).diff_opts.context == 6
+    let o = cli_options(["--exit-code", "--context=7", "--label", "A name", "--label=B", "--color=always"])
+    assert o.exit_code && o.color == .Always && o.diff_opts.context == 7
+    assert o.diff_opts.label_old == .Some("A name") && o.diff_opts.label_new == .Some("B")
+    assert cli_options(["--color", "always", "--no-color"]).color == .Never
+    assert cli_options(["--color=auto"]).color == .Auto
+    for bad in ["-U", "-U-1", "--context=", "-U1x", "-U18446744073709551616", "--label", "--format", "--format=bad", "--color", "--color=maybe"] {
+        assert bdiff_shell.cli.parse_args([bad.clone()], "bdiff") is .BadArgs
+    }
+    assert bdiff_shell.cli.parse_args(["--label=a", "--label=b", "--label=c"], "bdiff") is .BadArgs
+    assert (bdiff_shell.cli.parse_args(["--patch", "--", "-U9", "-i"], "bdiff") is .Run { target: .FilePair { .. }, .. })
+}
+
+test "interactive flags retain their meanings alongside new comparison options" {
+    let o = cli_options(["-s", "-u", "-w", "-W", "-b", "--minimal", "--git-cli", "-T", "auto", "-U0", "-B", "-i"])
+    assert o.view_mode == .Unified && o.wrap_lines && o.watch && o.git_cli
+    assert o.theme_arg == "auto" && o.output_mode == bdiff_core.format_out.CliOutputMode.Interactive
+    assert (o.diff_opts == bdiff_core.model.DiffOpts {
+        context: 0,
+        space: .IgnoreAll,
+        algo: .Minimal,
+        ignore_blank: true,
+        ignore_case: true,
+    })
+    let long = cli_options(["--unified", "--split", "--wrap", "--watch", "--ignore-space", "--theme=auto", "--ignore-blank-lines", "--ignore-case"])
+    assert long.view_mode == .Split && long.wrap_lines && long.watch && long.theme_arg == "auto"
+    assert long.diff_opts.ignore_blank && long.diff_opts.ignore_case && long.diff_opts.space == .IgnoreAll
+    assert cli_options(["-Z"]).diff_opts.space == .IgnoreTrailing
+    assert cli_options(["--ignore-trailing-space"]).diff_opts.space == .IgnoreTrailing
+    assert cli_options(["--ignore-space-change"]).diff_opts.space == .IgnoreChange
+    assert cli_options(["--ignore-all-space"]).diff_opts.space == .IgnoreAll
+    for flag in ["--tracked", "-uno"] {
+        assert (bdiff_shell.cli.parse_args([flag.clone()], "bdiff") is .Run { target: .WorkingTreeTracked, .. })
+    }
+    for flag in ["--staged", "--cached"] {
+        assert (bdiff_shell.cli.parse_args([flag.clone()], "bdiff") is .Run { target: .Staged, .. })
+    }
+    let s = sample_state()
+    s.diff_opts = o.diff_opts.clone()
+    let _ = bdiff_core.state.update(mut s, .ToggleDiffAlgorithm)
+    let _ = bdiff_core.state.update(mut s, .ToggleIgnoreWhitespace)
+    assert s.diff_opts.context == 0 && s.diff_opts.ignore_blank && s.diff_opts.ignore_case
+    for shell in ["bash", "zsh", "fish"] {
+        let assert .Some(script) = bdiff_tui.completions.generate(shell)
+        assert script.contains("context-format") && script.contains("numstat") && script.contains("exit-code")
+    }
+}
+
+test "stdout runner needs no terminal and distinguishes equal, changed, ignored and missing inputs" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+        std.os.Libc,
+    } {
+        std.sys.write_text("a", "top\nold\n")?
+        std.sys.write_text("b", "top\nOLD\n")?
+        let assert .Run { target, options } = bdiff_shell.cli.parse_args(["--patch", "-U0", "a", "b"], "bdiff")
+        assert bdiff_tui.stdout.run_output(".", target, options) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "--- a\n+++ b\n@@ -2,1 +2,1 @@\n-old\n+OLD\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bdiff_tui.stdout.run_output(".", target, cli_options(["--stat", "-i"])) == 0
+        assert (bdiff_tui.stdout.run_output(".", .FilePair { old_path: "a", new_path: "a" }, options) == 0)
+        assert (bdiff_tui.stdout.run_output(".", .FilePair { old_path: "a", new_path: "missing" }, options) == 2)
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing")
+    }
+}
+
+test "stdout runner accepts patch stdin and patch files and propagates output failures" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.Tasks.Deterministic, std.os.Libc } {
+        let raw = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n--- a/y\n+++ b/y\n@@ -1 +0,0 @@\n-deleted\n"
+        std.sys.write_text("test.patch", raw)?
+        let options = cli_options(["--numstat"])
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(raw)
+            assert bdiff_tui.stdout.run_output(".", .PatchStdin, options) == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == "1\t1\tx\n0\t1\ty\n"
+            std.sys.Stdio.Capture.clear_stdout()
+            assert (bdiff_tui.stdout.run_output(".", .PatchFile { path: "test.patch" }, options) == 1)
+            assert std.sys.Stdio.Capture.stdout_text()? == "1\t1\tx\n0\t1\ty\n"
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+        provide { std.sys.Stdio.Full } {
+            assert (bdiff_tui.stdout.run_output(".", .PatchFile { path: "test.patch" }, options) == 2)
+        }
+    }
+}
+
+test "empty patch input exits zero and malformed or truncated patches exit two" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+        std.os.Libc,
+    } {
+        let options = cli_options(["--patch"])
+        assert bdiff_tui.stdout.run_output(".", .PatchStdin, options) == 0
+        std.sys.Stdio.Capture.feed_text("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n")
+        assert bdiff_tui.stdout.run_output(".", .PatchStdin, options) == 2
+        std.sys.write_text("bad.patch", "not a patch\n")?
+        assert (bdiff_tui.stdout.run_output(".", .PatchFile { path: "bad.patch" }, options) == 2)
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid patch")
+    }
+}
+
+test "TUI marks outdated notes, previews PR review omissions and submits only on confirmation" {
+    let s = sample_state()
+    let kb = bdiff_tui.keys.KeyBuffer {}
+    assert send_key(mut s, mut kb, 80, 0) == .None && s.overlay == .None
+    s.session.target = .PullRequest { reference: "42" }
+    s.cursor_row = 1
+    let _ = send_key(mut s, mut kb, 99, 0)
+    let _ = bdiff_core.state.update(mut s, .SetOverlayText { text: "Check this" })
+    let _ = send_key(mut s, mut kb, terminal.KEY_ENTER, 0)
+    let diff = sample_diff("src/greet.mbl")
+    diff.rows[1].text = "changed"
+    bdiff_core.state.apply_loaded_diff(mut s, 0, move diff)
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(120u16, 24u16)
+    let vl = bdiff_tui.draw.VListState {}
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.contains("[outdated]") && app.contains("1 outdated")
+    assert send_key(mut s, mut kb, 80, 0) == .None
+    assert (s.overlay is .SubmitPrReview { event: .Comment, .. })
+    assert send_key(mut s, mut kb, 106, terminal.MOD_CTRL) == .None
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, kb, mut v) })
+    assert app.contains("Submit PR review to GitHub") && app.contains("APPROVE")
+    assert app.contains("0 inline comments") && app.contains("1 skipped (1 outdated)")
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    assert send_key(mut s, mut kb, terminal.KEY_ESCAPE, 0) == .None && s.overlay == .None
+    let _ = send_key(mut s, mut kb, 80, 0)
+    assert send_key(mut s, mut kb, terminal.KEY_ENTER, 0) == .None
+    let _ = send_key(mut s, mut kb, 107, terminal.MOD_CTRL)
+    let _ = send_key(mut s, mut kb, 120, 0)
+    let _ = send_key(mut s, mut kb, terminal.KEY_BACKSPACE, 0)
+    let _ = send_key(mut s, mut kb, 121, 0)
+    assert (send_key(mut s, mut kb, 115, terminal.MOD_CTRL) == .SubmitPrReview {
+        reference: "42",
+        event: .RequestChanges,
+        body: "y",
+    })
+    assert s.overlay == .None && send_key(mut s, mut kb, terminal.KEY_ENTER, 0) == .None
+}
+
+test "directory notices and empty files count without losing later files or read errors" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Empty,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+        std.os.Libc,
+    } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b/empty")?
+        std.sys.Fs.make_dir_all("/b/item")?
+        std.sys.write_text("/a/item", "")?
+        std.sys.write_text("/a/gone", "")?
+        std.sys.write_text("/b/zero", "")?
+        std.sys.write_text("/b/zlast", "ok\n")?
+        std.sys.Fs.symlink(".", "/b/cycle")?
+        let target = bdiff_core.model.DiffTarget.DirPair { old_dir: "/a/", new_dir: "/b/", follow_symlinks: true }
+        for flag in ["--patch", "--stat", "--numstat", "-q"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert bdiff_tui.stdout.run_output("/", target, cli_options([flag.clone()])) == 1
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            for path in ["empty", "item", "gone", "zero", "cycle", "zlast"] {
+                assert text.contains(path)
+            }
+            assert !text.contains("//")
+            if flag == "--stat" { assert text.contains("6 files changed") }
+            if flag == "--patch" {
+                assert text.contains("Only in /b: empty") && text.contains("File types differ: /a/item and /b/item")
+            }
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Fs.symlink("missing", "/a/broken")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bdiff_tui.stdout.run_output("/", target, cli_options(["--stat"])) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("broken")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("zlast")
+    }
+}
+
+test "apply refuses symlink outputs and distinguishes I/O from patch errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/base", "a\n")?
+        std.sys.write_text("/patch", "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n")?
+        std.sys.Fs.symlink("/base", "/link")?
+        assert (bdiff_tui.apply.run_apply("/base", "/patch", .Output { path: "/link" }) == 2)
+        assert std.sys.Fs.read_link("/link")? == "/base" && std.sys.Fs.read_text("/base")? == "a\n"
+        assert bdiff_tui.apply.run_apply("/missing", "/patch", .Check) == 2
+        assert bdiff_tui.apply.run_apply("/base", "/missing", .Stdout) == 2
+        assert bdiff_tui.apply.run_apply("/base", "/base", .Check) == 1
+    }
+}
+
+test "split wrap paints neutral padding, preserves visual selection and shows both anchored notes" {
+    let d = bdiff_core.diff_view.build_file_diff(
+        "a",
+        "short\n",
+        "\tabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n",
+        3,
+    )
+    let s = bdiff_core.state.AppState.from_patch(
+        bdiff_core.model.DiffSession {
+            title: "Wrap",
+            repo_root: "/repo",
+            target: .WorkingTree,
+            files: [bdiff_core.model.FileSummary { path: "a", status: .Modified }],
+        },
+        [move d],
+    )
+    s.sidebar_open = false
+    s.show_line_numbers = false
+    s.tab_width = 3
+    s.wrap_lines = true
+    s.view_mode = .Split
+    s.cursor_row = 1
+    s.notes = [
+        bdiff_core.model.ReviewNote { file_path: "a", old_line: .Some(1), body: "left-only" },
+        bdiff_core.model.ReviewNote { file_path: "a", new_line: .Some(1), body: "right-only", outdated: true },
+    ]
+    let vl = bdiff_tui.draw.VListState {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(81u16, 12u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert vl.vl.total_rows() == 5
+    assert app.contains("left-only") && app.contains("right-only") && app.contains("[outdated]")
+    assert app.contains("·    IJK")
+    assert app.ansi_str().contains("48;2;17;21;29")
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+    let _ = bdiff_core.state.update(mut s, .ToggleVisual)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert !app.ansi_str().contains("48;2;17;21;29")
+    let tiny = tui.TestApp.new<bdiff_tui.draw.UiMsg>(81u16, 4u16)
+    let _ = tiny.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    let _ = bdiff_core.state.update(mut s, .JumpBottom)
+    let _ = tiny.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert s.scroll_y == 1 && s.scroll_sub == 3
+    assert tiny.contains("right-only") && !tiny.contains("left-only")
+}
+
+test "wrapped conflict sides keep their signs and marker as a single full-width row" {
+    let source = "<<<<<<< ours\n    abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n=======\nshort\n>>>>>>> theirs\n"
+    let s = bdiff_core.state.AppState.from_patch(
+        bdiff_core.model.DiffSession {
+            title: "Merge",
+            repo_root: "/repo",
+            target: .WorkingTree,
+            files: [bdiff_core.model.FileSummary { path: "a", status: .Conflicted }],
+        },
+        [bdiff_core.review.parse_conflict_file("a", source)],
+    )
+    s.sidebar_open = false
+    s.wrap_lines = true
+    s.view_mode = .Split
+    let vl = bdiff_tui.draw.VListState {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(91u16, 12u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert app.contains("<<<<<<< ours") && app.contains(">>>>>>> theirs")
+    assert app.contains("<     abc") && app.contains("> short")
+    assert vl.vl.total_rows() == 4 && vl.vl.len() == 3
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+}
+
+test "TUI search scrolls to a late match in a wrapped tabbed line and shows its highlight" {
+    let text = std.text.with_capacity(360)
+    text.push("\t")
+    for _ in 0u64..8 {
+        text.push("abcdefghijklmnopqrstuvwxyz")
+    }
+    text.push("TARGET")
+    let s = bdiff_core.state.AppState.from_patch(
+        bdiff_core.model.DiffSession {
+            title: "Search",
+            repo_root: "/repo",
+            target: .WorkingTree,
+            files: [bdiff_core.model.FileSummary { path: "a", status: .Added }],
+        },
+        [bdiff_core.diff_view.build_file_diff("a", "", "${text}\n", 3)],
+    )
+    s.sidebar_open = false
+    s.wrap_lines = true
+    s.view_mode = .Split
+    let vl = bdiff_tui.draw.VListState {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(91u16, 7u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert !app.contains("TARGET")
+    let _ = bdiff_core.state.update(mut s, .OpenSearch)
+    let _ = bdiff_core.state.update(mut s, .SetOverlayText { text: "TARGET" })
+    let _ = bdiff_core.state.update(mut s, .OverlayConfirm)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert s.scroll_sub > 0 && app.contains("TARGET")
+    assert app.ansi_str().contains("48;2;227;179;65")
+    assert s.scroll_sub + s.viewport_rows == vl.vl.height(1).to_u64()
+}
+
+test "TUI sidebar reserves room for stats and keeps the end of long filenames" {
+    let path = "some-really-really-long-file-name-final.mbl"
+    let s = bdiff_core.state.AppState.new(bdiff_core.model.DiffSession {
+        title: "Long name",
+        repo_root: "/repo",
+        target: .WorkingTree,
+        files: [bdiff_core.model.FileSummary { path, status: .Modified, added: 222, deleted: 333 }],
+    })
+    let vl = bdiff_tui.draw.VListState {}
+    let app = tui.TestApp.new<bdiff_tui.draw.UiMsg>(116u16, 15u16)
+    let _ = app.draw({ mut v => bdiff_tui.draw.draw_with_vlist(mut s, mut vl, bdiff_tui.keys.KeyBuffer {}, mut v) })
+    assert app.contains("final.mbl") && app.contains("+222 -333")
+    assert tui.audit_frame(app.rt.r#view.decl, app.rt.laid, app.rt.grid).is_empty()
+}

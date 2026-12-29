@@ -1,0 +1,105 @@
+// High-signal unit tests for JSONC stripping and VS Code theme loading.
+namespace bdiff_core.theme_tests
+
+test "strip_jsonc strips line/block comments and trailing commas while preserving strings" {
+    let raw = """
+  {
+    // line comment
+    "name": "http://example.com /* not a comment */,]",
+    /* multi-line
+       block comment */
+    "arr": [1, 2, /* trailing */ ],
+    "obj": { "a": "x", },
+  }
+  """
+    let cleaned = bdiff_core.highlight.strip_jsonc(raw)
+    assert cleaned.contains("http://example.com /* not a comment */,")
+    assert !cleaned.contains("line comment")
+    assert !cleaned.contains("block comment")
+    let cur = std.json.Cursor.new(cleaned)
+    match (try cur.opt_str("name")) {
+        .Ok(v) => { assert v == .Some("http://example.com /* not a comment */,]") }
+        .Err(_) => { assert false }
+    }
+}
+
+test "parse_vscode_theme loads dark JSONC themes with translucent diff colors and scopes" {
+    let jsonc = """
+  {
+    // Sample custom dark VS Code theme
+    "name": "Tokyo Sample",
+    "type": "dark",
+    "colors": {
+      "editor.background": "#1a1b26",
+      "editor.foreground": "#c0caf5",
+      "sideBar.background": "#16161e",
+      "focusBorder": "#7aa2f7",
+      "diffEditor.insertedLineBackground": "#9ece6a26",
+      "diffEditor.removedLineBackground": "#f7768e26",
+      "diffEditor.insertedTextBackground": "#9ece6a55",
+    },
+    "tokenColors": [
+      { "scope": "comment", "settings": { "foreground": "#565f89" } },
+      { "scope": ["keyword", "storage.type"], "settings": { "foreground": "#bb9af7" } },
+      { "scope": "string, string.quoted", "settings": { "foreground": "#9ece6a" } },
+      { "scope": ["entity.name.function", "support.function"], "settings": { "foreground": "#7aa2f7" } },
+      { "scope": "constant.numeric", "settings": { "foreground": "#ff9e64" } },
+    ],
+  }
+  """
+    let t = match (try bdiff_core.highlight.parse_vscode_theme(jsonc, "fallback")) {
+        .Ok(th) => th,
+        .Err(_) => {
+            assert false
+            bdiff_core.highlight.Theme.pierre_dark()
+        }
+    }
+    assert t.name == "Tokyo Sample"
+    assert !t.is_light
+    assert t.bg == 0x1a1b26ff
+    assert t.fg == 0xc0caf5ff
+    assert t.surface == 0x16161eff
+    assert t.accent == 0x7aa2f7ff
+    assert t.comment == 0x565f89ff
+    assert t.keyword == 0xbb9af7ff
+    assert t.string_lit == 0x9ece6aff
+    assert t.func == 0x7aa2f7ff
+    assert t.number == 0xff9e64ff
+    assert bdiff_core.model.rgba_a(t.add_bg) == 255u8 && t.add_bg != t.bg
+    assert bdiff_core.model.rgba_a(t.del_bg) == 255u8 && t.del_bg != t.bg
+    assert bdiff_core.model.rgba_a(t.add_word_bg) == 255u8 && t.add_word_bg != t.add_bg
+}
+
+test "parse_vscode_theme infers light themes from luminance and rejects invalid or empty JSON" {
+    let light_json = """
+  {
+    "colors": {
+      "editor.background": "#fafaf8",
+      "editor.foreground": "#222222"
+    },
+    "tokenColors": [
+      { "scope": "keyword.operator", "settings": { "foreground": "#cc0033" } }
+    ]
+  }
+  """
+    let lt = match (try bdiff_core.highlight.parse_vscode_theme(light_json, "solar-light")) {
+        .Ok(th) => th,
+        .Err(_) => {
+            assert false
+            bdiff_core.highlight.Theme.pierre_dark()
+        }
+    }
+    assert lt.name == "solar-light"
+    assert lt.is_light
+    assert lt.bg == 0xfafaf8ff
+    assert lt.operator == 0xcc0033ff
+    assert bdiff_core.highlight.is_light_color(lt.add_bg)
+    match (try bdiff_core.highlight.parse_vscode_theme("{ not valid json", "bad")) {
+        .Err(bdiff_core.highlight.ThemeError.InvalidJson { .. }) => (),
+        _ => { assert false }
+    }
+    match (try bdiff_core.highlight.parse_vscode_theme("{\"name\": \"empty\"}", "empty")) {
+        .Err(bdiff_core.highlight.ThemeError.EmptyTheme) => (),
+        _ => { assert false }
+    }
+}

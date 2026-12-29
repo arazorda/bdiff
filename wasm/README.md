@@ -19,4 +19,12 @@ Run `./scripts/build-wasm.sh` at the repository root. The workspace member depen
 | `bdiff_wasm_highlight` | `{code, path?, language?, theme?}` | `{langName, lines}` |
 | `bdiff_wasm_apply_patch` | `{base, patch}` | `{ok: true, content}` or `{ok: false, error, line?}` |
 
+## Held responses
+
+A retry computes the response again. To size the output without that cost, hold the response behind a handle. The SDK uses this path.
+
+1. `bdiff_wasm_begin(operation, inputPtr, inputLength)` computes a response and returns a 64-bit handle (`BigInt` in JavaScript). Operations are `0` diff, `1` parse, `2` highlight and `3` apply, with the request shapes above. Zero means an unknown operation or no room for another response.
+2. `bdiff_wasm_take(handle, outputPtr, capacity)` returns the length and copies the response if it fits. Call it with `(handle, 0, 0)` for the length. An invalid handle returns zero.
+3. `bdiff_wasm_end(handle)` frees the response. Always call it, including after a failed allocation.
+
 Invalid request fields that fail JSON decoding produce an object with an `error` string. See the [wire types](../web/packages/core/src/types.ts) for row kinds, one-based line numbers and half-open UTF-8 byte offsets.

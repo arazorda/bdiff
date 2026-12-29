@@ -9,7 +9,7 @@ import type {
   PatchSession,
   ThemeName,
 } from "./types.js";
-import { call, initBdiff as initialize, type WasmSource } from "./wasm.js";
+import { call, constant, initBdiff as initialize, type WasmSource } from "./wasm.js";
 
 export * from "./types.js";
 export type { WasmSource };
@@ -24,7 +24,7 @@ export async function initBdiff(source?: WasmSource): Promise<void> {
 
 /** Version of the loaded Blood module. */
 export function getVersion(): string {
-  return call("version");
+  return constant("version");
 }
 
 /** Compare two UTF-8 texts and prepare unified and split layouts. */
@@ -52,13 +52,13 @@ export function applyPatch(base: string, patch: string): ApplyPatchResult {
 
 /** Fresh copies of the four native palettes, suitable for customization. */
 export function getBuiltInThemes(): BdiffTheme[] {
-  themes ??= call<BdiffTheme[]>("themes");
+  themes ??= constant<BdiffTheme[]>("themes");
   return themes.map((theme) => ({ ...theme }));
 }
 
 /** Return a copy of one palette, defaulting to Pierre dark. */
 export function getTheme(name: ThemeName = "pierre-dark"): BdiffTheme {
-  themes ??= call<BdiffTheme[]>("themes");
+  themes ??= constant<BdiffTheme[]>("themes");
   const theme = themes.find((theme) => theme.name === name);
   if (!theme) throw new RangeError(`Unknown bdiff theme ${name}`);
   return { ...theme };

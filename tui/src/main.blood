@@ -1,0 +1,389 @@
+// CLI entrypoint and `pkg/tui` event loop host for `bdiff`.
+namespace bdiff_tui
+
+/// Mutable state carried through the `tui.run` event loop.
+pub struct ShellState {
+    pub reviews: bdiff_core.review_session.ReviewStore = bdiff_core.review_session.ReviewStore {}
+    pub cwd: str
+    pub app: bdiff_core.state.AppState
+    pub backend: bdiff_shell.cli.ReloadBackend = .Native
+    pub mux: terminal.Mux = terminal.Mux.None
+    pub auto_theme: bool = false
+    pub keys: bdiff_tui.keys.KeyBuffer = bdiff_tui.keys.KeyBuffer {}
+    pub vlist: bdiff_tui.draw.VListState = bdiff_tui.draw.VListState {}
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bdiff: ${path}: ${kind.message()}")
+            1
+        }
+    }
+}
+
+/// Emits an OSC 52 clipboard sequence (with tmux/screen passthrough when applicable).
+pub fn emit_osc52(text: str, mux: terminal.Mux) -> bool needs { std.sys.Stdio } {
+    let seq = terminal.clip_seq_for(text, mux)
+    if seq.is_empty() { return false }
+    try {
+        std.sys.Stdio.write_out(seq)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Closes piped fd 0 and opens `/dev/tty` so `tui.run` (fd 0/1) can read interactive keyboard input.
+priv fn try_reopen_stdin_tty() -> bool needs { std.os.Libc } {
+    let closed = {
+        try {
+            std.os.close(std.os.from_raw(0i32))?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+    if !closed { return false }
+    let fd: i32 = {
+        try { std.os.Libc.open("/dev/tty", 2i32, 0u32)? } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+    }
+    if fd == 0i32 { true } else if fd > 0i32 {
+        try {
+            std.os.close(std.os.from_raw(fd))?
+            false
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    } else {
+        try {
+            let _ = std.os.Libc.open("/dev/null", 0i32, 0u32)?
+            false
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+}
+
+priv fn run_effect(
+    mut sh: ShellState,
+    move eff: bdiff_core.state.Effect,
+) -> tui.Action needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let result = match move eff {
+        .SubmitPrReview { reference, event, body } => {
+            bdiff_shell.ops.submit_confirmed_review(mut sh.app, reference, event, body)
+            tui.Action.Redraw
+        }
+        .None => tui.Action.Redraw,
+        .Quit => tui.Action.Quit,
+        .LoadFile { idx } => {
+            bdiff_shell.ops.load_file_into_app(mut sh.app, idx)
+            tui.Action.Redraw
+        }
+        .SavePreferences => {
+            bdiff_shell.cli.save_preferences(mut sh.app)
+            tui.Action.Redraw
+        }
+        .CopyText { text, .. } => {
+            if !emit_osc52(text, sh.mux) {
+                sh.app.status_msg = "Copy failed (payload too large or write error)"
+            }
+            tui.Action.Redraw
+        }
+        .GitApplyPatch { repo_root, patch, cached, reverse, .. } => {
+            match (try bdiff_shell.ops.apply_patch(bdiff_shell.ops.PatchApplyRequest { repo_root, patch, cached, reverse })) {
+                .Ok(msg) => bdiff_shell.ops.reload_app_session(mut sh.app, sh.cwd, sh.backend, msg),
+                .Err(bdiff_shell.ops.GitOpError.Failed { message }) => { sh.app.status_msg = message }
+            }
+            tui.Action.Redraw
+        }
+        .ResolveConflict { file_idx, block_idx, choice } => {
+            match (try bdiff_shell.ops.resolve_conflict_file(sh.app.session, file_idx, block_idx, choice)) {
+                .Ok(msg) => bdiff_shell.ops.reload_app_session(mut sh.app, sh.cwd, sh.backend, msg),
+                .Err(bdiff_shell.ops.GitOpError.Failed { message }) => { sh.app.status_msg = message }
+            }
+            tui.Action.Redraw
+        }
+        .Reload => {
+            bdiff_shell.ops.reload_app_session(mut sh.app, sh.cwd, sh.backend, "Reloaded")
+            tui.Action.Redraw
+        }
+    }
+    if bdiff_core.state.flush_pending_reload(mut sh.app) is .Reload {
+        bdiff_shell.ops.reload_app_session(mut sh.app, sh.cwd, sh.backend, "Reloaded")
+    }
+    bdiff_core.review_session.flush_review(sh.reviews, mut sh.app)
+    result
+}
+
+priv fn run_untracked_scan(
+    repo_root: str,
+    rx_ch: std.sync.Channel<bdiff_tui.draw.UiMsg>,
+    waker: terminal.Waker,
+) needs { std.sys.Fs, terminal.TermWakeSys } {
+    match (try bdiff_core.source.load_untracked_files(repo_root)) {
+        .Ok(files) => {
+            let _ = rx_ch.try_send(.UntrackedLoaded { files })
+            let _ = waker.wake()
+        }
+        .Err(_) => (),
+    }
+}
+
+priv fn launch_tui(
+    mut sh: ShellState,
+    options: bdiff_shell.cli.CliOptions,
+    enable_watch: bool,
+    async_untracked: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    sh.reviews = bdiff_core.review_session.open_review(mut sh.app, async_untracked)
+    bdiff_shell.cli.configure_app(mut sh.app, options)
+    sh.app.watching = enable_watch
+    let title = "bdiff — ${bdiff_tui.draw.sanitize_single_line(sh.app.session.title)}"
+    let caps = terminal.caps_from_env()
+    sh.mux = caps.mux
+    let cfg = tui.RunConfig { title, alt_screen: true, mouse: true }
+    let tok_theme = if sh.app.theme.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let rt = tui.Runtime.new<bdiff_tui.draw.UiMsg>(80u16, 24u16, tok_theme, caps, cfg)
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let rx_ch = std.sync.Channel.new<bdiff_tui.draw.UiMsg>(16)
+    defer std.sync.Channel.release(move rx_ch)
+    let scan_root = sh.app.session.repo_root.clone()
+    let do_scan = async_untracked && !scan_root.is_empty()
+    let rc: i32 = if enable_watch || do_scan {
+        let stop = std.sync.Atomic.new(false)
+        let waker_w = wch.waker()
+        let waker_u = wch.waker()
+        let watch_roots: Vec<str> = match sh.app.session.target {
+            .DirPair { old_dir, new_dir, .. } => [
+                bdiff_core.source.resolve_local_path(sh.cwd, old_dir),
+                bdiff_core.source.resolve_local_path(sh.cwd, new_dir),
+            ],
+            _ => [sh.app.session.repo_root.clone()],
+        }
+        scope {
+            if enable_watch && do_scan {
+                let w1 = fork { bdiff_tui.watcher.run_watcher_loop(watch_roots, stop, rx_ch, waker_w) }
+                let w2 = fork { run_untracked_scan(scan_root, rx_ch, waker_u) }
+                let code = run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
+                stop.store(true, std.sync.Ordering.Release)
+                w1.join_ok()
+                w2.join_ok()
+                code
+            } else if enable_watch {
+                let w1 = fork { bdiff_tui.watcher.run_watcher_loop(watch_roots, stop, rx_ch, waker_w) }
+                let code = run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
+                stop.store(true, std.sync.Ordering.Release)
+                w1.join_ok()
+                code
+            } else {
+                let w2 = fork { run_untracked_scan(scan_root, rx_ch, waker_u) }
+                let code = run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
+                w2.join_ok()
+                code
+            }
+        }
+    } else {
+        run_tui_loop(mut rt, mut sh, cfg, wch, rx_ch)
+    }
+    if rc == 0 { 0 } else { 1 }
+}
+
+priv fn run_tui_loop(
+    mut rt: tui.Runtime<bdiff_tui.draw.UiMsg>,
+    mut sh: ShellState,
+    cfg: tui.RunConfig,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<bdiff_tui.draw.UiMsg>,
+) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    tui.run(mut rt, mut sh, cfg, wch, rx_ch, { mut st, mut v => bdiff_tui.draw.draw_with_vlist(mut st.app, mut st.vlist, st.keys, mut v) }, { mut st, move msg =>
+        match move msg {
+            .Act { action } => {
+                if (action is .CycleTheme | .SetTheme { .. }) { st.auto_theme = false }
+                let eff = bdiff_core.state.update(mut st.app, action)
+                run_effect(mut st, move eff)
+            }
+            .PickOverlay { action } => {
+                if (action is .CycleTheme | .SetTheme { .. }) { st.auto_theme = false }
+                // Run the picked action first, then release the deferred reload.
+                st.app.overlay = .None
+                let eff = bdiff_core.state.update(mut st.app, action)
+                run_effect(mut st, move eff)
+            }
+            .UntrackedLoaded { files } => {
+                let added = bdiff_core.state.merge_untracked_files(mut st.app, move files)
+                if added { bdiff_core.review_session.verify_viewed(mut st.app, true) }
+                if added && !bdiff_core.state.has_active_diff(st.app) && !st.app.session.files.is_empty() {
+                    bdiff_shell.ops.load_file_into_app(mut st.app, st.app.selected_file)
+                }
+                bdiff_core.review_session.flush_review(st.reviews, mut st.app)
+                tui.Action.Redraw
+            }
+            .WatchChanged => {
+                let eff = bdiff_core.state.request_reload(mut st.app)
+                if eff is .Reload { run_effect(mut st, move eff) } else { tui.Action.None }
+            }
+        }
+    }, { mut st, ev, _rx =>
+        match ev {
+            terminal.Event.Background { light, .. } => {
+                if st.auto_theme && st.app.theme.is_light != light {
+                    bdiff_core.state.set_theme(
+                        mut st.app,
+                        if light {
+                            bdiff_core.highlight.Theme.pierre_light()
+                        } else {
+                            bdiff_core.highlight.Theme.pierre_dark()
+                        },
+                    )
+                    st.app.theme_spec = "auto"
+                    st.app.status_msg = ""
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            _ => (),
+        }
+        let had_pending = st.keys.pending != .None
+        let ctx = bdiff_tui.keys.KeyCtx {
+            focus: st.app.focus,
+            has_search: !st.app.search_query.is_empty(),
+            has_visual: st.app.visual_anchor is .Some(_),
+        }
+        match bdiff_tui.keys.map_event(mut st.keys, ev, st.app.overlay, ctx) {
+            .Some(action) => {
+                if (action is .CycleTheme | .SetTheme { .. }) { st.auto_theme = false }
+                let eff = bdiff_core.state.update(mut st.app, action)
+                run_effect(mut st, move eff)
+            }
+            .None => if had_pending || st.keys.pending != .None { tui.Action.Redraw } else { tui.Action.None },
+        }
+    })
+}
+
+priv fn launch_patch(
+    move parsed: bdiff_core.model.ParsedPatch,
+    options: bdiff_shell.cli.CliOptions,
+    move theme: bdiff_core.highlight.Theme,
+    auto_theme: bool,
+    cwd: str,
+    status_msg: str,
+    backend: bdiff_shell.cli.ReloadBackend,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    let app = if (backend is .GitCli { .. }) {
+        bdiff_core.state.AppState.from_patch_reloadable(move parsed.session, move parsed.diffs, move theme)
+    } else {
+        bdiff_core.state.AppState.from_patch(move parsed.session, move parsed.diffs, move theme)
+    }
+    if !status_msg.is_empty() { app.status_msg = status_msg.clone() }
+    let sh = ShellState { cwd: cwd.clone(), app, backend: backend.clone(), auto_theme }
+    launch_tui(mut sh, options, false, false)
+}
+
+priv fn run_stdin_patch(
+    explicit: bool,
+    options: bdiff_shell.cli.CliOptions,
+    move theme: bdiff_core.highlight.Theme,
+    auto_theme: bool,
+    cwd: str,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    let raw = bdiff_shell.ops.read_stdin()
+    if raw.is_empty() {
+        if explicit || std.sys.Stdio.is_tty(1) { std.sys.Stdio.eprintln("bdiff: no differences.") } else {
+            std.sys.Stdio.eprintln("bdiff: interactive terminal (TTY) required. Use --patch, --stat or --brief.")
+            return 2
+        }
+        return 0
+    }
+    let parsed = bdiff_core.patch.parse_patch("stdin", raw.view_of(), options.diff_opts.intraline_mode)
+    let count = parsed.session.files.len()
+    if !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(0) && !try_reopen_stdin_tty() {
+        std.sys.Stdio.eprintln("bdiff: parsed ${count} file(s) from stdin, but an interactive terminal (TTY) is required for the TUI. Use --patch, --stat or --brief.")
+        return 2
+    }
+    launch_patch(move parsed, options, move theme, auto_theme, cwd, "", .StaticPatch)
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    match bdiff_shell.cli.resolve_args(args, "bdiff") {
+        .Help => write_stdout(bdiff_shell.cli.format_help("bdiff", false)),
+        .Version => write_stdout("${bdiff_shell.cli.version_string("bdiff")}\n"),
+        .ListThemes => write_stdout(bdiff_shell.cli.format_themes_list()),
+        .Apply { base, patch, mode } => bdiff_tui.apply.run_apply(base, patch, mode),
+        .Completions { shell } => {
+            match bdiff_tui.completions.generate(shell) {
+                .Some(script) => write_stdout(script),
+                .None => {
+                    std.sys.Stdio.eprintln("bdiff: unsupported shell '${shell}' for --completions (expected: zsh, bash, or fish)")
+                    2
+                }
+            }
+        }
+        .BadArgs { message } => {
+            std.sys.Stdio.eprintln("bdiff: ${message}")
+            2
+        }
+        .Run { target, options } => {
+            let cwd = std.sys.Fs.resolve(".") ?? "."
+            if options.output_mode != .Interactive { return bdiff_tui.stdout.run_output(cwd, target, options) }
+            if !options.config_warning.is_empty() {
+                std.sys.Stdio.eprintln("bdiff: warning: ${options.config_warning}")
+            }
+            let (resolved_theme, auto_theme) = match bdiff_shell.cli.startup_theme(mut options, "bdiff") {
+                .Ok(pair) => move pair,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bdiff: ${msg}")
+                    return 2
+                }
+            }
+            if target is .PatchStdin {
+                return run_stdin_patch(true, options, move resolved_theme, auto_theme, cwd)
+            }
+            if (target is .WorkingTree) && !std.sys.Stdio.is_tty(0) {
+                return run_stdin_patch(false, options, move resolved_theme, auto_theme, cwd)
+            }
+            if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+                std.sys.Stdio.eprintln("bdiff: interactive terminal (TTY) required. Use --patch, --stat or --brief.")
+                return 2
+            }
+            match bdiff_shell.ops.open_initial_session(cwd, target, options) {
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bdiff: ${msg}")
+                    1
+                }
+                .Ok(.Preloaded { parsed, backend, status_msg }) => {
+                    launch_patch(move parsed, options, move resolved_theme, auto_theme, cwd, status_msg, backend)
+                }
+                .Ok(.Native { session, async_untracked }) => {
+                    let has_files = !session.files.is_empty()
+                    let watch_ok = options.watch && !session.repo_root.is_empty()
+                    let app = bdiff_core.state.AppState.new(move session, move resolved_theme)
+                    app.diff_opts = options.diff_opts.clone()
+                    let sh = ShellState { cwd: cwd.clone(), app, auto_theme }
+                    if has_files { bdiff_shell.ops.load_file_into_app(mut sh.app, 0) }
+                    launch_tui(mut sh, options, watch_ok, async_untracked)
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> () {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+    } {
+        std.sys.Process.exit(run_cli(std.os.args()))
+    }
+}

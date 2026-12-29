@@ -13,6 +13,6 @@ bun run typecheck
 bun run test
 ```
 
-Use `bun run build` for a full rebuild including Blood. The [build script](../scripts/build-wasm.sh) runs the workspace translator and checker, builds the cdylib and rejects any host imports before installing the artifact. Set `BLOOD_ML` to the absolute path of your current blood-ml checkout's executable if it differs from the script default. Use a compatible Blood compiler and either `wasm-ld` on PATH, a Rust toolchain with its bundled linker, or an explicit `BLOOD_WASM_LD`.
+Use `bun run build` for a full rebuild including Blood. The [build script](../scripts/build-wasm.sh) checks the workspace, builds the cdylib and rejects any host imports before installing the artifact. It needs Blood 0.0.26 and either `wasm-ld` on PATH, a Rust toolchain with its bundled linker, or an explicit `BLOOD_WASM_LD`.
 
-The underlying [ABI](../wasm/README.md) can also be used without TypeScript. Edit the Blood ML sources and commit the regenerated Blood and WASM files together.
+The underlying [ABI](../wasm/README.md) can also be used without TypeScript. Commit Blood source changes together with the rebuilt WASM file.

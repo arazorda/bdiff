@@ -1,11 +1,18 @@
 export type WasmSource = URL | BufferSource | WebAssembly.Module;
-type Operation = "diff_files" | "parse_patch" | "highlight" | "apply_patch" | "version" | "themes";
+/** Operation codes shared with `begin` in wasm/src/api.blood. */
+const operations = { diff_files: 0, parse_patch: 1, highlight: 2, apply_patch: 3 };
+type Operation = keyof typeof operations;
 type Exports = {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?: () => void;
   blood_alloc: (size: number, alignment: number) => number;
   blood_free: (ptr: number, size: number) => void;
-} & Record<`bdiff_wasm_${Operation}`, (...args: number[]) => number>;
+  bdiff_wasm_version: (output: number, capacity: number) => number;
+  bdiff_wasm_themes: (output: number, capacity: number) => number;
+  bdiff_wasm_begin: (operation: number, input: number, length: number) => bigint;
+  bdiff_wasm_take: (response: bigint, output: number, capacity: number) => number;
+  bdiff_wasm_end: (response: bigint) => void;
+};
 
 async function instantiate(source: WasmSource): Promise<WebAssembly.Instance> {
   if (source instanceof WebAssembly.Module) return WebAssembly.instantiate(source);
@@ -40,7 +47,7 @@ export function initBdiff(source?: WasmSource): Promise<void> {
   pending = instantiate(source ?? new URL("../wasm/bdiff.wasm", import.meta.url))
     .then((instance) => {
       const exports = instance.exports as Exports;
-      if (!exports.bdiff_wasm_version) throw new Error("Expected a bdiff WASM module");
+      if (!exports.bdiff_wasm_begin) throw new Error("Expected a bdiff WASM module");
       exports.__wasm_call_ctors?.();
       runtime = exports;
     })
@@ -59,36 +66,49 @@ function allocate(wasm: Exports, size: number) {
   return ptr;
 }
 
-export function call<T>(operation: Operation, request?: object): T {
-  const wasm = runtime;
-  if (!wasm) throw new Error("Call await initBdiff() first");
-  const invoke = wasm[`bdiff_wasm_${operation}`];
-  const bytes = request && encoder.encode(JSON.stringify(request));
-  const input = bytes ? allocate(wasm, bytes.length) : 0;
+function active(): Exports {
+  if (!runtime) throw new Error("Call await initBdiff() first");
+  return runtime;
+}
+
+/** Size the output with an empty buffer first, then copy and decode it once. */
+function read<T>(wasm: Exports, write: (output: number, capacity: number) => number): T {
+  const length = write(0, 0) >>> 0;
+  const output = allocate(wasm, length);
   try {
-    if (bytes) new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes);
-    let capacity = operation === "version" ? 16 : 65536;
-    for (;;) {
-      const size = capacity;
-      const output = allocate(wasm, size);
-      try {
-        const length =
-          (bytes ? invoke(input, bytes.length, output, size) : invoke(output, size)) >>> 0;
-        if (length > size) {
-          capacity = length;
-          continue;
-        }
-        // Both allocation and the export can grow memory, invalidating previous views.
-        const result = JSON.parse(
-          decoder.decode(new Uint8Array(wasm.memory.buffer, output, length)),
-        );
-        if (result.error && result.ok !== false) throw new TypeError(result.error);
-        return result as T;
-      } finally {
-        wasm.blood_free(output, size);
-      }
-    }
+    write(output, length);
+    // Allocation and exports can grow memory, invalidating previous views.
+    return JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, output, length)));
   } finally {
-    if (bytes) wasm.blood_free(input, bytes.length);
+    wasm.blood_free(output, length);
+  }
+}
+
+/** Read a constant response that takes no request. */
+export function constant<T>(name: "version" | "themes"): T {
+  const wasm = active();
+  return read(wasm, wasm[`bdiff_wasm_${name}`]);
+}
+
+export function call<T>(operation: Operation, request: object): T {
+  const wasm = active();
+  const bytes = encoder.encode(JSON.stringify(request));
+  const input = allocate(wasm, bytes.length);
+  let response: bigint;
+  try {
+    new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes);
+    response = wasm.bdiff_wasm_begin(operations[operation], input, bytes.length);
+  } finally {
+    wasm.blood_free(input, bytes.length);
+  }
+  if (!response) throw new RangeError("bdiff could not hold the response");
+  try {
+    const result = read<any>(wasm, (output, capacity) =>
+      wasm.bdiff_wasm_take(response, output, capacity),
+    );
+    if (result.error && result.ok !== false) throw new TypeError(result.error);
+    return result;
+  } finally {
+    wasm.bdiff_wasm_end(response);
   }
 }

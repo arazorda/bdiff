@@ -17,6 +17,10 @@ expect() {
     exit 1
   fi
 }
+for shell in bash zsh; do
+  expect 0 --completions "$shell"
+  if command -v "$shell" >/dev/null; then "$shell" -n out; fi
+done
 mkdir old new new/empty new/type
 touch old/type new/zero old/gone
 echo later > new/z

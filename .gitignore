@@ -34,6 +34,3 @@ Thumbs.db
 *~
 .idea/
 .vscode/
-
-# Note: `*/src/generated/*.blood` and `package.lock` stay tracked so plain `blood`
-# can build the workspace without `blood-ml`.

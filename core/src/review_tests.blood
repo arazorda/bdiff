@@ -1,0 +1,142 @@
+// Tests for `bdiff_core.review` (hunk patch builder and 3-way merge conflict resolution).
+namespace bdiff_core.review_tests
+
+test "build_hunk_patch extracts one hunk and round-trips through diff.apply_unified" {
+    let old_txt = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n"
+    let new_txt = "l1\nL2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nL11\nl12\n"
+    let loaded = bdiff_core.diff_view.build_file_diff("src/app.mbl", old_txt, new_txt, 1)
+    assert loaded.hunks.len() == 2
+    let summary = bdiff_core.model.FileSummary { path: "src/app.mbl", status: .Modified }
+    let p0 = bdiff_core.review.build_hunk_patch(summary, loaded, 0, false) ?? ""
+    assert p0.starts_with("diff --git a/src/app.mbl b/src/app.mbl\n")
+    let applied0 = diff.apply_unified(old_txt, p0)?
+    assert applied0.into_str_lossy() == "l1\nL2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n"
+    let p1 = bdiff_core.review.build_hunk_patch(summary, loaded, 1, false) ?? ""
+    let applied1 = diff.apply_unified(old_txt, p1)?
+    assert applied1.into_str_lossy() == "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nL11\nl12\n"
+    assert bdiff_core.review.build_hunk_patch(summary, loaded, 5, false) == .None
+}
+
+test "build_hunk_patch emits /dev/null headers for whole-file added and deleted files" {
+    let added_diff = bdiff_core.diff_view.build_file_diff("new.mbl", "", "first\nsecond\n", 3)
+    let added_sum = bdiff_core.model.FileSummary { path: "new.mbl", status: .Added, new_mode: 0o100644 }
+    let add_patch = bdiff_core.review.build_hunk_patch(added_sum, added_diff, 0, false) ?? ""
+    assert add_patch.contains("new file mode 100644\n--- /dev/null\n+++ b/new.mbl\n")
+    let applied = diff.apply_unified("", add_patch)?
+    assert applied.into_str_lossy() == "first\nsecond\n"
+    let untracked_sum = bdiff_core.model.FileSummary { path: "new.mbl", status: .Untracked }
+    assert bdiff_core.review.build_hunk_patch(untracked_sum, added_diff, 0, true) == .None
+    let del_diff = bdiff_core.diff_view.build_file_diff("old.mbl", "bye\n", "", 3)
+    let del_sum = bdiff_core.model.FileSummary { path: "old.mbl", status: .Deleted, old_mode: 0o100644 }
+    let del_patch = bdiff_core.review.build_hunk_patch(del_sum, del_diff, 0, false) ?? ""
+    assert del_patch.contains("deleted file mode 100644\n--- a/old.mbl\n+++ /dev/null\n")
+}
+
+test "parse_conflict_file parses standard and diff3 blocks with split pairing and hunk anchors" {
+    let raw = "top\n<<<<<<< HEAD\nlet x = 1\n=======\nlet x = 2\nlet y = 3\n>>>>>>> feature\nmid\n<<<<<<< main\nold_a\n||||||| base\nbase_a\n=======\nnew_a\n>>>>>>> branch\nend\n"
+    assert bdiff_core.review.has_conflict_markers(raw)
+    assert !bdiff_core.review.has_conflict_markers("plain text\n<<<<<<< not closed\n")
+    let d = bdiff_core.review.parse_conflict_file("src/conf.mbl", raw)
+    assert d.conflicts.len() == 2
+    assert d.hunks.len() == 2
+    assert d.hunks[0].header == "Conflict 1: HEAD vs feature"
+    assert d.hunks[1].header == "Conflict 2: main vs branch"
+    assert d.hunks[0].row_idx == d.conflicts[0].start_row
+    assert d.hunks[1].row_idx == d.conflicts[1].start_row
+    assert d.rows[d.conflicts[0].start_row].kind == bdiff_core.model.DiffRowKind.ConflictMarker
+    assert d.rows[d.conflicts[0].start_row + 1].kind == bdiff_core.model.DiffRowKind.ConflictOurs
+    assert d.rows[d.conflicts[0].sep_row + 1].kind == bdiff_core.model.DiffRowKind.ConflictTheirs
+    let s0 = d.hunks[0].split_row_idx
+    assert (d.split_rows[s0] == bdiff_core.model.SplitRow.Full { row_idx: d.conflicts[0].start_row })
+    assert (d.split_rows[s0 + 1] == bdiff_core.model.SplitRow.Pair {
+        left: .Some(d.conflicts[0].start_row + 1),
+        right: .Some(d.conflicts[0].sep_row + 1),
+    })
+    assert (d.split_rows[s0 + 2] == bdiff_core.model.SplitRow.Pair {
+        left: .None,
+        right: .Some(d.conflicts[0].sep_row + 2),
+    })
+}
+
+test "resolve_conflict_block resolves only targeted block for Ours, Theirs, and Both" {
+    let content = "head\n<<<<<<< HEAD\nours1\n=======\ntheirs1\n>>>>>>> feat\nmid\n<<<<<<< HEAD\nours2\n||||||| base\nbase2\n=======\ntheirs2\n>>>>>>> feat\ntail\n"
+    let r_ours = bdiff_core.review.resolve_conflict_block(content, 0, bdiff_core.model.ConflictChoice.Ours) ?? ""
+    assert r_ours == "head\nours1\nmid\n<<<<<<< HEAD\nours2\n||||||| base\nbase2\n=======\ntheirs2\n>>>>>>> feat\ntail\n"
+    let r_theirs = bdiff_core.review.resolve_conflict_block(content, 1, bdiff_core.model.ConflictChoice.Theirs) ?? ""
+    assert r_theirs == "head\n<<<<<<< HEAD\nours1\n=======\ntheirs1\n>>>>>>> feat\nmid\ntheirs2\ntail\n"
+    let r_both = bdiff_core.review.resolve_conflict_block(content, 0, bdiff_core.model.ConflictChoice.Both) ?? ""
+    assert r_both == "head\nours1\ntheirs1\nmid\n<<<<<<< HEAD\nours2\n||||||| base\nbase2\n=======\ntheirs2\n>>>>>>> feat\ntail\n"
+    assert bdiff_core.review.resolve_conflict_block(content, 9, bdiff_core.model.ConflictChoice.Ours) == .None
+}
+
+test "build_hunk_patch preserves CRLF and missing final newline for clean apply" {
+    let crlf_old = "one\r\ntwo\r\nthree\r\n"
+    let crlf_new = "one\r\nTWO\r\nthree\r\n"
+    let crlf_diff = bdiff_core.diff_view.build_file_diff("win.txt", crlf_old, crlf_new, 3)
+    let crlf_sum = bdiff_core.model.FileSummary { path: "win.txt", status: .Modified }
+    let crlf_patch = bdiff_core.review.build_hunk_patch(crlf_sum, crlf_diff, 0, false) ?? ""
+    assert crlf_patch.contains("-two\r\n+TWO\r\n")
+    let applied_crlf = diff.apply_unified(crlf_old, crlf_patch)?
+    assert applied_crlf.into_str_lossy() == crlf_new
+    // Missing trailing newline emits `\ No newline at end of file` and applies cleanly
+    let no_nl_old = "alpha\nbeta"
+    let no_nl_new = "alpha\nBETA"
+    let no_nl_diff = bdiff_core.diff_view.build_file_diff("nonl.txt", no_nl_old, no_nl_new, 3)
+    let no_nl_sum = bdiff_core.model.FileSummary { path: "nonl.txt", status: .Modified }
+    let no_nl_patch = bdiff_core.review.build_hunk_patch(no_nl_sum, no_nl_diff, 0, false) ?? ""
+    assert no_nl_patch.contains("-beta\n\\ No newline at end of file\n+BETA\n\\ No newline at end of file\n")
+    let applied_nonl = diff.apply_unified(no_nl_old, no_nl_patch)?
+    assert applied_nonl.into_str_lossy() == no_nl_new
+}
+
+test "trimmed edges keep file coordinates for staging and full context expansion" {
+    let edge = std.bytes.Bytes.with_capacity(4096)
+    for i in 0u64..200u64 {
+        edge.push_str("unchanged line ${i}\r\n")
+    }
+    let block = edge.into_str_lossy()
+    let old = "${block}old\r\n${block}last"
+    let next = "${block}new\r\nextra\r\n${block}last"
+    let summary = bdiff_core.model.FileSummary { path: "file.txt", status: .Modified }
+    for context in [0u64, 3u64] {
+        let d = bdiff_core.diff_view.build_file_diff("file.txt", old, next, context)
+        assert d.added == 2 && d.deleted == 1
+        assert d.hunks.len() == 1 && d.gaps.len() == 2
+        assert d.gaps[0].hidden_lines() == 200 - context
+        assert d.gaps[1].hidden_lines() == 201 - context
+        let patch = bdiff_core.review.build_hunk_patch(summary, d, 0, false) ?? ""
+        let applied = diff.apply_unified(old, patch)?
+        assert applied.into_str_lossy() == next
+        assert bdiff_core.diff_view.expand_all_gaps(mut d)
+        assert d.rows[1].text == "unchanged line 0"
+        assert d.rows[201].old_line == .Some(201)
+        assert d.rows[203].new_line == .Some(202)
+        let last = d.rows[d.rows.len() - 1]
+        assert last.text == "last" && last.old_line == .Some(402) && last.new_line == .Some(403)
+        let expanded = bdiff_core.review.build_hunk_patch(summary, d, 0, false) ?? ""
+        let reapplied = diff.apply_unified(old, expanded)?
+        assert reapplied.into_str_lossy() == next
+    }
+}
+
+test "pretrimmed insertion and deletion can have an empty side at zero context" {
+    let r#buf = std.bytes.Bytes.with_capacity(4096)
+    for i in 0u64..300u64 {
+        r#buf.push_str("common line ${i}\n")
+    }
+    let block = r#buf.into_str_lossy()
+    let summary = bdiff_core.model.FileSummary { path: "file.txt", status: .Modified }
+    for changed in (["first\n${block}", "${block}last\n"]) {
+        let insertion = bdiff_core.diff_view.build_file_diff("file.txt", block, changed, 0)
+        let deletion = bdiff_core.diff_view.build_file_diff("file.txt", changed, block, 0)
+        assert insertion.added == 1 && insertion.deleted == 0
+        assert deletion.added == 0 && deletion.deleted == 1
+        let added = diff.apply_unified(block, bdiff_core.review.build_hunk_patch(summary, insertion, 0, false) ?? "")?
+        let removed = diff.apply_unified(
+            changed,
+            bdiff_core.review.build_hunk_patch(summary, deletion, 0, false) ?? "",
+        )?
+        assert added.into_str_lossy() == changed
+        assert removed.into_str_lossy() == block
+    }
+}
