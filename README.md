@@ -1,6 +1,6 @@
 # bdiff (v0.3.1)
 
-A fast, Pierre-inspired terminal, native GPU & embeddable WebAssembly/React diff viewer written in [blood-ml](https://github.com/anomalyco/blood) with a strict `core` + `shell` + `tui` + `gui` + `wasm` architecture so every frontend shares 100% of `bdiff_core`.
+A fast, Pierre-inspired terminal, native GPU & embeddable WebAssembly/React diff viewer written in [Blood](https://github.com/anomalyco/blood) with a strict `core` + `shell` + `tui` + `gui` + `wasm` architecture so every frontend shares 100% of `bdiff_core`.
 
 | `bdiff-gui` Dark (`pierre-dark`, split view) | `bdiff-gui` Light (`pierre-light`, split view) |
 |---|---|
@@ -169,23 +169,16 @@ curl -fsSL https://raw.githubusercontent.com/arazorda/bdiff/main/scripts/install
 ./scripts/install.sh
 ```
 
-Or build manually with `blood-ml` (translates `.mbl` sources before building):
-
-```sh
-blood-ml check
-blood build --release bdiff_tui.main -o bdiff
-blood build --release bdiff_gui.main -o bdiff-gui
-install -m 755 ./bdiff ./bdiff-gui ~/.local/bin/
-```
-
-With plain `blood` (uses the committed `src/generated/*.blood` files):
+Or build manually with Blood 0.0.26. Linux needs `ld.lld` for `--lto full`:
 
 ```sh
 blood pkg fetch
-blood build --release bdiff_tui.main -o bdiff
-blood build --release bdiff_gui.main -o bdiff-gui
-blood test
+blood build --release --opt s --lto full bdiff_tui.main -o bdiff
+blood build --release --opt s --lto full bdiff_gui.main -o bdiff-gui
+install -m 755 ./bdiff ./bdiff-gui ~/.local/bin/
 ```
+
+Develop with `blood check`, `blood test`, `blood lint` and `blood bench -k bench_`. After a release build, run `scripts/test-cli.sh`.
 
 ## Git integration
 
@@ -220,7 +213,7 @@ By default, `bdiff` reads local Git repositories directly in pure Blood via `pkg
 
 ## Performance & Benchmarks (Apple M4 Pro)
 
-Measured on an Apple M4 Pro using `--release` native ARM64 binaries (`bdiff` `2.9 MB`, `bdiff-gui` `3.6 MB`):
+Measured on an Apple M4 Pro using native ARM64 release binaries (`bdiff` `2.4 MB`, `bdiff-gui` `3.0 MB`, `bdiff.wasm` `460 KB`):
 
 ### End-to-End CLI, TUI & GPU Latency
 
@@ -236,7 +229,7 @@ Measured on an Apple M4 Pro using `--release` native ARM64 binaries (`bdiff` `2.
 
 ### `bdiff_core` Lexing Throughput vs. Pierre `Highlights`
 
-Median of 15 warm iterations reusing `out : Vec syntax.Span` across synthetic repeated code fixtures matching Pierre's published Apple M4 Pro KiB sizes (pure safe `blood-ml`, 0 `unsafe`, 0 C, SIMD byte scanning + ASCII class LUT + length-bucketed keyword tables):
+Median of 15 warm iterations reusing `out : Vec syntax.Span` across synthetic repeated code fixtures matching Pierre's published Apple M4 Pro KiB sizes (pure safe Blood, 0 `unsafe`, 0 C, SIMD byte scanning + ASCII class LUT + length-bucketed keyword tables):
 
 | Language | Fixture Size | `bdiff_core` Median | Pierre `Highlights` (M4 Pro) | `bdiff` vs Pierre |
 |---|---:|---:|---:|---:|
@@ -314,38 +307,37 @@ bdiff/
 ├── core/                  # `bdiff_core` — renderer-agnostic diff engine, git, highlighting & state
 │   ├── package.blood      # Depends only on git, diff, syntax, fuzzy, color (zero UI/TUI/watch/Process deps)
 │   └── src/
-│       ├── model.mbl      # Shared domain types (DiffTarget, ReviewNote, ConflictBlock, ...)
-│       ├── lex.mbl        # 30-language stateful pure-Blood SIMD syntax lexers & shebang detection
-│       ├── highlight.mbl  # 4 curated themes, VS Code JSONC loader & 30-language highlighting
-│       ├── view_helpers.mbl # Shared search overlay, tab expansion, grapheme skip & wrap helpers
-│       ├── diff_view.mbl  # Unified/split diff builder, intraline word-diff, search & gap expansion
-│       ├── patch.mbl      # Multi-file Git & unified patch parser
-│       ├── review.mbl     # Single-hunk patch builder, Markdown note export & 3-way conflict engine
-│       ├── source.mbl     # Git (incl. A...B merge-base, rename detection & /dev/null FilePair) loaders
-│       ├── tree.mbl       # Compacted SoA file tree with directory stats & fuzzy file filtering
-│       ├── state.mbl      # Pure interactive UI state machine, review workflow, overlays & themes
-│       └── generated/     # Generated `.blood` output (committed so plain `blood` builds)
+│       ├── model.blood    # Shared domain types (DiffTarget, ReviewNote, ConflictBlock, ...)
+│       ├── lex.blood      # 30-language stateful pure-Blood SIMD syntax lexers & shebang detection
+│       ├── highlight.blood # 4 curated themes, VS Code JSONC loader & 30-language highlighting
+│       ├── view_helpers.blood # Shared search overlay, tab expansion, grapheme skip & wrap helpers
+│       ├── diff_view.blood # Unified/split diff builder, intraline word-diff, search & gap expansion
+│       ├── patch.blood    # Multi-file Git & unified patch parser
+│       ├── review.blood   # Single-hunk patch builder, Markdown note export & 3-way conflict engine
+│       ├── source.blood   # Git (incl. A...B merge-base, rename detection & /dev/null FilePair) loaders
+│       ├── tree.blood     # Compacted SoA file tree with directory stats & fuzzy file filtering
+│       └── state.blood    # Pure interactive UI state machine, review workflow, overlays & themes
 ├── shell/                 # `bdiff_shell` — shared CLI arg parser, theme resolver & git/gh subprocess ops
 │   ├── package.blood      # Depends only on `bdiff_core` (zero UI/TUI/terminal/watch deps)
 │   └── src/
-│       ├── cli.mbl        # Shared CLI parser, help, themes list & COLORFGBG detection
-│       └── ops.mbl        # `git apply --cached`, `git diff` fallback, GitHub PR loading/submission & watch fingerprint
+│       ├── cli.blood      # Shared CLI parser, help, themes list & COLORFGBG detection
+│       └── ops.blood      # `git apply --cached`, `git diff` fallback, GitHub PR loading/submission & watch fingerprint
 ├── tui/                   # `bdiff_tui` — terminal frontend over `pkg/tui`, `pkg/terminal` & `pkg/watch`
 │   ├── package.blood      # Entry `bdiff_tui.main`
 │   └── src/
-│       ├── completions.mbl # Zsh, Bash & Fish shell completion generators
-│       ├── watcher.mbl    # Background `pkg/watch` live reloader over `terminal.WakeChannel`
-│       ├── keys.mbl       # Modal input & 2-key chord mapping (`v`, `]v`, `c`, `M`, `a`, `x`, `1`/`2`/`3`)
-│       ├── draw.mbl       # Virtualized sidebar & diff, inline notes, conflicts & floating modals
-│       ├── main.mbl       # TUI startup, async untracked loader, OSC 52 copy & effect runner
-│       └── tui_tests.mbl  # Headless TUI, scale & CLI test suite
+│       ├── completions.blood # Zsh, Bash & Fish shell completion generators
+│       ├── watcher.blood  # Background `pkg/watch` live reloader over `terminal.WakeChannel`
+│       ├── keys.blood     # Modal input & 2-key chord mapping (`v`, `]v`, `c`, `M`, `a`, `x`, `1`/`2`/`3`)
+│       ├── draw.blood     # Virtualized sidebar & diff, inline notes, conflicts & floating modals
+│       ├── main.blood     # TUI startup, async untracked loader, OSC 52 copy & effect runner
+│       └── tui_tests.blood # Headless TUI, scale & CLI test suite
 └── gui/                   # `bdiff_gui` — native GPU desktop window over `pkg/ui` & `pkg/ui.app`
     ├── package.blood      # Entry `bdiff_gui.main` (shares 100% of `bdiff_core` untouched)
     └── src/
-        ├── keys.mbl       # `UiMsg`, `rgba_to_ui` color bridge & modal-safe key shortcuts
-        ├── draw.mbl       # Virtualized unified/split GPU diff canvas, sidebar & overlays
-        ├── main.mbl       # CLI arg parsing, `ui.app.run` window loop & effect runner
-        └── gui_tests.mbl  # Headless `ui.Scene` + `FakeShell` test suite
+        ├── keys.blood     # `UiMsg`, `rgba_to_ui` color bridge & modal-safe key shortcuts
+        ├── draw.blood     # Virtualized unified/split GPU diff canvas, sidebar & overlays
+        ├── main.blood     # CLI arg parsing, `ui.app.run` window loop & effect runner
+        └── gui_tests.blood # Headless `ui.Scene` + `FakeShell` test suite
 ```
 
 ## License

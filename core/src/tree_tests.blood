@@ -1,0 +1,115 @@
+// Tests for `bdiff_core.tree` (SoA file tree + compaction + fuzzy filters) and in-diff search.
+namespace bdiff_core.tree_tests
+
+test "FileTree sorts directories before files alphabetically and aggregates ancestor stats" {
+    let files: Vec<bdiff_core.model.FileSummary> = [
+        bdiff_core.model.FileSummary { path: "README.md", status: .Modified, added: 2, deleted: 1 },
+        bdiff_core.model.FileSummary { path: "core/src/zeta.mbl", status: .Added, added: 10, deleted: 0 },
+        bdiff_core.model.FileSummary { path: "core/src/alpha.mbl", status: .Modified, added: 5, deleted: 3 },
+        bdiff_core.model.FileSummary { path: "Cargo.toml", status: .Modified, added: 1, deleted: 1 },
+        bdiff_core.model.FileSummary { path: "app/src/draw.mbl", status: .Modified, added: 7, deleted: 4 },
+    ]
+    let tree = bdiff_core.tree.FileTree.build(files)
+    assert tree.visible_len() == 7
+    assert tree.label[tree.visible[0]] == "app/src"
+    assert tree.is_dir[tree.visible[0]]
+    assert tree.added[tree.visible[0]] == 7
+    assert tree.deleted[tree.visible[0]] == 4
+    assert tree.label[tree.visible[1]] == "draw.mbl"
+    assert tree.label[tree.visible[2]] == "core/src"
+    assert tree.added[tree.visible[2]] == 15
+    assert tree.deleted[tree.visible[2]] == 3
+    assert tree.label[tree.visible[3]] == "alpha.mbl"
+    assert tree.label[tree.visible[4]] == "zeta.mbl"
+    assert tree.label[tree.visible[5]] == "Cargo.toml"
+    assert tree.label[tree.visible[6]] == "README.md"
+    tree.update_file_stats(2, 20, 8)
+    assert tree.added[tree.visible[2]] == 30
+    assert tree.deleted[tree.visible[2]] == 8
+}
+
+test "FileTree toggle_dir, set_all_collapsed, and reveal_file manage visibility" {
+    let files: Vec<bdiff_core.model.FileSummary> = [
+        bdiff_core.model.FileSummary { path: "src/view/button.mbl", status: .Modified },
+        bdiff_core.model.FileSummary { path: "src/view/modal.mbl", status: .Added },
+        bdiff_core.model.FileSummary { path: "src/main.mbl", status: .Modified },
+        bdiff_core.model.FileSummary { path: "README.md", status: .Modified },
+    ]
+    let tree = bdiff_core.tree.FileTree.build(files)
+    assert tree.visible_len() == 6
+    assert tree.label[tree.visible[0]] == "src"
+    assert tree.label[tree.visible[1]] == "view"
+    assert !tree.toggle_dir(tree.visible[5])
+    tree.set_all_collapsed(true)
+    assert tree.visible_len() == 2
+    assert tree.label[tree.visible[0]] == "src"
+    assert tree.label[tree.visible[1]] == "README.md"
+    let row = tree.reveal_file(1)
+    assert row == .Some(3)
+    assert tree.visible_len() == 6
+    assert tree.label[tree.visible[3]] == "modal.mbl"
+    assert tree.toggle_dir(tree.visible[1])
+    assert tree.visible_len() == 4
+    tree.set_all_collapsed(false)
+    assert tree.visible_len() == 6
+}
+
+test "fuzzy_filter_files returns all on empty query and ranks matches descending" {
+    let files: Vec<bdiff_core.model.FileSummary> = [
+        bdiff_core.model.FileSummary { path: "README.md", status: .Modified },
+        bdiff_core.model.FileSummary { path: "core/src/diff_view.mbl", status: .Modified },
+        bdiff_core.model.FileSummary { path: "app/src/draw.mbl", status: .Modified },
+        bdiff_core.model.FileSummary { path: "core/src/tree.mbl", status: .Added },
+    ]
+    let all_hits = bdiff_core.tree.fuzzy_filter_files(files, "")
+    assert all_hits.len() == 4
+    assert all_hits[0].idx == 0 && all_hits[3].idx == 3
+    let hits = bdiff_core.tree.fuzzy_filter_files(files, "draw")
+    assert hits.len() == 1
+    assert hits[0].idx == 2
+    let multi = bdiff_core.tree.fuzzy_filter_files(files, "src mbl")
+    assert multi.len() == 3
+    assert multi[0].score >= multi[1].score
+    assert multi[1].score >= multi[2].score
+}
+
+test "search_diff finds case-insensitive matches across unified and split rows" {
+    let old_txt = "alpha foo FOO\nbeta bar\nfoo end\n"
+    let new_txt = "alpha foo FOO\nbeta FOO baz\nfoo end\n"
+    let loaded = bdiff_core.diff_view.build_file_diff("s.txt", old_txt, new_txt, 3)
+    assert bdiff_core.diff_view.search_diff(loaded, "").is_empty()
+    assert bdiff_core.diff_view.search_diff(loaded, "@@").is_empty()
+    let matches = bdiff_core.diff_view.search_diff(loaded, "foo")
+    assert matches.len() == 4
+    assert matches[0].row_idx == 1 && matches[0].split_row_idx == 1
+    assert matches[0].start == 6 && matches[0].end == 9
+    assert matches[1].row_idx == 1 && matches[1].start == 10 && matches[1].end == 13
+    assert matches[2].row_idx == 3 && matches[2].split_row_idx == 2
+    assert matches[2].start == 5 && matches[2].end == 8
+    assert matches[3].row_idx == 4 && matches[3].split_row_idx == 3
+    assert matches[3].start == 0 && matches[3].end == 3
+    assert bdiff_core.diff_view.row_matches_range(matches, 0) == (0, 0)
+    assert bdiff_core.diff_view.row_matches_range(matches, 1) == (0, 2)
+    assert bdiff_core.diff_view.row_matches_range(matches, 2) == (2, 2)
+    assert bdiff_core.diff_view.row_matches_range(matches, 3) == (2, 3)
+    assert bdiff_core.diff_view.row_matches_range(matches, 4) == (3, 4)
+}
+
+test "FileTree.build_filtered hides viewed files while preserving original file_idx" {
+    let files: Vec<bdiff_core.model.FileSummary> = [
+        bdiff_core.model.FileSummary { path: "a/done.mbl", status: .Modified, viewed: true },
+        bdiff_core.model.FileSummary { path: "b/pending.mbl", status: .Added, viewed: false },
+        bdiff_core.model.FileSummary { path: "README.md", status: .Modified, viewed: true },
+        bdiff_core.model.FileSummary { path: "b/also_pending.mbl", status: .Modified, viewed: false },
+    ]
+    let filtered = bdiff_core.tree.FileTree.build_filtered(files, true)
+    // Only dir `b` + its 2 unviewed files survive; original indices 1 and 3 are preserved!
+    assert filtered.visible_len() == 3
+    assert filtered.label[filtered.visible[0]] == "b" && filtered.is_dir[filtered.visible[0]]
+    assert filtered.label[filtered.visible[1]] == "also_pending.mbl"
+    assert filtered.file_idx[filtered.visible[1]] == .Some(3)
+    assert filtered.label[filtered.visible[2]] == "pending.mbl"
+    assert filtered.file_idx[filtered.visible[2]] == .Some(1)
+    let all_viewed: Vec<bdiff_core.model.FileSummary> = [bdiff_core.model.FileSummary { path: "x.mbl", status: .Modified, viewed: true }]
+    assert bdiff_core.tree.FileTree.build_filtered(all_viewed, true).visible_len() == 0
+}

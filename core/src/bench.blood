@@ -1,0 +1,113 @@
+// Benchmarks for the interactive pipeline. Run `blood bench -k bench_ --hw`.
+namespace bdiff_core.bench
+
+priv const LANG_PATHS: [str; 6] = ["x.rs", "x.ts", "x.py", "x.json", "x.blood", "x.md"]
+
+/// Source-like text where one line in `every` differs between revisions.
+priv fn source_text(lines: u64, every: u64, revision: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(lines * 56)
+    for i in 0u64..lines {
+        let v = if every > 0 && i % every == every / 2 { i + revision } else { i }
+        match i % 5 {
+            0 => out.push_str("pub fn helper_${i}(x: u64, name: str) -> u64 { // step ${v}\n"),
+            1 => out.push_str("    let value_${i} = x * ${v} + \"text ${i}\".len()\n"),
+            2 => out.push_str("    if value_${i} > ${v} { return call(value, ${i}) }\n"),
+            3 => out.push_str("    value + ${v}\n"),
+            _ => out.push_str("}\n"),
+        }
+    }
+    out.into_vec()
+}
+
+priv fn bench_build(mut b: std.perf.Bencher, lines: u64, every: u64) -> u64 {
+    let old = source_text(lines, every, 0)
+    let new = source_text(lines, every, 7)
+    let acc: u64 = 0
+    while b.step() {
+        let d = bdiff_core.diff_view.build_file_diff("x.rs", old, new, 3)
+        acc = acc.wrapping_add(d.rows.len())
+    }
+    acc
+}
+
+pub fn bench_build_sparse(mut b: std.perf.Bencher) -> u64 {
+    bench_build(mut b, 50_000, 5_000)
+}
+
+pub fn bench_build_dense(mut b: std.perf.Bencher) -> u64 {
+    bench_build(mut b, 4_000, 4)
+}
+
+pub fn bench_highlight(mut b: std.perf.Bencher) -> u64 {
+    let theme = bdiff_core.highlight.Theme.pierre_dark()
+    let loaded = [bdiff_core.diff_view.build_file_diff(
+        p,
+        source_text(2_000, 4, 0),
+        source_text(2_000, 4, 7),
+        3,
+    ) for p in LANG_PATHS]
+    let acc: u64 = 0
+    while b.step() {
+        for d in mut loaded {
+            bdiff_core.highlight.highlight_file_diff(mut d, theme)
+            acc = acc.wrapping_add(d.rows.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_expand_all(mut b: std.perf.Bencher) -> u64 {
+    let old = source_text(10_000, 1_000, 0)
+    let new = source_text(10_000, 1_000, 7)
+    let base = bdiff_core.diff_view.build_file_diff("x.rs", old, new, 3)
+    let acc: u64 = 0
+    while b.step() {
+        let d = base.clone()
+        let _ = bdiff_core.diff_view.expand_all_gaps(mut d)
+        acc = acc.wrapping_add(d.rows.len())
+    }
+    acc
+}
+
+pub fn bench_search(mut b: std.perf.Bencher) -> u64 {
+    let d = bdiff_core.diff_view.build_file_diff("x.rs", source_text(20_000, 2, 0), source_text(20_000, 2, 7), 3)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(bdiff_core.diff_view.search_diff(d, "Value_199").len())
+    }
+    acc
+}
+
+pub fn bench_parse_patch(mut b: std.perf.Bencher) -> u64 {
+    let out = bdiff_core.format_out.Output { mode: .Patch { format: .Unified } }
+    for i in 0u64..40 {
+        let f = bdiff_core.model.FileSummary { path: "src/file_${i}.rs", status: .Modified }
+        out.append_file(
+            .WorkingTree,
+            f,
+            source_text(1_000, 10, 0),
+            source_text(1_000, 10, 7),
+            bdiff_core.model.DiffOpts {},
+        )
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let p = bdiff_core.patch.parse_patch("bench", out.bytes)
+        acc = acc.wrapping_add(p.diffs.len())
+    }
+    acc
+}
+
+pub fn bench_tree(mut b: std.perf.Bencher) -> u64 {
+    let files = [bdiff_core.model.FileSummary {
+        path: "pkg_${i / 50}/sub_${i / 10 % 5}/file_${i}.rs",
+        status: .Modified,
+        added: i,
+    } for i in 0u64..5_000]
+    let acc: u64 = 0
+    while b.step() {
+        let t = bdiff_core.tree.FileTree.build(files)
+        acc = acc.wrapping_add(t.visible_len()).wrapping_add(bdiff_core.tree.fuzzy_filter_files(files, "sub3file").len())
+    }
+    acc
+}

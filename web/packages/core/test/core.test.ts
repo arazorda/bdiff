@@ -53,6 +53,28 @@ test("short buffers remain untouched and return the exact required length", asyn
   }
 });
 
+test("a held response can be sized, copied and freed", async () => {
+  const { instance } = await WebAssembly.instantiate(await readFile(url));
+  const e = instance.exports as any;
+  e.__wasm_call_ctors?.();
+  const input = new TextEncoder().encode(JSON.stringify({ base: "a\n", patch: "nope" }));
+  const p = e.blood_alloc(256, 16);
+  new Uint8Array(e.memory.buffer, p).set(input);
+  const response = e.bdiff_wasm_begin(3, p, input.length);
+  const length = e.bdiff_wasm_take(response, 0, 0);
+  new Uint8Array(e.memory.buffer)[p] = 42;
+  expect(e.bdiff_wasm_take(response, p, length - 1)).toBe(length);
+  expect(new Uint8Array(e.memory.buffer)[p]).toBe(42);
+  expect(e.bdiff_wasm_take(response, p, length)).toBe(length);
+  expect(JSON.parse(Buffer.from(e.memory.buffer, p, length).toString())).toEqual({
+    ok: false,
+    error: "No patch hunks found",
+  });
+  e.bdiff_wasm_end(response);
+  expect(e.bdiff_wasm_take(response, p, 256)).toBe(0);
+  expect(e.bdiff_wasm_begin(9, p, 0)).toBe(0n);
+});
+
 test("native diff coordinates, token colors, hunk anchors and intraline spans agree", () => {
   const file = diffFiles({ ...request, theme: "github-dark", minimal: true });
   expect(file).toMatchObject({

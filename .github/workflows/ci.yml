@@ -40,11 +40,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
-      - name: Install Blood 0.0.20
+      - name: Install Blood 0.0.26
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/aca318dd3399d2e5fd63f1c4ac201eb34419c615/tools/install/install.sh -o "$RUNNER_TEMP/install.sh"
-          sh "$RUNNER_TEMP/install.sh" --version 0.0.20
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.sh -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.26
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install LLD for link-time optimization
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y lld
       - name: Fetch dependencies, check, test, and lint
         run: |
           if [ "$RUNNER_OS" = Linux ]; then ulimit -s 65536; fi
@@ -54,11 +57,11 @@ jobs:
           blood lint
       - name: Build release binaries
         run: |
-          blood build --release bdiff_tui.main -o bdiff
+          blood build --release --opt s --lto full bdiff_tui.main -o bdiff
           ./bdiff --version
           ./scripts/test-cli.sh
           if [ "$RUNNER_OS" = macOS ]; then
-            blood build --release bdiff_gui.main -o bdiff-gui
+            blood build --release --opt s --lto full bdiff_gui.main -o bdiff-gui
             ./bdiff-gui --version
           fi
       - name: Package release tarballs

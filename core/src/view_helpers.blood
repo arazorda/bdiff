@@ -1,0 +1,242 @@
+// Pure, renderer-agnostic view helpers shared by both `bdiff_tui` and `bdiff_gui`.
+namespace bdiff_core.view_helpers
+
+/// Gutter sign string for a diff row kind.
+pub fn row_sign(kind: bdiff_core.model.DiffRowKind) -> str {
+    match kind {
+        .Added => "+",
+        .Deleted => "-",
+        .ConflictOurs => "<",
+        .ConflictTheirs => ">",
+        .HunkHeader => "⋮",
+        .ConflictMarker => "!",
+        .Context | .Notice => " ",
+    }
+}
+
+/// Packed `0xRRGGBBAA` row background color for `kind` under `th`.
+pub fn row_bg_color(kind: bdiff_core.model.DiffRowKind, th: bdiff_core.highlight.Theme) -> u32 {
+    match kind {
+        .Added => th.add_bg,
+        .Deleted => th.del_bg,
+        .HunkHeader => th.hunk_bg,
+        .ConflictMarker => th.conflict_marker_bg,
+        .ConflictOurs => th.conflict_ours_bg,
+        .ConflictTheirs => th.conflict_theirs_bg,
+        .Context | .Notice => th.bg,
+    }
+}
+
+/// Packed `(background, code foreground, gutter foreground)` colors for one row.
+pub fn row_colors(kind: bdiff_core.model.DiffRowKind, th: bdiff_core.highlight.Theme) -> (u32, u32, u32) {
+    let fg = match kind {
+        .HunkHeader => th.hunk_fg,
+        .ConflictMarker => th.status_conflict,
+        .Notice => th.notice_fg,
+        _ => th.fg,
+    }
+    let gutter = match kind {
+        .Added => th.add_gutter_fg,
+        .Deleted => th.del_gutter_fg,
+        .HunkHeader => th.hunk_fg,
+        .ConflictMarker => th.status_conflict,
+        .ConflictOurs => th.accent,
+        .ConflictTheirs => th.status_renamed,
+        _ => th.fg_muted,
+    };
+    (row_bg_color(kind, th), fg, gutter)
+}
+
+/// Centered/clamped `[start, end)` visible window over `total` items around `cursor`.
+pub fn window_range(total: u64, cursor: u64, max_rows: u64) -> (u64, u64) {
+    if total == 0 || max_rows == 0 { (0, 0) } else if total <= max_rows { (0, total) } else {
+        let half = max_rows / 2
+        let start = if cursor > half { cursor - half } else { 0 }
+        let max_start = total - max_rows
+        let clamped = if start > max_start { max_start } else { start };
+        (clamped, clamped + max_rows)
+    }
+}
+
+/// Layers contiguous `matches[match_lo..match_hi]` search highlights over `base_spans`.
+pub fn overlay_search_spans(
+    base_spans: Vec<bdiff_core.model.StyledSpan>,
+    text_len: u64,
+    matches: Vec<bdiff_core.model.SearchMatch>,
+    match_lo: u64,
+    match_hi: u64,
+    active_match: Option<u64>,
+    th: bdiff_core.highlight.Theme,
+) -> Vec<bdiff_core.model.StyledSpan> {
+    if match_lo >= match_hi || text_len == 0 { return base_spans.clone() }
+    let m_count = match_hi - match_lo
+    let cover: Vec<bdiff_core.model.StyledSpan> = Vec.with_capacity<bdiff_core.model.StyledSpan>(base_spans.len() + m_count * 2 + 2)
+    let plain_st = bdiff_core.model.SpanStyle { fg: th.plain }
+    let cur: u64 = 0
+    for sp in base_spans {
+        if sp.end <= sp.start || sp.start >= text_len { continue }
+        let s0 = if sp.start > cur { sp.start } else { cur }
+        let e0 = if sp.end <= text_len { sp.end } else { text_len }
+        if s0 > cur { cover.push(bdiff_core.model.StyledSpan { start: cur, end: s0, style: plain_st }) }
+        if e0 > s0 {
+            cover.push(bdiff_core.model.StyledSpan { start: s0, end: e0, style: sp.style })
+            cur = e0
+        }
+    }
+    if cur < text_len { cover.push(bdiff_core.model.StyledSpan { start: cur, end: text_len, style: plain_st }) }
+    let out: Vec<bdiff_core.model.StyledSpan> = Vec.with_capacity<bdiff_core.model.StyledSpan>(cover.len() + m_count * 2)
+    let mi = match_lo
+    for sp in cover {
+        let pos = sp.start
+        while mi < match_hi && matches[mi].end <= pos {
+            mi += 1
+        }
+        let k = mi
+        while k < match_hi && pos < sp.end {
+            let m = matches[k]
+            if m.start >= sp.end { break }
+            let ms = if m.start > pos { m.start } else { pos }
+            let me = if m.end < sp.end { m.end } else { sp.end }
+            if ms > pos { out.push(bdiff_core.model.StyledSpan { start: pos, end: ms, style: sp.style }) }
+            if me > ms {
+                let mst = if active_match == .Some(k) {
+                    bdiff_core.model.SpanStyle {
+                        fg: th.search_active_fg,
+                        bg: th.search_active_bg,
+                        bold: true,
+                        italic: sp.style.italic,
+                    }
+                } else {
+                    bdiff_core.model.SpanStyle {
+                        fg: sp.style.fg,
+                        bg: th.search_match_bg,
+                        bold: sp.style.bold,
+                        dim: sp.style.dim,
+                        italic: sp.style.italic,
+                    }
+                }
+                out.push(bdiff_core.model.StyledSpan { start: ms, end: me, style: mst })
+                pos = me
+            }
+            if m.end <= sp.end { k += 1 } else { break }
+        }
+        if pos < sp.end { out.push(bdiff_core.model.StyledSpan { start: pos, end: sp.end, style: sp.style }) }
+    }
+    out
+}
+
+/// Expands `\t` to a configurable number of spaces inside `text[start_b..end_b]` without copying intermediate slices.
+pub fn expand_tabs_slice(text: str, start_b: u64, end_b: u64, tab_width: u64 = 4) -> str {
+    let n = text.len()
+    let lo = if start_b < n { start_b } else { n }
+    let hi = if end_b < n { end_b } else { n }
+    if lo >= hi { return "" }
+    let out = std.text.with_capacity(hi - lo + 16)
+    let spaces = "                "[0..bdiff_core.prefs.clamp_tab_width(tab_width)]
+    let run = lo
+    let i = lo
+    while i < hi {
+        if text.byte(i) == 9 {
+            if i > run { out.push(text[run..i]) }
+            out.push(spaces)
+            run = i + 1
+        }
+        i += 1
+    }
+    if run < hi { out.push(text[run..hi]) }
+    out
+}
+
+/// Expands `\t` to a configurable number of spaces across `text` and remaps every `StyledSpan` byte range.
+pub fn expand_tabs_with_spans(
+    text: str,
+    spans: Vec<bdiff_core.model.StyledSpan>,
+    tab_width: u64 = 4,
+) -> (str, Vec<bdiff_core.model.StyledSpan>) {
+    let n = text.len()
+    let width = bdiff_core.prefs.clamp_tab_width(tab_width)
+    let out = expand_tabs_slice(text, 0, n, width)
+    // Map every byte, including codepoint boundaries inside a grapheme cluster.
+    let byte_map: Vec<u64> = Vec.with_capacity<u64>(n + 1)
+    let extra: u64 = 0
+    for i in 0u64..n {
+        byte_map.push(i + extra)
+        if text.byte(i) == 9 { extra += width - 1 }
+    }
+    byte_map.push(out.len())
+    let mapped: Vec<bdiff_core.model.StyledSpan> = Vec.with_capacity<bdiff_core.model.StyledSpan>(spans.len())
+    for sp in spans {
+        if sp.start < sp.end && sp.end <= n {
+            let ns = byte_map[sp.start]
+            let ne = byte_map[sp.end]
+            if ne > ns { mapped.push(bdiff_core.model.StyledSpan { start: ns, end: ne, style: sp.style }) }
+        }
+    };
+    (move out, move mapped)
+}
+
+/// Returns `(byte_offset, leading_pad_spaces)` after skipping `skip_cols` terminal display columns.
+pub fn col_skip_byte(text: str, skip_cols: u64) -> (u64, u64) {
+    let n = text.len()
+    if skip_cols == 0 || n == 0 { return (0, 0) }
+    let pos: u64 = 0
+    let col: u64 = 0
+    while pos < n && col < skip_cols {
+        let b = text.byte(pos)
+        if b >= 0x20 && b < 0x7f && (pos + 1 == n || text.byte(pos + 1) < 0x80) {
+            pos += 1
+            col += 1
+        } else {
+            let cl = std.text.cluster_bounded(text, pos, n)
+            let next = if cl.end > pos { cl.end } else { pos + 1 }
+            col += cl.width
+            pos = next
+        }
+    };
+    (pos, if col > skip_cols { col - skip_cols } else { 0 })
+}
+
+/// Continuation padding is synthetic. Byte ranges always refer to the expanded source.
+pub fn hanging_indent(text: str, cols: u64) -> u64 {
+    let n: u64 = 0
+    while n < cols / 3 && n < text.len() && text.byte(n) == ' ' {
+        n += 1
+    }
+    n
+}
+
+/// Partition expanded text without losing spaces (including highlighted spaces).
+/// Prefer breaks after words, but never break just because indentation ended.
+pub fn wrap_line_segments(text: str, max_cols: u64) -> Vec<(u64, u64)> {
+    let n = text.len()
+    let cols = if max_cols > 0 { max_cols } else { 1 }
+    if n <= cols { return [(0, n)] }
+    let indent = hanging_indent(text, cols)
+    let segs: Vec<(u64, u64)> = []
+    let pos: u64 = 0
+    while pos < n {
+        let cur = pos
+        let col: u64 = if pos == 0 { 0 } else { indent }
+        let word = false
+        let last_break = pos
+        while cur < n {
+            let b = text.byte(cur)
+            let (next, w): (u64, u64) = {
+                if b >= 0x20 && b < 0x7f && (cur + 1 == n || text.byte(cur + 1) < 0x80) { (cur + 1, 1) } else {
+                    let cl = std.text.cluster_bounded(text, cur, n);
+                    (if cl.end > cur { cl.end } else { cur + 1 }, cl.width)
+                }
+            }
+            if col + w > cols && cur > pos {
+                if b != ' ' && last_break > pos { cur = last_break }
+                break
+            }
+            col += w
+            cur = next
+            if b != ' ' { word = true } else if word { last_break = cur }
+        }
+        segs.push((pos, cur))
+        pos = cur
+    }
+    segs
+}

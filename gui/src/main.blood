@@ -1,0 +1,400 @@
+// Native GPU desktop window entrypoint (`bdiff-gui`) over `pkg/ui`, reusing 100% of `bdiff_core` and `bdiff_shell`.
+namespace bdiff_gui
+
+priv const INIT_W: f32 = 1280.0
+
+priv const INIT_H: f32 = 820.0
+
+/// Runtime state for the native GPU window.
+pub struct GuiState {
+    pub reviews: bdiff_core.review_session.ReviewStore = bdiff_core.review_session.ReviewStore {}
+    pub cwd: str
+    pub app: bdiff_core.state.AppState
+    pub backend: bdiff_shell.cli.ReloadBackend = .Native
+    pub prefs: bdiff_gui.draw.ViewPrefs = bdiff_gui.draw.ViewPrefs {}
+    pub win_w: f32 = INIT_W
+    pub win_h: f32 = INIT_H
+    pub chord: u8 = 0
+    pub watching: bool = false
+    pub watch_fp: u64 = 0
+    pub pending_untracked: bool = false
+    pub wheel_x: f32 = 0.0
+    pub sidebar_wheel_y: f32 = 0.0
+}
+
+/// Computes `(viewport_rows, viewport_cols)` from window dimensions, font size, and sidebar width.
+pub fn compute_viewport(
+    win_w: f32,
+    win_h: f32,
+    prefs: bdiff_gui.draw.ViewPrefs,
+    sidebar_open: bool,
+    sidebar_width: u16,
+) -> (u64, u64) {
+    let (_, _, diff_pane_w) = bdiff_gui.draw.pane_widths(win_w, sidebar_open, sidebar_width)
+    let chrome_h = bdiff_gui.draw.TOOLBAR_H + bdiff_gui.draw.STATUS_H + bdiff_gui.draw.STICKY_H + 2.0
+    let rows_h = if win_h > chrome_h { win_h - chrome_h } else { prefs.row_height() }
+    let rows_raw = (rows_h / prefs.row_height()).to_u64()
+    let rows: u64 = if rows_raw < 1 { 1 } else { rows_raw }
+    let char_w = prefs.font_size * 0.62
+    let cols_raw = if char_w > 0.0 { (diff_pane_w / char_w).to_u64() } else { 80 }
+    let cols: u64 = if cols_raw < 20 { 20 } else { cols_raw };
+    (rows, cols)
+}
+
+/// Syncs `AppState.viewport_rows` and `viewport_cols` from `GuiState`'s current window geometry and zoom.
+pub fn sync_viewport(mut st: GuiState) {
+    let (rows, cols) = compute_viewport(st.win_w, st.win_h, st.prefs, st.app.sidebar_open, st.app.sidebar_width)
+    let (_, _, width) = bdiff_gui.draw.pane_widths(st.win_w, st.app.sidebar_open, st.app.sidebar_width)
+    let widths = bdiff_gui.draw.code_widths(width, st.prefs.font_size, st.app.show_line_numbers)
+    let changed = st.app.code_widths != widths
+    st.app.code_widths = widths
+    let capacity = bdiff_gui.draw.sidebar_rows(st.win_h - bdiff_gui.draw.TOOLBAR_H - bdiff_gui.draw.STATUS_H - 2.0)
+    if capacity != st.app.tree_rows {
+        st.app.tree_rows = capacity
+        bdiff_core.state.sync_tree_scroll(mut st.app)
+    }
+    if st.app.viewport_rows != rows || st.app.viewport_cols != cols {
+        st.prefs.sub_scroll_y = 0.0
+        let _ = bdiff_core.state.update(mut st.app, .SetViewport { rows, cols })
+    } else if changed {
+        st.prefs.sub_scroll_y = 0.0
+        bdiff_core.state.reflow(mut st.app)
+    }
+}
+
+/// Checks whether `--watch` observed an on-disk metadata change and delegates deferral to `request_reload`.
+pub fn check_watch_tick(mut st: GuiState) -> bdiff_core.state.Effect needs { std.sys.Fs } {
+    if !st.watching { return .None }
+    let fp = bdiff_shell.ops.watch_fingerprint(st.app)
+    if st.watch_fp == 0 {
+        st.watch_fp = fp
+        return .None
+    }
+    if fp == st.watch_fp { return .None }
+    st.watch_fp = fp
+    bdiff_core.state.request_reload(mut st.app)
+}
+
+priv fn run_effect(
+    mut st: GuiState,
+    move eff: bdiff_core.state.Effect,
+    mut cmds: ui.Cmds<bdiff_gui.keys.UiMsg>,
+) needs { std.sys.Fs, std.sys.Process } {
+    match move eff {
+        .SubmitPrReview { reference, event, body } => bdiff_shell.ops.submit_confirmed_review(mut st.app, reference, event, body),
+        .None => (),
+        .Quit => cmds.quit(),
+        .LoadFile { idx } => bdiff_shell.ops.load_file_into_app(mut st.app, idx),
+        .SavePreferences => {
+            bdiff_shell.cli.save_preferences(mut st.app)
+        }
+        .CopyText { text, label } => {
+            match bdiff_shell.ops.pipe_to_cmd("pbcopy", [], st.cwd, text) {
+                .Ok(_) => { st.app.status_msg = "Copied ${label}" }
+                .Err(msg) => { st.app.status_msg = "Copy failed: ${msg}" }
+            }
+        }
+        .GitApplyPatch { repo_root, patch, cached, reverse, .. } => {
+            match (try bdiff_shell.ops.apply_patch(bdiff_shell.ops.PatchApplyRequest { repo_root, patch, cached, reverse })) {
+                .Ok(msg) => {
+                    bdiff_shell.ops.reload_app_session(mut st.app, st.cwd, st.backend, msg)
+                    st.watch_fp = bdiff_shell.ops.watch_fingerprint(st.app)
+                }
+                .Err(bdiff_shell.ops.GitOpError.Failed { message }) => { st.app.status_msg = message }
+            }
+        }
+        .ResolveConflict { file_idx, block_idx, choice } => {
+            match (try bdiff_shell.ops.resolve_conflict_file(st.app.session, file_idx, block_idx, choice)) {
+                .Ok(msg) => {
+                    bdiff_shell.ops.reload_app_session(mut st.app, st.cwd, st.backend, msg)
+                    st.watch_fp = bdiff_shell.ops.watch_fingerprint(st.app)
+                }
+                .Err(bdiff_shell.ops.GitOpError.Failed { message }) => { st.app.status_msg = message }
+            }
+        }
+        .Reload => {
+            bdiff_shell.ops.reload_app_session(mut st.app, st.cwd, st.backend, "Reloaded")
+            st.watch_fp = bdiff_shell.ops.watch_fingerprint(st.app)
+        }
+    }
+}
+
+/// Applies trackpad/mouse-wheel scrolling cleanly to `GuiState` (vertical sub-pixel + horizontal).
+pub fn apply_wheel_diff(mut st: GuiState, dx: f32, dy: f32, precise: bool) {
+    let row_h = st.prefs.row_height()
+    if dy != 0.0 {
+        let step_y = if precise { dy } else { dy * row_h * 1.5 }
+        let acc = st.prefs.sub_scroll_y + step_y
+        let delta_rows: i64 = 0
+        while acc >= row_h {
+            delta_rows += 1
+            acc -= row_h
+        }
+        while acc < 0.0 {
+            delta_rows -= 1
+            acc += row_h
+        }
+        let overshoot = delta_rows < 0 && bdiff_core.state.past_top(st.app, (-delta_rows).to_u64())
+        if delta_rows != 0 {
+            let _ = bdiff_core.state.update(mut st.app, .ScrollBy { delta: delta_rows })
+        }
+        let (limit, sub) = bdiff_core.state.bottom_position(st.app)
+        if overshoot {
+            st.prefs.sub_scroll_y = 0.0
+        } else if st.app.scroll_y > limit || st.app.scroll_y == limit && st.app.scroll_sub >= sub {
+            st.prefs.sub_scroll_y = 0.0
+        } else {
+            st.prefs.sub_scroll_y = if acc < 0.0 { 0.0 } else if acc >= row_h { 0.0 } else { acc }
+        }
+    }
+    if dx != 0.0 && !st.app.wrap_lines {
+        let step_x = if precise { dx } else { dx * 16.0 }
+        let acc_x = st.wheel_x + step_x
+        let cols: i64 = 0
+        while acc_x >= 8.0 {
+            cols += 1
+            acc_x -= 8.0
+        }
+        while acc_x <= -8.0 {
+            cols -= 1
+            acc_x += 8.0
+        }
+        st.wheel_x = acc_x
+        if cols != 0 {
+            let _ = bdiff_core.state.update(mut st.app, .ScrollX { delta: cols })
+        }
+    }
+}
+
+/// Applies trackpad/mouse-wheel scrolling cleanly to the virtualized sidebar file tree.
+pub fn apply_wheel_sidebar(mut st: GuiState, dy: f32, precise: bool) {
+    let vis_n = st.app.tree.visible_len()
+    let rows = bdiff_gui.draw.sidebar_rows(st.win_h - bdiff_gui.draw.TOOLBAR_H - bdiff_gui.draw.STATUS_H - 2.0)
+    if vis_n <= rows || dy == 0.0 { return }
+    let step_y = if precise { dy } else { dy * 26.0 }
+    let acc = st.sidebar_wheel_y + step_y
+    let delta: i64 = 0
+    while acc >= 26.0 {
+        delta += 1
+        acc -= 26.0
+    }
+    while acc <= -26.0 {
+        delta -= 1
+        acc += 26.0
+    }
+    st.sidebar_wheel_y = acc
+    if delta > 0 {
+        let next = st.app.tree_scroll + delta.to_u64()
+        st.app.tree_scroll = if next < vis_n - rows { next } else { vis_n - rows }
+    } else if delta < 0 {
+        let back = (-delta).to_u64()
+        st.app.tree_scroll = if st.app.tree_scroll > back { st.app.tree_scroll - back } else { 0 }
+    }
+    if st.app.tree_scroll == vis_n - rows && acc > 0.0 || st.app.tree_scroll == 0 && acc < 0.0 {
+        st.sidebar_wheel_y = 0.0
+    }
+}
+
+/// Adjusts monospace font zoom clamped to `FONT_MIN..FONT_MAX` (or resets to the configured base size) and updates viewport.
+pub fn apply_zoom(mut st: GuiState, delta: f32, reset: bool) {
+    let next = if reset { st.prefs.base_font_size } else { st.prefs.font_size + delta }
+    let clamped = bdiff_core.prefs.clamp_font_size(next)
+    st.prefs.font_size = clamped
+    st.app.font_size = clamped
+    st.prefs.sub_scroll_y = 0.0
+    sync_viewport(mut st)
+    st.app.status_msg = "Font ${clamped}pt"
+}
+
+/// Processes one `UiMsg` from the native GPU window and executes any resulting `Effect`.
+pub fn handle_msg(
+    mut st: GuiState,
+    move msg: bdiff_gui.keys.UiMsg,
+    mut cmds: ui.Cmds<bdiff_gui.keys.UiMsg>,
+) needs { std.sys.Fs, std.sys.Process } {
+    match move msg {
+        .Chord { prefix } => { st.chord = prefix }
+        .WheelDiff { dx, dy, precise } => apply_wheel_diff(mut st, dx, dy, precise),
+        .WheelSidebar { dy, precise } => apply_wheel_sidebar(mut st, dy, precise),
+        .ZoomIn => apply_zoom(mut st, 1.0, false),
+        .ZoomOut => apply_zoom(mut st, -1.0, false),
+        .ZoomReset => apply_zoom(mut st, 0.0, true),
+        .WindowResized { w, h } => {
+            if w > 0.0 && h > 0.0 {
+                st.win_w = w
+                st.win_h = h
+                sync_viewport(mut st)
+            }
+        }
+        .LoadUntracked => {
+            st.pending_untracked = false
+            let root = st.app.session.repo_root
+            if !root.is_empty() {
+                match (try bdiff_core.source.load_untracked_files(root)) {
+                    .Ok(files) => {
+                        let added = bdiff_core.state.merge_untracked_files(mut st.app, move files)
+                        if added { bdiff_core.review_session.verify_viewed(mut st.app, true) }
+                        if added && !bdiff_core.state.has_active_diff(st.app) && !st.app.session.files.is_empty() {
+                            bdiff_shell.ops.load_file_into_app(mut st.app, st.app.selected_file)
+                        }
+                        if st.watching { st.watch_fp = bdiff_shell.ops.watch_fingerprint(st.app) }
+                    }
+                    .Err(_) => (),
+                }
+            }
+        }
+        .WatchTick => {
+            let eff = check_watch_tick(mut st)
+            if eff is .Reload {
+                bdiff_shell.ops.reload_app_session(mut st.app, st.cwd, st.backend, "")
+                st.watch_fp = bdiff_shell.ops.watch_fingerprint(st.app)
+            }
+        }
+        .PickOverlay { action } => {
+            st.chord = 0
+            st.prefs.sub_scroll_y = 0.0
+            st.wheel_x = 0.0
+            // Run the picked action first, then release the deferred reload.
+            st.app.overlay = .None
+            let eff = bdiff_core.state.update(mut st.app, action)
+            if (action is .ToggleSidebar | .ResizeSidebar { .. } | .ToggleLineNumbers) { sync_viewport(mut st) }
+            run_effect(mut st, move eff, mut cmds)
+        }
+        .Act { action } => {
+            st.chord = 0
+            st.wheel_x = 0.0
+            st.prefs.sub_scroll_y = 0.0
+            let eff = bdiff_core.state.update(mut st.app, action)
+            if (action is .ToggleSidebar | .ResizeSidebar { .. } | .ToggleLineNumbers) { sync_viewport(mut st) }
+            run_effect(mut st, move eff, mut cmds)
+        }
+    }
+    if bdiff_core.state.flush_pending_reload(mut st.app) is .Reload {
+        run_effect(mut st, .Reload, mut cmds)
+    }
+    bdiff_core.review_session.flush_review(st.reviews, mut st.app)
+}
+
+priv fn draw_gui(st: GuiState, mut v: ui.View<bdiff_gui.keys.UiMsg>) {
+    bdiff_gui.draw.draw(st.app, st.prefs, st.chord, mut v)
+}
+
+pub fn configure_gui(mut st: GuiState, options: bdiff_shell.cli.CliOptions) {
+    bdiff_shell.cli.configure_app(mut st.app, options)
+    st.prefs.base_font_size = options.font_size
+    st.prefs.font_size = options.font_size
+    sync_viewport(mut st)
+}
+
+priv fn launch_window(
+    move st: GuiState,
+    options: bdiff_shell.cli.CliOptions,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    st.reviews = bdiff_core.review_session.open_review(mut st.app, st.pending_untracked)
+    configure_gui(mut st, options)
+    let can_watch = !st.app.session.repo_root.is_empty() || (st.app.session.target is .FilePair { .. } | .DirPair { .. })
+    let watch_ok = options.watch && can_watch
+    st.watching = watch_ok
+    st.app.watching = watch_ok
+    if watch_ok { st.watch_fp = bdiff_shell.ops.watch_fingerprint(st.app) }
+    let r = ui.app.Runner.open<ui.app.Main, bdiff_gui.keys.UiMsg>()
+    defer r.close()
+    if !st.app.font_family.is_empty() { r.font(ui.FACE_USER, st.app.font_family) }
+    while (r.next(mut st, { s, mut sh =>
+        sh.window(ui.app.MAIN, "bdiff — ${s.app.session.title}", INIT_W, INIT_H)
+        sh.on_change({ w => bdiff_gui.keys.UiMsg.WindowResized { w: w.w, h: w.h } })
+        if s.pending_untracked { sh.every("untracked", std.time.millis(15), .LoadUntracked) }
+        if s.watching { sh.every("watch", std.time.millis(750), .WatchTick) }
+    }, { _id, s, mut v => draw_gui(s, mut v) }, { mut s, move msg, mut cmds => handle_msg(mut s, move msg, mut cmds) })) {
+        ()
+    }
+    0u8
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bdiff-gui: ${path}: ${kind.message()}")
+            1u8
+        }
+    }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, ui.WindowHost } {
+    match bdiff_shell.cli.resolve_args(args, "bdiff-gui") {
+        .Help => write_stdout(bdiff_shell.cli.format_help("bdiff-gui", true)),
+        .Version => write_stdout("${bdiff_shell.cli.version_string("bdiff-gui")}\n"),
+        .ListThemes => write_stdout(bdiff_shell.cli.format_themes_list()),
+        .Apply { .. } => {
+            std.sys.Stdio.eprintln("bdiff-gui: use the `bdiff apply` CLI to apply patches")
+            2u8
+        }
+        .Completions { .. } => {
+            std.sys.Stdio.eprintln("bdiff-gui: --completions is supported by the `bdiff` CLI")
+            2u8
+        }
+        .BadArgs { message } => {
+            std.sys.Stdio.eprintln("bdiff-gui: ${message}")
+            2u8
+        }
+        .Run { target, options } => {
+            if !options.config_warning.is_empty() {
+                std.sys.Stdio.eprintln("bdiff-gui: warning: ${options.config_warning}")
+            }
+            let (theme, _) = match bdiff_shell.cli.startup_theme(mut options, "bdiff-gui") {
+                .Ok(pair) => move pair,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bdiff-gui: ${msg}")
+                    return 2u8
+                }
+            }
+            let cwd = std.sys.Fs.resolve(".") ?? "."
+            if target is .PatchStdin {
+                let raw = bdiff_shell.ops.read_stdin()
+                if raw.is_empty() {
+                    std.sys.Stdio.eprintln("bdiff-gui: no differences.")
+                    return 0u8
+                }
+                let parsed = bdiff_core.patch.parse_patch("stdin", raw.view_of(), options.diff_opts.intraline_mode)
+                let app = bdiff_core.state.AppState.from_patch(move parsed.session, move parsed.diffs, move theme)
+                return launch_window(GuiState { cwd, app, backend: .StaticPatch }, options)
+            }
+            match bdiff_shell.ops.open_initial_session(cwd, target, options) {
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bdiff-gui: ${msg}")
+                    1u8
+                }
+                .Ok(.Preloaded { parsed, backend, status_msg }) => {
+                    let app = if (backend is .GitCli { .. }) {
+                        bdiff_core.state.AppState.from_patch_reloadable(
+                            move parsed.session,
+                            move parsed.diffs,
+                            move theme,
+                        )
+                    } else {
+                        bdiff_core.state.AppState.from_patch(move parsed.session, move parsed.diffs, move theme)
+                    }
+                    if !status_msg.is_empty() { app.status_msg = status_msg }
+                    launch_window(GuiState { cwd, app, backend }, options)
+                }
+                .Ok(.Native { session, async_untracked }) => {
+                    let has_files = !session.files.is_empty()
+                    let app = bdiff_core.state.AppState.new(move session, move theme)
+                    app.diff_opts = options.diff_opts.clone()
+                    let st = GuiState { cwd, app, backend: .Native, pending_untracked: async_untracked }
+                    if has_files { bdiff_shell.ops.load_file_into_app(mut st.app, 0) }
+                    launch_window(move st, options)
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        run_cli(std.os.args())
+    }
+}
